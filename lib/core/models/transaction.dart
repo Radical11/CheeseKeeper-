@@ -1,51 +1,50 @@
+/// A transaction this wallet sent, kept locally for the History screen.
 class WalletTransaction {
-  final String hash;
-  final String from;
-  final String to;
-  final double amount; // ETH
-  final DateTime timestamp;
-  final String status; // e.g., "Success", "Pending", "Failed"
-
   WalletTransaction({
     required this.hash,
     required this.from,
     required this.to,
-    required this.amount,
+    required this.valueWei,
     required this.timestamp,
     required this.status,
+    this.chainId,
   });
 
-  WalletTransaction copyWith({
-    String? hash,
-    String? from,
-    String? to,
-    double? amount,
-    DateTime? timestamp,
-    String? status,
-  }) => WalletTransaction(
-        hash: hash ?? this.hash,
-        from: from ?? this.from,
-        to: to ?? this.to,
-        amount: amount ?? this.amount,
-        timestamp: timestamp ?? this.timestamp,
+  final String hash;
+  final String from;
+  final String to;
+  final BigInt valueWei;
+  final DateTime timestamp;
+  final String status; // Pending | Success | Failed
+  final int? chainId;
+
+  WalletTransaction copyWith({String? status}) => WalletTransaction(
+        hash: hash,
+        from: from,
+        to: to,
+        valueWei: valueWei,
+        timestamp: timestamp,
         status: status ?? this.status,
+        chainId: chainId,
       );
 
   Map<String, dynamic> toMap() => {
         'hash': hash,
         'from': from,
         'to': to,
-        'amount': amount,
+        'valueWei': valueWei.toString(),
         'timestamp': timestamp.toIso8601String(),
         'status': status,
+        if (chainId != null) 'chainId': chainId,
       };
 
   factory WalletTransaction.fromMap(Map<String, dynamic> map) => WalletTransaction(
-        hash: map['hash'],
-        from: map['from'],
-        to: map['to'],
-        amount: (map['amount'] as num).toDouble(),
-        timestamp: DateTime.parse(map['timestamp']),
-        status: map['status'],
+        hash: map['hash'] as String,
+        from: map['from'] as String,
+        to: map['to'] as String,
+        valueWei: BigInt.parse(map['valueWei'] as String? ?? '0'),
+        timestamp: DateTime.parse(map['timestamp'] as String),
+        status: map['status'] as String,
+        chainId: map['chainId'] as int?,
       );
 }

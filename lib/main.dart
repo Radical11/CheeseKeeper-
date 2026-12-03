@@ -1,25 +1,22 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'core/services/bluetooth_service.dart';
-import 'core/state/setup_state.dart';
-import 'app.dart';
 
-import 'core/services/blockchain_service.dart';
-import 'core/services/storage_service.dart';
+import 'app.dart';
+import 'core/device/device_manager.dart';
+import 'core/services/chain_service.dart';
+import 'core/state/wallet_session.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Load saved RPC URL if present, so phones can talk to laptop Ganache
-  final savedRpc = await StorageService.getString('rpc_url');
-  if (savedRpc != null && savedRpc.isNotEmpty) {
-    BlockchainService.configure(rpc: savedRpc);
-  }
+  await ChainService.init();
+  final session = WalletSession();
+  await session.load();
 
   runApp(
     MultiProvider(
       providers: [
-        ChangeNotifierProvider(create: (_) => BluetoothService()),
-        ChangeNotifierProvider(create: (_) => SetupState()),
+        ChangeNotifierProvider.value(value: session),
+        ChangeNotifierProvider(create: (_) => DeviceManager()),
       ],
       child: const CheeseKeeperApp(),
     ),

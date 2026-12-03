@@ -1,181 +1,218 @@
-import 'package:flutter/material.dart';
 import 'package:barcode_scan2/barcode_scan2.dart';
-import '../../core/utils/validators.dart';
-import '../../core/services/blockchain_service.dart';
-import '../../core/services/storage_service.dart';
-import 'dart:convert';
-import '../../core/services/crypto_service.dart';
-import 'package:web3dart/web3dart.dart';
-import '../../core/services/transaction_service.dart';
-import '../../core/models/transaction.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
+import '../../core/device/ck_protocol.dart';
+import '../../core/device/device_manager.dart';
+import '../../core/models/transaction.dart';
+import '../../core/services/chain_service.dart';
+import '../../core/services/transaction_service.dart';
+import '../../core/services/wallet_service.dart';
+import '../../core/state/wallet_session.dart';
+import '../../core/utils/validators.dart';
+import '../../widgets/device_widgets.dart';
+
+/// Sending = password + CheeseKeeper (button press) -> key decrypted in
+/// memory -> transaction signed on the phone -> key wiped -> broadcast.
 class SendPage extends StatefulWidget {
-  const SendPage({Key? key}) : super(key: key);
+  const SendPage({super.key});
 
   @override
-  _SendPageState createState() => _SendPageState();
+  State<SendPage> createState() => _SendPageState();
 }
 
 class _SendPageState extends State<SendPage> {
-  final TextEditingController _addressController = TextEditingController();
-  final TextEditingController _amountController = TextEditingController();
-  final TextEditingController _passwordController = TextEditingController();
+  final _to = TextEditingController();
+  final _amount = TextEditingController();
+  final _password = TextEditingController();
   String? _error;
-  bool _sending = false;
+  String? _status;
+  bool _busy = false;
 
-  Future<void> _scanAddress() async {
-    try {
-      final result = await BarcodeScanner.scan();
-      if (result.rawContent.isNotEmpty) {
-        setState(() => _addressController.text = result.rawContent.trim());
-      }
-    } catch (_) {}
+  @override
+  void dispose() {
+    _to.dispose();
+    _amount.dispose();
+    _password.dispose();
+    super.dispose();
   }
 
-  Future<void> _validateAndSend() async {
-    final address = _addressController.text.trim();
-    final amount = _amountController.text.trim();
+  bool get _canScan => !kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
 
-    if (Validators.validateNotEmpty(address) != null) {
-      setState(() => _error = "Recipient address required.");
-      return;
+  Future<void> _scan() async {
+    try {
+      final result = await BarcodeScanner.scan();
+      var text = result.rawContent.trim();
+      // Accept EIP-681 style "ethereum:0xabc...@1?value=..." QR codes.
+      final m = RegExp(r'0x[0-9a-fA-F]{40}').firstMatch(text);
+      if (m != null) text = m.group(0)!;
+      if (text.isNotEmpty) setState(() => _to.text = text);
+    } catch (e) {
+      setState(() => _error = 'Camera unavailable: $e');
     }
-    if (!Validators.isValidPublicKey(address)) {
-      setState(() => _error = "Invalid address format.");
-      return;
-    }
-    if (Validators.validateNotEmpty(amount) != null) {
-      setState(() => _error = "Amount required.");
-      return;
-    }
-    if (double.tryParse(amount) == null || double.parse(amount) <= 0) {
-      setState(() => _error = "Enter a valid amount.");
-      return;
-    }
+  }
 
-    final password = _passwordController.text.trim();
-    if (password.isEmpty) {
-      setState(() => _error = "Password required to sign transaction.");
-      return;
+  Future<void> _review() async {
+    final session = context.read<WalletSession>();
+    setState(() => _error = null);
+    final to = _to.text.trim();
+    final addrProblem = Validators.addressProblem(to);
+    if (addrProblem != null) return setState(() => _error = addrProblem);
+    if (to.toLowerCase() == session.address!.toLowerCase()) {
+      return setState(() => _error = 'That is your own address.');
     }
+    BigInt value;
+    try {
+      value = EthUnits.parseEther(_amount.text);
+    } on FormatException catch (e) {
+      return setState(() => _error = e.message);
+    }
+    if (value <= BigInt.zero) return setState(() => _error = 'Enter an amount above 0.');
+    if (_password.text.isEmpty) return setState(() => _error = 'Enter your password to approve.');
 
     setState(() {
-      _sending = true;
-      _error = null;
+      _busy = true;
+      _status = 'Checking balance and fees…';
     });
-
     try {
-      // Load user for encrypted private key
-      final user = await StorageService.loadUser();
-      if (user == null || user.encryptedPrivateKey == null) {
-        setState(() => _error = 'Wallet not initialized.');
-        return;
+      final chain = await ChainService.status();
+      final fee = await ChainService.quote();
+      final balance = await ChainService.balanceWei(session.address!);
+      if (balance < value + fee.maxFee) {
+        throw ChainException('Not enough ETH: you have ${EthUnits.formatEther(balance)} ETH, '
+            'this needs ${EthUnits.formatEther(value + fee.maxFee)} ETH including the network fee.');
       }
-      final enc = json.decode(user.encryptedPrivateKey!);
-      final privHex = CryptoService.decryptAES(enc['ciphertext'], enc['iv'], password);
-      if (privHex == null) {
-        setState(() => _error = 'Incorrect password.');
-        return;
-      }
-
-      final creds = EthPrivateKey.fromHex(privHex);
-      final to = EthereumAddress.fromHex(address);
-      // Convert amount to EtherAmount properly (EtherUnit.ether already handles the wei conversion)
-      final ethAmount = EtherAmount.fromUnitAndValue(EtherUnit.ether, double.parse(amount));
-
-      final txHash = await BlockchainService.sendEth(
-        credentials: creds,
-        to: to,
-        amount: ethAmount,
-      );
-
-      // Persist in local history for demo
-      final fromAddr = (await creds.extractAddress()).hexEip55;
-      await TransactionService.add(WalletTransaction(
-        hash: txHash,
-        from: fromAddr,
-        to: address,
-        amount: double.parse(amount),
-        timestamp: DateTime.now(),
-        status: 'Pending',
-      ));
-
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Transaction sent: $txHash')),
-      );
-      _amountController.clear();
-
+      final confirmed = await _confirmDialog(to, value, fee, chain);
+      if (confirmed != true) return;
+      await _sign(to, value, fee, chain);
     } catch (e) {
-      setState(() => _error = "Error sending transaction: ${e.toString()}");
+      setState(() => _error = e is CkDeviceException ? e.message : e.toString());
     } finally {
-      setState(() => _sending = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _status = null;
+        });
+      }
     }
+  }
+
+  Future<bool?> _confirmDialog(String to, BigInt value, FeeQuote fee, ChainStatus chain) {
+    Widget row(String k, String v) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            SizedBox(width: 90, child: Text(k)),
+            Expanded(child: SelectableText(v, style: const TextStyle(fontFamily: 'monospace'))),
+          ]),
+        );
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Review payment'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          row('To', to),
+          row('Amount', '${EthUnits.formatEther(value, decimals: 18)} ETH'),
+          row('Max fee', '${EthUnits.formatEther(fee.maxFee, decimals: 8)} ETH'),
+          row('Total', '${EthUnits.formatEther(value + fee.maxFee, decimals: 8)} ETH'),
+          row('Network', '${chain.networkName} (id ${chain.chainId})'),
+          const SizedBox(height: 12),
+          const Text('Next, press the button on your CheeseKeeper to sign.'),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Approve')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _sign(String to, BigInt value, FeeQuote fee, ChainStatus chain) async {
+    final session = context.read<WalletSession>();
+    final dm = context.read<DeviceManager>();
+    final vault = session.vault!;
+    final messenger = ScaffoldMessenger.of(context);
+
+    setState(() => _status = 'Connecting to your CheeseKeeper…');
+    if (!dm.isConnected) await dm.connectSaved(vault.deviceId!);
+    if (!mounted) return;
+    setState(() => _status = 'Waiting for the device…');
+    final prompt = ButtonPrompt(context, action: 'sign this payment', onCancel: () => dm.client.cancel());
+    final secrets = await WalletService.unlock(
+      client: dm.client,
+      vault: vault,
+      password: _password.text,
+      onButton: prompt.show,
+    ).whenComplete(prompt.close);
+
+    String hash;
+    try {
+      setState(() => _status = 'Signing and broadcasting…');
+      hash = await ChainService.sendEth(privateKey: secrets.privateKey, to: to, valueWei: value, fee: fee);
+    } finally {
+      secrets.dispose();
+    }
+    _password.clear();
+    await TransactionService.add(WalletTransaction(
+      hash: hash,
+      from: vault.address,
+      to: to,
+      valueWei: value,
+      timestamp: DateTime.now(),
+      status: 'Pending',
+      chainId: chain.chainId,
+    ));
+    _amount.clear();
+    messenger.showSnackBar(SnackBar(content: Text('Sent! Transaction ${hash.substring(0, 12)}…')));
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Send Crypto')),
-      body: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          children: [
-            TextField(
-              controller: _addressController,
-              decoration: InputDecoration(
-                labelText: "Recipient Address",
-                border: const OutlineInputBorder(),
-                suffixIcon: IconButton(
-                  icon: const Icon(Icons.qr_code_scanner),
-                  onPressed: _scanAddress,
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: _amountController,
-              decoration: const InputDecoration(
-                labelText: "Amount (ETH)",
-                border: OutlineInputBorder(),
-              ),
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: _passwordController,
-              obscureText: true,
-              decoration: const InputDecoration(
-                labelText: "Password",
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 16),
-            if (_error != null)
-              Text(
-                _error!,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
-              ),
-            const SizedBox(height: 16),
-            ElevatedButton(
-              onPressed: _sending ? null : _validateAndSend,
-              child: _sending 
-                ? const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: 16, height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
-                      ),
-                      SizedBox(width: 8),
-                      Text("Sending...")
-                    ],
-                  )
-                : const Text("Send"),
-            ),
-          ],
-        ),
+      appBar: AppBar(
+        title: const Text('Send ETH'),
+        actions: const [Padding(padding: EdgeInsets.only(right: 16), child: DeviceStatusChip())],
       ),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        TextField(
+          controller: _to,
+          enabled: !_busy,
+          autocorrect: false,
+          decoration: InputDecoration(
+            labelText: 'Recipient address',
+            hintText: '0x…',
+            suffixIcon: _canScan
+                ? IconButton(icon: const Icon(Icons.qr_code_scanner), onPressed: _busy ? null : _scan)
+                : null,
+          ),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _amount,
+          enabled: !_busy,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(labelText: 'Amount (ETH)', hintText: '0.1'),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _password,
+          enabled: !_busy,
+          obscureText: true,
+          decoration: const InputDecoration(labelText: 'Password'),
+          onSubmitted: (_) => _review(),
+        ),
+        const SizedBox(height: 20),
+        ElevatedButton.icon(
+          onPressed: _busy ? null : _review,
+          icon: _busy
+              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.verified_user_outlined),
+          label: Text(_busy ? 'Working…' : 'Review & sign with CheeseKeeper'),
+        ),
+        if (_status != null) ...[const SizedBox(height: 12), Text(_status!, textAlign: TextAlign.center)],
+        if (_error != null) ...[const SizedBox(height: 16), MessageBanner(_error!)],
+      ]),
     );
   }
 }
