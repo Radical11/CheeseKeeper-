@@ -46,7 +46,8 @@ class DeviceInfo {
         maxFailures = j['maxFailures'] as int? ?? 0,
         lockedMs = j['lockedMs'] as int? ?? 0,
         requiresButton = j['button'] as bool? ?? true,
-        session = j['session'] as bool? ?? false;
+        session = j['session'] as bool? ?? false,
+        display = j['display'] as bool? ?? false;
 
   final String firmware;
   final int protocol;
@@ -59,12 +60,15 @@ class DeviceInfo {
   final int lockedMs;
   final bool requiresButton;
   final bool session;
+
+  /// The device has its own screen (OLED): it shows each request there.
+  final bool display;
 }
 
 /// Result of the session handshake.
 class HelloInfo {
   HelloInfo(this.firmware, this.protocol, this.provisioned, this.identity,
-      {this.paired = false, this.sessionOpen = true});
+      {this.paired = false, this.sessionOpen = true, this.display = false});
   final String firmware;
   final int protocol;
   final bool provisioned;
@@ -78,6 +82,9 @@ class HelloInfo {
 
   /// The device's long-term P-256 identity key (pinned at pairing).
   final Uint8List identity;
+
+  /// The device has its own screen (OLED).
+  final bool display;
 
   String get fingerprint => identityFingerprint(identity);
 }
@@ -333,8 +340,10 @@ class CkClient {
       final paired = r['paired'] as bool? ?? false;
       final provisioned = r['provisioned'] as bool? ?? false;
       final fw = r['fw'] as String? ?? '?';
+      final display = r['display'] as bool? ?? false;
       if (paired && pairingKey == null) {
-        _hello = HelloInfo(fw, proto, provisioned, identity, paired: true, sessionOpen: false);
+        _hello = HelloInfo(fw, proto, provisioned, identity,
+            paired: true, sessionOpen: false, display: display);
         return _hello!;
       }
       try {
@@ -350,7 +359,7 @@ class CkClient {
       } on FormatException {
         throw CkDeviceException('handshake_failed');
       }
-      _hello = HelloInfo(fw, proto, provisioned, identity, paired: paired);
+      _hello = HelloInfo(fw, proto, provisioned, identity, paired: paired, display: display);
       return _hello!;
     } finally {
       eph.dispose();

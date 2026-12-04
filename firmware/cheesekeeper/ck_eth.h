@@ -55,6 +55,13 @@ void checksumAddress(const uint8_t addr[20], char* out);
 // Lower-case address "0x...". out: 43 bytes.
 void hexAddress(const uint8_t addr[20], char* out);
 
+// Symbol and decimals of a token the device knows (the issuers' official
+// deployments), or nullptr: an unknown token's symbol could be anything.
+const char* knownTokenSymbol(uint64_t chainId, const uint8_t contract[20], unsigned* decimals);
+
+// Display name of a well-known chain ("Sepolia testnet"), or nullptr.
+const char* knownChainName(uint64_t chainId);
+
 // One human-readable description for the device's own display / log, e.g.
 // "Send 0.5 ETH to 0xAb..Cd on Sepolia testnet (chain 11155111), max fee
 // 0.000042 ETH, nonce 4".

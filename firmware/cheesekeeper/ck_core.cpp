@@ -237,6 +237,38 @@ bool Device::begin() {
   return true;
 }
 
+Status Device::status() const {
+  Status st;
+  uint32_t now = p_.nowMs();
+  st.faulted = faulted_;
+  st.provisioned = provisioned_;
+  st.connected = connected_;
+  st.session = session_;
+  st.lockedMs = (locked_ && !timeReached(now, lockUntil_)) ? lockUntil_ - now : 0;
+  st.failures = failures_;
+  st.maxFailures = cfg_.maxFailures;
+  switch (pending_) {
+    case Pending::Provision: st.prompt = Prompt::Pair; break;
+    case Pending::Sign: st.prompt = Prompt::Sign; break;
+    case Pending::Wipe: st.prompt = Prompt::Erase; break;
+    default: st.prompt = Prompt::None; break;
+  }
+  if (pending_ != Pending::None) {
+    uint32_t deadline = pendingSince_ + cfg_.buttonTimeoutMs;
+    st.promptMsLeft = timeReached(now, deadline) ? 0 : deadline - now;
+    st.promptElapsedMs = now - pendingSince_;
+    if (pending_ == Pending::Sign) st.tx = &pendingTx_;
+  }
+  st.notice = notice_;
+  st.noticeAgeMs = now - noticeAt_;
+  return st;
+}
+
+void Device::note(const char* code) {
+  notice_ = code;
+  noticeAt_ = p_.nowMs();
+}
+
 LedMode Device::ledMode() const {
   if (faulted_) return LedMode::Fault;
   if (pending_ != Pending::None) return LedMode::AwaitingButton;
@@ -248,6 +280,7 @@ void Device::onConnect() {
   connected_ = true;
   closeSession();
   clearChallenge();
+  if (pending_ != Pending::None) note("cancelled");
   clearPending();
 }
 
@@ -255,6 +288,7 @@ void Device::onDisconnect() {
   connected_ = false;
   closeSession();
   clearChallenge();
+  if (pending_ != Pending::None) note("cancelled");
   clearPending();
 }
 
@@ -268,6 +302,7 @@ void Device::tick() {
       timeReached(now, pendingSince_ + cfg_.buttonTimeoutMs)) {
     int32_t id = pendingId_;
     clearPending();
+    note("button_timeout");
     replySealed_ = true;  // pending requests always came in sealed
     sendError(id, "button_timeout");
   }
@@ -419,6 +454,7 @@ void Device::cmdHello(int32_t id, const char* epkHex) {
   // A new session replaces the old one and anything it had in flight.
   closeSession();
   clearChallenge();
+  if (pending_ != Pending::None) note("cancelled");
   clearPending();
 
   // Paired device: the session also needs the phone's pairing key (z3), so
@@ -465,6 +501,7 @@ void Device::cmdHello(int32_t id, const char* epkHex) {
   doc["fw"] = CK_FW_VERSION;
   doc["provisioned"] = provisioned_;
   doc["paired"] = paired;
+  doc["display"] = display_;
   doc["epk"] = epk;
   doc["idk"] = idk;
   doc["conf"] = confHex;
@@ -496,6 +533,7 @@ void Device::cmdInfo(int32_t id) {
   doc["button"] = cfg_.requireButton;
   doc["pending"] = pending_ != Pending::None;
   doc["session"] = session_;
+  doc["display"] = display_;
   static char out[MAX_OUT];
   serializeJson(doc, out, sizeof(out));
   emit(out);
@@ -584,12 +622,14 @@ bool Device::checkProof(int32_t id, const char* label, const char* proofHex,
   if (!match) {
     if (failures_ >= cfg_.maxFailures) {
       factoryReset();
+      note("wiped");
       sendError(id, "wiped");
       closeSession();
       return false;
     }
     uint32_t delay = lockoutDelayMs(failures_);
     if (cfg_.fastLockout) delay /= 10;
+    note("bad_proof");
     sendError(id, "bad_proof", delay);
     return false;
   }
@@ -617,6 +657,7 @@ void Device::cmdSign(int32_t id, const char* proofHex, const char* unwrapHex,
   const char* refusal = parseTransaction(tx, txLen, summary);
   if (refusal != nullptr) {
     secureZero(unwrap, sizeof(unwrap));
+    note(refusal);  // the user sees on the device why nothing was signed
     return sendError(id, refusal);
   }
   keccak256(tx, txLen, hash);
@@ -633,12 +674,14 @@ void Device::cmdSign(int32_t id, const char* proofHex, const char* unwrapHex,
     secureZero(unwrap, sizeof(unwrap));
     if (failures_ >= cfg_.maxFailures) {
       factoryReset();
+      note("wiped");
       sendError(id, "wiped");
       closeSession();
       return;
     }
     uint32_t delay = lockoutDelayMs(failures_);
     if (cfg_.fastLockout) delay /= 10;
+    note("bad_proof");
     return sendError(id, "bad_proof", delay);  // already counted by checkProof()
   }
   if (!clearFailures()) {
@@ -679,6 +722,7 @@ void Device::cmdCancel(int32_t id) {
   if (pending_ == Pending::None) return sendOk(id);
   int32_t pid = pendingId_;
   clearPending();
+  note("cancelled");
   sendError(pid, "cancelled");
   if (id != pid) sendOk(id);
 }
@@ -713,6 +757,7 @@ void Device::completePending() {
     if (!ok) {
       clearPending();
       factoryReset();
+      note("storage_error");
       return sendError(id, "storage_error");
     }
     memcpy(authKey_, pendingAuth_, KEY_LEN);
@@ -724,13 +769,16 @@ void Device::completePending() {
     hexEncode(walletPub_, PUB_LEN, pubHex);
     doc["pub"] = pubHex;
     clearPending();
+    note("paired");
     serializeJson(doc, out, sizeof(out));
     return emit(out);
   }
 
   if (kind == Pending::Wipe) {
     clearPending();
-    if (!factoryReset()) return sendError(id, "storage_error");
+    bool reset = factoryReset();
+    note(reset ? "erased" : "storage_error");
+    if (!reset) return sendError(id, "storage_error");
     doc["wiped"] = true;
     serializeJson(doc, out, sizeof(out));
     emit(out);
@@ -745,6 +793,7 @@ void Device::completePending() {
   static char txJson[512];
   summaryJson(pendingTx_, txJson, sizeof(txJson));
   clearPending();
+  note(ok ? "signed" : "crypto_error");
   if (!ok) return sendError(id, "crypto_error");
   char sigHex[129];
   hexEncode(sig, sizeof(sig), sigHex);

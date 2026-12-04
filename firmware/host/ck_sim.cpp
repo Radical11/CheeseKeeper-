@@ -6,6 +6,10 @@
 // Usage: ck_sim [--state FILE] [--auto-button MS] [--no-button]
 //               [--button-timeout MS] [--challenge-ttl MS] [--max-failures N]
 //               [--fast-lockout]   (lockout delays divided by 10, for tests)
+//               [--screen-dir DIR] (act as if an OLED is fitted: every new
+//                                   frame goes to DIR/screen-NNN.pbm, its
+//                                   text to DIR/screens.txt)
+//        ck_sim --render-samples DIR   (draw example screens and exit)
 //
 // Lines on stdin that start with '!' control the simulator instead:
 //   !button      press the confirmation button
@@ -13,6 +17,7 @@
 //   !disconnect  drop the "Bluetooth" connection (and reconnect)
 //   !reboot      power-cycle the device (state reloads from --state)
 //   !quit        exit
+#define _CRT_SECURE_NO_WARNINGS  // fopen for the screen images
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +36,7 @@
 #include <thread>
 
 #include "ck_core.h"
+#include "ck_ui.h"
 
 #ifndef _WIN32
 #error "ck_sim uses Windows CNG (bcrypt) for its crypto; build it on Windows"
@@ -282,7 +288,229 @@ struct Options {
   std::string statePath;
   long autoButtonMs = -1;
   ck::Config config;
+  std::string screenDir;
+  std::string samplesDir;
 };
+
+// ------------------------------------------------------------------ screen --
+
+// Fingerprint as the app and the ESP32 show it: SHA-256 of the identity key,
+// first 8 bytes, in groups of four hex digits.
+std::string fingerprintOf(const uint8_t* pub) {
+  uint8_t h[32] = {0};
+  BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(pub),
+             static_cast<ULONG>(ck::PUB_LEN), h, 32);
+  char out[24];
+  snprintf(out, sizeof(out), "%02X%02X-%02X%02X-%02X%02X-%02X%02X", h[0], h[1], h[2], h[3], h[4],
+           h[5], h[6], h[7]);
+  return out;
+}
+
+// Binary PBM (P4): 1 = lit pixel.
+bool writePbm(const std::string& path, const ck::Canvas& c) {
+  FILE* f = fopen(path.c_str(), "wb");
+  if (!f) return false;
+  fprintf(f, "P4\n%d %d\n", ck::SCREEN_W, ck::SCREEN_H);
+  for (int y = 0; y < ck::SCREEN_H; y++) {
+    uint8_t row[ck::SCREEN_W / 8] = {0};
+    for (int x = 0; x < ck::SCREEN_W; x++) {
+      if (c.pixel(x, y)) row[x >> 3] |= static_cast<uint8_t>(0x80 >> (x & 7));
+    }
+    fwrite(row, 1, sizeof(row), f);
+  }
+  fclose(f);
+  return true;
+}
+
+void appendText(const std::string& dir, const std::string& name, const ck::Canvas& c) {
+  FILE* f = fopen((dir + "/screens.txt").c_str(), "ab");
+  if (!f) return;
+  fprintf(f, "== %s\n", name.c_str());
+  for (int i = 0; i < c.lines; i++) fprintf(f, "%s\n", c.text[i]);
+  fclose(f);
+}
+
+// Records every distinct frame the device would put on its screen.
+class ScreenRecorder {
+ public:
+  explicit ScreenRecorder(std::string dir) : dir_(std::move(dir)) {}
+  void update(const ck::Device& d, uint32_t resetHoldLeft = 0) {
+    std::string fp = fingerprintOf(d.identityPub());
+    ck::UiExtras ex;
+    ex.fingerprint = fp.c_str();
+    ex.name = "CheeseKeeper-SIM0";
+    ex.resetHoldMsLeft = resetHoldLeft;
+    auto c = std::make_unique<ck::Canvas>();
+    ck::renderScreen(d.status(), ex, *c);
+    if (last_ && *c == *last_) return;
+    char name[32];
+    snprintf(name, sizeof(name), "screen-%03u.pbm", count_++);
+    writePbm(dir_ + "/" + name, *c);
+    appendText(dir_, name, *c);
+    last_ = std::move(c);
+  }
+
+ private:
+  std::string dir_;
+  std::unique_ptr<ck::Canvas> last_;
+  unsigned count_ = 0;
+};
+
+// u256 (big-endian) from a decimal string.
+void setU256(const char* dec, uint8_t out[32]) {
+  memset(out, 0, 32);
+  for (; *dec; dec++) {
+    unsigned carry = static_cast<unsigned>(*dec - '0');
+    for (int i = 31; i >= 0; i--) {
+      unsigned v = out[i] * 10u + carry;
+      out[i] = static_cast<uint8_t>(v & 0xff);
+      carry = v >> 8;
+    }
+  }
+}
+
+void setAddress(const char* hex40, uint8_t out[20]) { ck::hexDecode(hex40, out, 20); }
+
+// Draws the screens a user can meet, for review and for the docs, and checks
+// the fee rounding. Returns the process exit code.
+int renderSamples(const std::string& dir) {
+  int failures = 0;
+  struct Case {
+    const char* in;
+    size_t max;
+    const char* out;  // nullptr: must not fit
+  };
+  const Case cases[] = {
+      {"0.000441000000021", 17, "0.000441000000021"},
+      {"0.000441000000021", 9, "0.0004411"},
+      {"0.00042", 9, "0.00042"},
+      {"9.9999", 3, "10"},
+      {"0.99999", 3, "1"},
+      {"1.25", 3, "1.3"},
+      {"1.2000001", 4, "1.21"},
+      {"0.0000000001", 9, "0.0000001"},
+      {"123456", 3, nullptr},
+      {"123456.5", 5, nullptr},
+  };
+  for (const Case& t : cases) {
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s", t.in);
+    bool ok = ck::roundUpDecimal(buf, t.max);
+    bool pass = t.out ? (ok && strcmp(buf, t.out) == 0) : !ok;
+    if (!pass) {
+      fprintf(stderr, "roundUpDecimal(%s, %u) gave %s (%s)\n", t.in, (unsigned)t.max, buf,
+              ok ? "fits" : "no fit");
+      failures++;
+    }
+  }
+
+  const char* fp = "3F9A-07C2-B14E-8D55";
+  ck::UiExtras ex;
+  ex.fingerprint = fp;
+  ex.name = "CheeseKeeper-1A2B";
+  auto c = std::make_unique<ck::Canvas>();
+  auto shot = [&](const char* name, const ck::Status& st, const ck::UiExtras& e) {
+    ck::renderScreen(st, e, *c);
+    writePbm(dir + "/" + name + ".pbm", *c);
+    appendText(dir, name, *c);
+  };
+
+  ck::Status idle;
+  idle.maxFailures = 10;
+  shot("01-not-set-up", idle, ex);
+  idle.provisioned = true;
+  idle.connected = true;
+  idle.session = true;
+  shot("02-ready", idle, ex);
+
+  ck::Status pair;
+  pair.connected = pair.session = true;
+  pair.prompt = ck::Prompt::Pair;
+  pair.promptMsLeft = 27400;
+  shot("03-pair", pair, ex);
+
+  // 0.05 ETH on Sepolia, EIP-1559.
+  ck::TxSummary eth;
+  eth.type = 2;
+  eth.chainId = 11155111;
+  eth.nonce = 7;
+  eth.gasLimit = 21000;
+  setAddress("5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", eth.to);
+  memcpy(eth.recipient, eth.to, 20);
+  setU256("50000000000000000", eth.amount);
+  setU256("441000000021000", eth.maxFee);
+  ck::Status sign;
+  sign.provisioned = sign.connected = sign.session = true;
+  sign.prompt = ck::Prompt::Sign;
+  sign.tx = &eth;
+  sign.promptMsLeft = 28200;
+  sign.promptElapsedMs = 1800;
+  shot("04-sign-eth", sign, ex);
+  sign.promptMsLeft = 24100;
+  sign.promptElapsedMs = 5900;
+  shot("05-sign-eth-details", sign, ex);
+
+  // 1,250.5 USDC on mainnet.
+  ck::TxSummary usdc = eth;
+  usdc.chainId = 1;
+  usdc.token = true;
+  setAddress("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", usdc.to);
+  setAddress("fb6916095ca1df60bb79ce92ce3ea74c37c5d359", usdc.recipient);
+  setU256("1250500000", usdc.amount);
+  setU256("2100000000000000", usdc.maxFee);
+  sign.tx = &usdc;
+  sign.promptMsLeft = 29000;
+  sign.promptElapsedMs = 1000;
+  shot("06-sign-usdc-mainnet", sign, ex);
+  sign.promptElapsedMs = 4500;
+  shot("07-sign-usdc-details", sign, ex);
+
+  // A token the device does not know, on a chain it does not know.
+  ck::TxSummary odd = usdc;
+  odd.chainId = 137;
+  setAddress("2791bca1f2de4661ed88a30c99a7a9449aa84174", odd.to);
+  setU256("1000000000000000000000000", odd.amount);
+  sign.tx = &odd;
+  sign.promptElapsedMs = 1000;
+  shot("08-sign-unknown-token", sign, ex);
+
+  ck::Status erase;
+  erase.provisioned = erase.connected = erase.session = true;
+  erase.prompt = ck::Prompt::Erase;
+  erase.promptMsLeft = 19000;
+  shot("09-erase", erase, ex);
+
+  ck::Status notice = idle;
+  notice.notice = "signed";
+  shot("10-signed", notice, ex);
+  notice.notice = "unsupported_tx";
+  shot("11-refused", notice, ex);
+  notice.notice = "bad_proof";
+  notice.failures = 3;
+  shot("12-wrong-password", notice, ex);
+  notice.notice = "button_timeout";
+  shot("13-timed-out", notice, ex);
+
+  ck::Status locked = idle;
+  locked.failures = 5;
+  locked.lockedMs = 299000;
+  shot("14-locked", locked, ex);
+
+  ck::UiExtras hold = ex;
+  hold.resetHoldMsLeft = 6200;
+  shot("15-reset-hold", idle, hold);
+
+  ck::Status fault;
+  fault.faulted = true;
+  shot("16-fault", fault, ex);
+
+  if (failures) {
+    fprintf(stderr, "ck_sim: %d ui check(s) failed\n", failures);
+    return 1;
+  }
+  fprintf(stderr, "ck_sim: samples written to %s\n", dir.c_str());
+  return 0;
+}
 
 bool parseArgs(int argc, char** argv, Options& o) {
   for (int i = 1; i < argc; i++) {
@@ -307,6 +535,10 @@ bool parseArgs(int argc, char** argv, Options& o) {
       o.config.maxFailures = static_cast<uint32_t>(v);
     } else if (a == "--fast-lockout") {
       o.config.fastLockout = true;
+    } else if (a == "--screen-dir" && i + 1 < argc) {
+      o.screenDir = argv[++i];
+    } else if (a == "--render-samples" && i + 1 < argc) {
+      o.samplesDir = argv[++i];
     } else {
       fprintf(stderr, "unknown or incomplete argument: %s\n", a.c_str());
       return false;
@@ -320,9 +552,14 @@ bool parseArgs(int argc, char** argv, Options& o) {
 int main(int argc, char** argv) {
   Options opt;
   if (!parseArgs(argc, argv, opt)) return 2;
+  if (!opt.samplesDir.empty()) return renderSamples(opt.samplesDir);
 
   HostPlatform platform(opt.statePath);
   auto device = std::make_unique<ck::Device>(platform, opt.config);
+  const bool screen = !opt.screenDir.empty();
+  std::unique_ptr<ScreenRecorder> recorder;
+  if (screen) recorder = std::make_unique<ScreenRecorder>(opt.screenDir);
+  device->setDisplay(screen);
   if (!device->begin()) {
     fprintf(stderr, "ck_sim: self-test failed\n");
   }
@@ -362,6 +599,7 @@ int main(int argc, char** argv) {
         device->factoryReset();
         device->onDisconnect();
         device->onConnect();
+        device->note("erased");
         fprintf(stderr, "ck_sim: factory reset by button hold\n");
       } else if (line == "!disconnect") {
         device->onDisconnect();
@@ -369,6 +607,7 @@ int main(int argc, char** argv) {
       } else if (line == "!reboot") {
         platform.reboot();
         device = std::make_unique<ck::Device>(platform, opt.config);
+        device->setDisplay(screen);
         device->begin();
         device->onConnect();
       } else {
@@ -387,6 +626,7 @@ int main(int argc, char** argv) {
     }
 
     device->tick();
+    if (recorder) recorder->update(*device);
     if (eof && batch.empty()) {
       std::lock_guard<std::mutex> lock(qMutex);
       if (queue.empty() && !pending) break;

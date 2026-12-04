@@ -69,9 +69,13 @@ tag closes the session (`bad_session`); the phone must `hello` again.
 
 ```
 → {"id":1,"cmd":"hello","epk":"<phone ephemeral P-256 public key, 65 bytes hex>"}
-← {"id":1,"ok":true,"proto":3,"fw":"3.0.0","provisioned":true,"paired":true,
-   "epk":"<device ephemeral key>","idk":"<device identity key>","conf":"<hex(32)>"}
+← {"id":1,"ok":true,"proto":3,"fw":"3.1.0","provisioned":true,"paired":true,
+   "display":true,"epk":"<device ephemeral key>","idk":"<device identity key>","conf":"<hex(32)>"}
 ```
+
+`display` (also in `info`) says the device has its own screen; the app then
+tells the user to check the request there. It is informational only: nothing
+in the protocol depends on it.
 
 Both sides compute (`‖` is concatenation, labels are ASCII, MACs are
 HMAC-SHA256):
@@ -142,8 +146,8 @@ Every request has a `cmd` and an integer `id`, echoed in the response.
 
 ```json
 → {"id":7,"cmd":"info"}
-← {"id":7,"ok":true,"fw":"3.0.0","proto":3,"provisioned":true,"paired":true,"failures":0,
-   "maxFailures":10,"lockedMs":0,"button":true,"pending":false,"session":true}
+← {"id":7,"ok":true,"fw":"3.1.0","proto":3,"provisioned":true,"paired":true,"failures":0,
+   "maxFailures":10,"lockedMs":0,"button":true,"pending":false,"session":true,"display":true}
 ```
 
 ### provision
@@ -208,9 +212,10 @@ dapp drains a wallet. A refusal is not a password failure and does not touch
 the counter.
 
 If the transaction passes, the device computes `keccak256(tx)` itself, checks
-the proof against it, prints its reading on the serial console (for example
-`Send 0.5 ETH to 0xAb…Cd on Sepolia testnet (chain 11155111). Max fee
-0.000063 ETH, nonce 4.`; a display could show the same line), and asks for the
+the proof against it, shows its reading on its screen (network, amount, full
+recipient address; then maximum fee, nonce and token contract) and prints it
+on the serial console (for example `Send 0.5 ETH to 0xAb…Cd on Sepolia testnet
+(chain 11155111). Max fee 0.000063 ETH, nonce 4.`), and asks for the
 button. Both the `pending` reply and the final reply carry its reading:
 
 ```json

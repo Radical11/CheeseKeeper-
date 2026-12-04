@@ -5,9 +5,10 @@ private key is stored on the device, encrypted under a key that needs the
 user's password and a random secret that never leaves the device. The phone
 talks to it over an encrypted Bluetooth LE session that, once paired, only
 that phone can open. The device decodes each unsigned transaction itself,
-refuses anything but a plain ETH or ERC-20 transfer, prints what it is about
-to sign, and signs (secp256k1) only after a password proof and a press of the
-BOOT button. See [../docs/PROTOCOL.md](../docs/PROTOCOL.md).
+refuses anything but a plain ETH or ERC-20 transfer, shows what it is about
+to sign (on an optional OLED screen, and on the serial console), and signs
+(secp256k1) only after a password proof and a press of the BOOT button. See
+[../docs/PROTOCOL.md](../docs/PROTOCOL.md).
 
 **Upgrading from 2.x:** protocol 3 is not compatible with 2.x. After
 flashing, the device counts as empty: set the wallet up again in the app
@@ -18,8 +19,10 @@ from your recovery phrase.
 | `cheesekeeper/cheesekeeper.ino` | ESP32 platform layer: BLE, NVS storage, LED, button |
 | `cheesekeeper/ck_core.h/.cpp` | Portable protocol + security state machine (no ESP32 code) |
 | `cheesekeeper/ck_eth.h/.cpp` | Keccak-256, strict RLP decoding and the signing policy (portable) |
+| `cheesekeeper/ck_ui.h/.cpp`, `ck_font.h` | What the screen shows: every screen drawn into a 128x64 frame (portable) |
+| `cheesekeeper/ck_oled.h` | SSD1306 / SH1106 I2C driver (ESP32 only) |
 | `cheesekeeper/ck_config.h` | Pins, limits, UUIDs |
-| `host/` | Builds `ck_core` for Windows as `ck_sim.exe` (used by the app's tests) |
+| `host/` | Builds `ck_core` for Windows as `ck_sim.exe` (used by the app's tests); `screens_to_png.py` turns its screen frames into a picture |
 | `diagnostics/hw_check/` | Hardware check sketch for a new board |
 
 ## Requirements
@@ -31,7 +34,7 @@ from your recovery phrase.
 - Library **ArduinoJson 7.x**.
 
 **Partition scheme:** the firmware uses mbedTLS PSA crypto (P-256, AES-GCM,
-secp256k1). The classic ESP32 build fills about 95 % of the default 1.25 MB
+secp256k1). The classic ESP32 build fills about 97 % of the default 1.25 MB
 app partition, so use *Tools → Partition Scheme → Huge APP* (FQBN suffix
 `:PartitionScheme=huge_app`) to leave headroom; ESP32-S3 and ESP32-C3 builds
 fit the default comfortably. Huge APP drops OTA, which this firmware does not
@@ -55,7 +58,8 @@ arduino-cli monitor -p COM5 -c baudrate=115200
 Serial output at boot:
 
 ```
-=== CheeseKeeper firmware 3.0.0 ===
+=== CheeseKeeper firmware 3.1.0 ===
+[ck] screen found (SDA 21, SCL 22)
 [ck] self-test ok; provisioned=no failures=0
 [ck] device fingerprint E375-4D60-BD32-5038
 [ck] advertising as CheeseKeeper-1A2B (ok)
@@ -89,6 +93,53 @@ or secrets.
 Change them in `ck_config.h` if your board differs. A board without a user
 LED works fine; you just lose the status display. To add one: GPIO 2 →
 330 Ω → LED anode, LED cathode → GND.
+
+## Screen (optional, recommended)
+
+A 128x64 monochrome OLED on I2C turns the device into a "what you see is what
+you sign" wallet: before you press BOOT it shows, from its own decoding of
+the transaction, the network, the amount, the **full** recipient address
+(in groups of four characters) and, on a second page that alternates every
+4 s, the maximum fee, the nonce and the token contract. A hacked phone can
+lie on its own display but not on this one.
+
+Any 0.96" SSD1306 or 1.3" SH1106 module works (4 pins, address 0x3C or 0x3D,
+about 3 USD). Wire it to 3.3 V:
+
+| OLED pin | ESP32 | ESP32-S3 | ESP32-C3 |
+|---|---|---|---|
+| VCC | 3V3 | 3V3 | 3V3 |
+| GND | GND | GND | GND |
+| SDA | GPIO 21 | GPIO 8 | GPIO 5 |
+| SCL | GPIO 22 | GPIO 9 | GPIO 6 |
+
+(The C3's usual I2C pins 8/9 are its LED and BOOT button, hence 5/6.) The
+firmware finds the module at start-up and logs `[ck] screen found`; without
+one it logs `[ck] no screen (optional)` and works as before. In
+`ck_config.h`: `CK_OLED_SDA`/`CK_OLED_SCL` change the pins, `CK_OLED_SH1106 1`
+fixes a picture shifted by two pixels with a noisy stripe on the right
+(SH1106 module), `CK_OLED_ROTATE 1` turns it upside down, `CK_DISPLAY 0`
+turns the feature off. The panel switches off after a minute with nothing to
+show (OLEDs burn in) and wakes on any event or a short BOOT press.
+
+![Every screen the device can show](../docs/screens.png)
+
+What appears when:
+
+| Screen | When |
+|---|---|
+| `READY` / `NOT SET UP`, device ID, Bluetooth name | Idle. The ID is the fingerprint the app shows |
+| `PAIR WITH PHONE?` + device ID | The app asks to store a wallet key. Press BOOT only if the app shows the same ID |
+| `SIGN? <network>`: amount, full address, then fee and nonce | A payment waits for BOOT; countdown top right |
+| `ERASE WALLET?` | The app asks for an erase (password checked already) |
+| `SIGNED`, `PAIRED`, `ERASED`, `REFUSED`, `DENIED`, `TIMED OUT`, `CANCELLED` | Outcome of the last request, for 5 s. `REFUSED` = not a plain transfer; `DENIED` = wrong password, with the tries left |
+| `LOCKED` | Lockout after wrong passwords, with the time left |
+| `ERASE 7s` | You are holding BOOT towards a factory reset; let go to cancel |
+| `FAULT` | Self-test failed; do not use the device |
+
+An unknown ERC-20 token is shown as `UNKNOWN TOKEN` with its raw amount (the
+device cannot know its decimals or trust its symbol); USDC, USDT, DAI on
+mainnet and USDC on Sepolia are shown with their real symbol and decimals.
 
 ## LED codes
 
@@ -149,12 +200,17 @@ LED works fine; you just lose the status display. To add one: GPIO 2 →
 | Compile error `BLE2902.h` / `BLEDevice.h` | You are on esp32 core 3.x or older; install 4.x |
 | Compile error `ArduinoJson.h` | Install the ArduinoJson library |
 | Rapid flicker after boot | Self-test failed; reflash, try another board |
+| Screen stays dark | Log says `no screen`? Check 3V3/GND/SDA/SCL and the pins in `ck_config.h`. Log says `screen found` but nothing shows: it may be asleep (press BOOT briefly) |
+| Picture shifted, noisy stripe on the right | 1.3" SH1106 module: set `CK_OLED_SH1106 1` |
 
 ## Running the core on a PC
 
 `host/build.ps1` compiles `ck_core.cpp` with MSVC into `host/build/ck_sim.exe`
 (HMAC, RNG, P-256, AES-GCM and secp256k1 from Windows CNG; secp256k1 needs
-Windows 10 or later). Sign requests are printed on stderr. It speaks the same newline-delimited JSON on
+Windows 10 or later). Sign requests are printed on stderr. With
+`--screen-dir DIR` it acts as if a screen is fitted and writes every frame
+it would draw to `DIR` (images plus their text in `screens.txt`);
+`--render-samples DIR` draws one example of each screen. It speaks the same newline-delimited JSON on
 stdin/stdout; lines starting with `!` simulate hardware (`!button`, `!hold`
 (factory reset), `!reboot`, `!disconnect`, `!quit`). The Flutter tests run the
 full protocol suite against it.
@@ -162,4 +218,6 @@ full protocol suite against it.
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware\host\build.ps1
 '{"id":1,"cmd":"info"}' | firmware\host\build\ck_sim.exe
+firmware\host\build\ck_sim.exe --render-samples screens
+python firmware\host\screens_to_png.py screens docs\screens.png
 ```

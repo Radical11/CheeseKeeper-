@@ -252,6 +252,10 @@ class _SendPageState extends State<SendPage> {
     }
   }
 
+  // Chains the device names itself (firmware ck_eth.cpp); elsewhere its
+  // screen calls the native currency "coin".
+  static const _deviceChains = {1, 11155111, 17000, 1337, 31337};
+
   Future<void> _sign(PreparedTx tx, String password) async {
     final session = context.read<WalletSession>();
     final dm = context.read<DeviceManager>();
@@ -259,7 +263,14 @@ class _SendPageState extends State<SendPage> {
     setState(() => _status = 'Connecting to your CheeseKeeper…');
     await dm.connectSaved(record.deviceId, record.deviceIdentity, record.pairingKey);
     if (!mounted) return;
-    final prompt = ButtonPrompt(context, action: 'sign this payment', onCancel: () => dm.client.cancel());
+    final known = tx.token == null || tx.token!.builtIn;
+    final amount = known
+        ? '${Units.plain(tx.amount, tx.decimals)} ${tx.token != null ? tx.symbol : _deviceChains.contains(tx.network.chainId) ? 'ETH' : 'coin'}'
+        : 'UNKNOWN TOKEN: ${tx.amount} units';
+    final prompt = ButtonPrompt(context,
+        action: 'sign this payment',
+        check: '$amount\nto ${screenAddress(EthereumAddress.fromHex(tx.to).hexEip55)}',
+        onCancel: () => dm.client.cancel());
     final sent = await PaymentService.signAndSend(
       client: dm.client,
       record: record,

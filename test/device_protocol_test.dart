@@ -3,6 +3,7 @@
 // Build the firmware simulator first:  firmware\host\build.ps1
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cheese_keeper/core/chain/erc20.dart';
@@ -10,6 +11,7 @@ import 'package:cheese_keeper/core/chain/tx_policy.dart';
 import 'package:cheese_keeper/core/crypto/ck_crypto.dart';
 import 'package:cheese_keeper/core/device/ck_protocol.dart';
 import 'package:cheese_keeper/core/wallet/device_signer.dart';
+import 'package:cheese_keeper/widgets/device_widgets.dart' show screenAddress;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:web3dart/crypto.dart' as eth;
 import 'package:web3dart/web3dart.dart';
@@ -22,6 +24,115 @@ void main() {
   protocolSuite('firmware core (ck_sim)', FirmwareSimHarness.start,
       skip: firmwareSimAvailable ? null : 'build firmware/host/build.ps1 first');
   protocolSuite('Dart simulator', DartSimHarness.start);
+  screenSuite(skip: firmwareSimAvailable ? null : 'build firmware/host/build.ps1 first');
+}
+
+/// What the device's own OLED shows, from the firmware's renderer (ck_ui.cpp):
+/// ck_sim --screen-dir records the text of every frame it would draw.
+void screenSuite({String? skip}) {
+  group('device screen (ck_sim)', () {
+    late Directory dir;
+    final harnesses = <DeviceHarness>[];
+    setUp(() => dir = Directory.systemTemp.createTempSync('ck_screen'));
+    tearDown(() async {
+      for (final h in harnesses) {
+        await h.close();
+      }
+      harnesses.clear();
+      try {
+        dir.deleteSync(recursive: true);
+      } catch (_) {}
+    });
+
+    Future<DeviceHarness> start({bool autoButton = true}) async {
+      final h = await FirmwareSimHarness.start(
+          DeviceOptions(autoButton: autoButton, screenDir: dir.path));
+      harnesses.add(h);
+      return h;
+    }
+
+    // Frames are written just after the reply goes out: wait for the text.
+    Future<String> screens(String expected) async {
+      final file = File('${dir.path}/screens.txt');
+      for (var i = 0; i < 100; i++) {
+        final s = file.existsSync() ? file.readAsStringSync() : '';
+        if (s.contains(expected)) return s;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      return file.existsSync() ? file.readAsStringSync() : '';
+    }
+
+    // The recipient in the screen's groups of four, over three lines.
+    List<String> addressLines(String address) {
+      final g = screenAddress(address).split(' ');
+      return [
+        'to ${g.sublist(0, 4).join(' ')}',
+        g.sublist(4, 8).join(' '),
+        g.sublist(8).join(' '),
+      ];
+    }
+
+    final wallet = TestWallet();
+    final payee = EthereumAddress.fromHex('0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed');
+
+    test('reports the screen; pairing shows the ID the app shows', () async {
+      final h = await start();
+      expect((await h.client.info()).display, isTrue);
+      final hello = h.client.helloInfo!;
+      expect(hello.display, isTrue);
+      await wallet.provision(h);
+      final s = await screens('PAIRED');
+      expect(s, contains('PAIR WITH PHONE?'));
+      expect(s, contains(hello.fingerprint));
+      expect(s, contains('PAIRED'));
+    }, skip: skip);
+
+    test('ETH payment: network, amount, full address, then fee and nonce', () async {
+      final h = await start(autoButton: false);
+      await wallet.provision(h, onButton: (_) => h.pressButton());
+      final tx = ethTx(
+          chainId: 11155111, value: BigInt.from(5) * BigInt.from(10).pow(16), to: payee, nonce: 7);
+      final signed = wallet.sign(h.client, tx, onButton: (_) {});
+      // Stay on the prompt long enough for its second page.
+      await Future<void>.delayed(const Duration(milliseconds: 4600));
+      await h.pressButton();
+      await signed;
+      final s = await screens('SIGNED');
+      expect(s, contains('SIGN? SEPOLIA'));
+      expect(s, contains('0.05 ETH'));
+      for (final line in addressLines(payee.hexEip55)) {
+        expect(s, contains(line));
+      }
+      expect(s, contains('max fee 0.000063 ETH')); // 21000 gas x 3 gwei
+      expect(s, contains('nonce 7'));
+      expect(s, contains('Plain transfer: no'));
+    }, skip: skip);
+
+    test('known token: symbol and decimals come from the device', () async {
+      final h = await start();
+      await wallet.provision(h);
+      // 1.234567 USDC to bob on Sepolia (the device knows that USDC contract).
+      await wallet.sign(h.client, tokenTx(BigInt.from(1234567), chainId: 11155111));
+      final s = await screens('SIGNED');
+      expect(s, contains('1.234567 USDC'));
+      for (final line in addressLines(bob.hexEip55)) {
+        expect(s, contains(line));
+      }
+    }, skip: skip);
+
+    test('refusals and wrong passwords are explained on the device', () async {
+      final h = await start();
+      await wallet.provision(h);
+      await expectLater(
+          wallet.sign(h.client, ethTx(data: fromHex('d0e30db0'))), deviceError('unsupported_tx'));
+      var s = await screens('REFUSED');
+      expect(s, contains('Only plain ETH and'));
+      await expectLater(
+          TestWallet('wrong horse 2').sign(h.client, ethTx()), deviceError('bad_proof'));
+      s = await screens('DENIED');
+      expect(s, contains('9 more and the key is'));
+    }, skip: skip);
+  });
 }
 
 Matcher deviceError(String code) =>

@@ -351,6 +351,20 @@ const char* chainName(uint64_t id) {
 
 }  // namespace
 
+const char* knownTokenSymbol(uint64_t chainId, const uint8_t contract[20], unsigned* decimals) {
+  char lower[43];
+  hexAddress(contract, lower);
+  for (const KnownToken& t : KNOWN_TOKENS) {
+    if (t.chainId == chainId && strcmp(t.address, lower) == 0) {
+      if (decimals) *decimals = t.decimals;
+      return t.symbol;
+    }
+  }
+  return nullptr;
+}
+
+const char* knownChainName(uint64_t chainId) { return chainName(chainId); }
+
 void describeTransaction(const TxSummary& s, char* out, size_t outLen) {
   char amount[82], fee[82], rcpt[43], contract[43], chainId[24], nonce[24];
   checksumAddress(s.recipient, rcpt);
@@ -372,16 +386,12 @@ void describeTransaction(const TxSummary& s, char* out, size_t outLen) {
              where, fee, coin, nonce);
     return;
   }
-  char lower[43];
-  hexAddress(s.to, lower);
-  const KnownToken* known = nullptr;
-  for (const KnownToken& t : KNOWN_TOKENS) {
-    if (t.chainId == s.chainId && strcmp(t.address, lower) == 0) known = &t;
-  }
-  if (known) {
-    formatUnits(s.amount, known->decimals, amount);
+  unsigned decimals = 0;
+  const char* symbol = knownTokenSymbol(s.chainId, s.to, &decimals);
+  if (symbol) {
+    formatUnits(s.amount, decimals, amount);
     snprintf(out, outLen, "Send %s %s (token %s) to %s on %s. Max fee %s %s, nonce %s.", amount,
-             known->symbol, contract, rcpt, where, fee, coin, nonce);
+             symbol, contract, rcpt, where, fee, coin, nonce);
   } else {
     u256ToDecimal(s.amount, amount);
     snprintf(out, outLen,

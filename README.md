@@ -27,11 +27,13 @@ signature.
  phone ⇄ device: encrypted session, P-256 ECDH with the pinned device identity
                  and (once paired) the phone's pairing key, AES-GCM
  payment: phone → unsigned tx + proof + U ─► device decodes it, refuses non-transfers,
-          prints "Send X to Y" ─(BOOT pressed)─► signature + its reading ─► phone checks, broadcasts
+          shows "Send X to Y" ─(BOOT pressed)─► signature + its reading ─► phone checks, broadcasts
 ```
 
-Details: [docs/SECURITY.md](docs/SECURITY.md) (threat model, limits) and
-[docs/PROTOCOL.md](docs/PROTOCOL.md) (wire protocol).
+Details: [docs/SECURITY.md](docs/SECURITY.md) (threat model, limits),
+[docs/PROTOCOL.md](docs/PROTOCOL.md) (wire protocol) and
+[docs/NOVELTY.md](docs/NOVELTY.md) (what is standard here, and four directions
+that would make it new).
 
 ## Wallet features
 
@@ -103,8 +105,13 @@ arduino-cli upload  --fqbn esp32:esp32:esp32:PartitionScheme=huge_app -p COM5 fi
 ```
 
 After boot the LED blinks briefly every 2 s: the CheeseKeeper is waiting for
-the phone. The serial console prints the device fingerprint you will compare
-during pairing. LED codes, factory reset and troubleshooting:
+the phone. The device fingerprint you will compare during pairing is on the
+screen (if you fitted one) and on the serial console.
+
+**Recommended: add a 0.96" OLED** (SSD1306, 4 wires, about 3 USD). The device
+then shows every payment itself - network, amount, full recipient address,
+fee - so you never have to trust the phone's screen. Wiring:
+[firmware/README.md](firmware/README.md#screen-optional-recommended). LED codes, factory reset and troubleshooting:
 [firmware/README.md](firmware/README.md).
 
 ### 2. Install the app
@@ -115,8 +122,8 @@ Bluetooth LE, or run `flutter run` with the phone connected.
 
 ### 3. Set up the wallet
 
-1. *Get started* → *Find device* → pick `CheeseKeeper-XXXX`. Optionally
-   compare the fingerprint shown with the one on the device's serial console.
+1. *Get started* → *Find device* → pick `CheeseKeeper-XXXX`. Compare the
+   fingerprint shown with the ID on the device's screen (or serial console).
 2. Create a new wallet (or restore a recovery phrase / import a key), write
    down and confirm the 12 words, choose a password.
 3. *Move key into device* → **press BOOT** when the LED blinks fast. The key
@@ -191,7 +198,8 @@ case.
 ## Status and limits
 
 This is a hobby/educational hardware wallet, not an audited product. The
-device decodes every transaction and prints it on its serial console, but has
-no screen of its own: the phone's review screen is your check. Read [docs/SECURITY.md](docs/SECURITY.md) before
+device decodes every transaction and shows it on its own OLED screen when
+one is fitted; without a screen it can only print it on the serial console,
+and the phone's review screen is your check. Read [docs/SECURITY.md](docs/SECURITY.md) before
 trusting it with real funds; in particular, enable ESP32 flash encryption for
 anything beyond testing.

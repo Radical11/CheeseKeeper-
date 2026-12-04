@@ -10,15 +10,30 @@ import '../core/chain/networks.dart';
 import '../core/device/ble_transport.dart';
 import '../core/device/device_manager.dart';
 
+/// An address the way the CheeseKeeper screen prints it: groups of four
+/// characters ("0x5a Aeb6 053F ..."), easy to compare group by group.
+String screenAddress(String address) {
+  final b = StringBuffer();
+  for (var i = 0; i < address.length; i += 4) {
+    if (i > 0) b.write(' ');
+    b.write(address.substring(i, i + 4 > address.length ? address.length : i + 4));
+  }
+  return b.toString();
+}
+
 /// Shows "press the button on your CheeseKeeper" while the device waits for
 /// physical confirmation. Pass [show] as the `onButton` callback and call
 /// [close] when the request finishes.
 class ButtonPrompt {
-  ButtonPrompt(this.context, {this.onCancel, this.action = 'approve this request'});
+  ButtonPrompt(this.context, {this.onCancel, this.action = 'approve this request', this.check});
 
   final BuildContext context;
   final Future<void> Function()? onCancel;
   final String action;
+
+  /// What the device should be showing (its screen or serial console), for
+  /// the user to compare before pressing the button.
+  final String? check;
   bool _open = false;
   NavigatorState? _nav;
 
@@ -26,7 +41,9 @@ class ButtonPrompt {
     if (_open || !context.mounted) return;
     _open = true;
     _nav = Navigator.of(context, rootNavigator: true);
-    final sim = context.read<DeviceManager>().simulator;
+    final dm = context.read<DeviceManager>();
+    final sim = dm.simulator;
+    final screen = dm.hello?.display ?? dm.info?.display ?? false;
     showDialog<void>(
       context: context,
       useRootNavigator: true,
@@ -34,6 +51,8 @@ class ButtonPrompt {
       builder: (_) => _ButtonPromptDialog(
         timeoutMs: timeoutMs,
         action: action,
+        check: check,
+        screen: screen,
         isSimulator: sim != null,
         onSimPress: sim?.pressButton,
         onCancel: onCancel == null
@@ -59,12 +78,16 @@ class _ButtonPromptDialog extends StatefulWidget {
     required this.timeoutMs,
     required this.action,
     required this.isSimulator,
+    this.check,
+    this.screen = false,
     this.onCancel,
     this.onSimPress,
   });
 
   final int timeoutMs;
   final String action;
+  final String? check;
+  final bool screen;
   final bool isSimulator;
   final VoidCallback? onCancel;
   final VoidCallback? onSimPress;
@@ -105,11 +128,31 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
             Text(
               widget.isSimulator
                   ? 'The simulated device will "press" its button automatically.'
-                  : 'Press the BOOT button on the device to ${widget.action}.\n'
-                      'Its LED blinks fast while it waits. Do not press it if you '
-                      'did not start this.',
+                  : widget.screen
+                      ? 'Check the CheeseKeeper\'s own screen, then press its BOOT button to '
+                          '${widget.action}. Do not press it if the screen shows anything else.'
+                      : 'Press the BOOT button on the device to ${widget.action}.\n'
+                          'Its LED blinks fast while it waits. Do not press it if you '
+                          'did not start this.',
               textAlign: TextAlign.center,
             ),
+            if (widget.check != null && !widget.isSimulator) ...[
+              const SizedBox(height: 12),
+              Text(widget.screen ? 'The screen must show:' : 'Its serial console shows:',
+                  style: const TextStyle(fontSize: 12)),
+              const SizedBox(height: 4),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.black26,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: SelectableText(widget.check!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontFamily: 'monospace', fontSize: 13, height: 1.4)),
+              ),
+            ],
             const SizedBox(height: 16),
             Text('$_left s', style: TextStyle(color: gold, fontSize: 20, fontWeight: FontWeight.w600)),
           ],

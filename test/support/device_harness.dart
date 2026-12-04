@@ -19,6 +19,7 @@ class DeviceOptions {
     this.maxFailures = 10,
     this.requireButton = true,
     this.fastLockout = true,
+    this.screenDir,
   });
   final bool autoButton;
   final int buttonTimeoutMs;
@@ -27,6 +28,10 @@ class DeviceOptions {
 
   /// Lockout delays in milliseconds instead of seconds.
   final bool fastLockout;
+
+  /// Firmware core only: act as if an OLED is fitted and record each frame's
+  /// text in <screenDir>/screens.txt.
+  final String? screenDir;
 }
 
 abstract class DeviceHarness {
@@ -130,6 +135,7 @@ class FirmwareSimHarness extends DeviceHarness {
       if (o.autoButton) ...['--auto-button', '100'],
       if (!o.requireButton) '--no-button',
       if (o.fastLockout) '--fast-lockout',
+      if (o.screenDir != null) ...['--screen-dir', o.screenDir!],
     ]);
     final h = FirmwareSimHarness._(t, CkClient(t));
     await h.client.hello();

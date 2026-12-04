@@ -9,6 +9,10 @@
 // session (ECDH P-256 + AES-256-GCM) authenticated by the device's identity
 // key and by the pairing key of the one phone it was set up with.
 //
+// Optional: a 128x64 SSD1306 / SH1106 OLED on I2C (see ck_config.h). With it
+// the device shows each transaction - amount, full recipient address, fee -
+// from its own decoding, so the phone's display never has to be trusted.
+//
 // Board:   any ESP32 with Bluetooth LE (ESP32-WROOM-32 DevKit recommended)
 // Core:    Arduino-ESP32 4.x  (Boards Manager: "esp32" by Espressif)
 // Library: ArduinoJson 7.x
@@ -26,6 +30,8 @@
 
 #include "ck_config.h"
 #include "ck_core.h"
+#include "ck_oled.h"
+#include "ck_ui.h"
 
 // Declared before any function so the Arduino builder's auto-generated
 // prototypes can refer to it.
@@ -223,6 +229,41 @@ static ck::Config makeConfig() {
 }
 static ck::Device device(platform, makeConfig());
 
+// ---------------------------------------------------------------- screen --
+
+static ck::Oled oled;
+static ck::Canvas frame;      // what is on the panel now
+static ck::Canvas nextFrame;  // what should be
+static char fingerprint[24] = "";
+static char bleName[32] = "";
+static uint32_t lastRender = 0;
+static uint32_t lastActivity = 0;
+static bool panelOn = true;
+
+static void wakeScreen(uint32_t now) { lastActivity = now; }
+
+static void updateScreen(uint32_t now, uint32_t resetHoldLeft) {
+  if (!oled.present() || now - lastRender < 100) return;  // at most 10 frames/s
+  lastRender = now;
+  ck::UiExtras ex;
+  ex.fingerprint = fingerprint[0] ? fingerprint : nullptr;
+  ex.name = bleName[0] ? bleName : nullptr;
+  ex.resetHoldMsLeft = resetHoldLeft;
+  ck::Status st = device.status();
+  ck::renderScreen(st, ex, nextFrame);
+  if (nextFrame != frame) {
+    frame = nextFrame;
+    oled.draw(frame);
+    lastActivity = now;
+  }
+  // Nothing new for a while: switch the panel off (OLEDs burn in).
+  bool sleep = ck::screenIsIdle(st, ex) && now - lastActivity > CK_SCREEN_SAVER_MS;
+  if (sleep == panelOn) {
+    panelOn = !sleep;
+    oled.power(panelOn);
+  }
+}
+
 // ----------------------------------------------- BLE -> main loop events --
 //
 // BLE callbacks run on the Bluetooth task. They only copy data into a queue;
@@ -345,6 +386,7 @@ static bool pollButton(uint32_t now) {
   if (raw) {  // pressed
     button.pressedAt = now;
     button.consumed = false;
+    wakeScreen(now);
     if (device.ledMode() == ck::LedMode::AwaitingButton) {
       Serial.println("[ck] button: confirmed");
       device.onButtonPress();
@@ -356,16 +398,18 @@ static bool pollButton(uint32_t now) {
 
 // The phone shows the same fingerprint (SHA-256 of the identity key, first
 // 8 bytes) during setup and in Settings: comparing them proves the phone is
-// paired with this very device.
+// paired with this very device. Shown on the screen and the serial console.
 static void printFingerprint() {
   uint8_t h[32];
   size_t hl = 0;
   if (psa_hash_compute(PSA_ALG_SHA_256, device.identityPub(), ck::PUB_LEN, h, sizeof(h), &hl) !=
       PSA_SUCCESS) {
+    fingerprint[0] = 0;
     return;
   }
-  Serial.printf("[ck] device fingerprint %02X%02X-%02X%02X-%02X%02X-%02X%02X\n", h[0], h[1],
-                h[2], h[3], h[4], h[5], h[6], h[7]);
+  snprintf(fingerprint, sizeof(fingerprint), "%02X%02X-%02X%02X-%02X%02X-%02X%02X", h[0], h[1],
+           h[2], h[3], h[4], h[5], h[6], h[7]);
+  Serial.printf("[ck] device fingerprint %s\n", fingerprint);
 }
 
 static void checkFactoryReset(uint32_t now) {
@@ -374,6 +418,7 @@ static void checkFactoryReset(uint32_t now) {
   button.consumed = true;
   Serial.println("[ck] button held: FACTORY RESET");
   device.factoryReset();
+  device.note("erased");
   printFingerprint();  // a reset device has a new identity
   flashLed(10, 60);
   if (bleServer) {
@@ -452,8 +497,17 @@ void setup() {
 
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_BT);
-  char name[32];
-  snprintf(name, sizeof(name), "%s%02X%02X", CK_NAME_PREFIX, mac[4], mac[5]);
+  char* name = bleName;
+  snprintf(bleName, sizeof(bleName), "%s%02X%02X", CK_NAME_PREFIX, mac[4], mac[5]);
+
+#if CK_DISPLAY
+  if (oled.begin(CK_OLED_SDA, CK_OLED_SCL, CK_OLED_SH1106 != 0, CK_OLED_ROTATE != 0)) {
+    Serial.printf("[ck] screen found (SDA %d, SCL %d)\n", CK_OLED_SDA, CK_OLED_SCL);
+  } else {
+    Serial.println("[ck] no screen (optional)");
+  }
+#endif
+  device.setDisplay(oled.present());
 
   // Bring the radio up first: the hardware RNG is only a true RNG while
   // Bluetooth or Wi-Fi is running.
@@ -511,5 +565,7 @@ void loop() {
   checkFactoryReset(now);
   device.tick();
   updateLed(now, resetHold);
+  uint32_t held = now - button.pressedAt;
+  updateScreen(now, resetHold && held < CK_FACTORY_RESET_HOLD_MS ? CK_FACTORY_RESET_HOLD_MS - held : 0);
   delay(5);
 }

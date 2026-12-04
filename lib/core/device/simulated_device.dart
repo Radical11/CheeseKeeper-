@@ -251,7 +251,7 @@ class SimulatedDevice implements CkTransport {
     if (cmd == 'info') {
       final lockedMs = _lockUntil.difference(DateTime.now()).inMilliseconds;
       return _ok(id, {
-        'fw': '3.0.0-sim',
+        'fw': '3.1.0-sim',
         'proto': ckProtocolVersion,
         'provisioned': _provisioned,
         'paired': _provisioned,
@@ -382,7 +382,7 @@ class SimulatedDevice implements CkTransport {
       );
       _ok(id, {
         'proto': ckProtocolVersion,
-        'fw': '3.0.0-sim',
+        'fw': '3.1.0-sim',
         'provisioned': _provisioned,
         'paired': paired,
         'epk': toHex(eph.publicKey),

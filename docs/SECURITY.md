@@ -29,9 +29,9 @@ compares, and wipes).
 | Your phone's storage, copied | Salt, iteration count and the pairing key, but no verifier: a password guess cannot be checked offline without the device |
 | The device alone | Needs the password, and from someone in radio range it cannot even be asked: only the paired phone can open a session. Holding BOOT 10 s erases it rather than unlocking it |
 | Device + flash readout (USB, no flash encryption) | Gets `A`, `S` and the wrapped key: **offline password guessing becomes possible** (each guess costs 600 000 PBKDF2 rounds). A strong password is the defence; enable flash and NVS encryption (below) |
-| Malware on the phone, device nearby | Can capture the password as you type it and ask the device to sign. The device still needs a **physical BOOT press**, and since protocol 3 it signs only a plain ETH or ERC-20 transfer it decodes itself: no bare hashes, token approvals, permits or other contract calls, which is how most wallet drainers work. What remains possible: a transfer to the attacker's address presented as yours. The device prints the real recipient and amount on its serial console, but has no screen of its own; an unexpected "press the button" prompt is an attack |
+| Malware on the phone, device nearby | Can capture the password as you type it and ask the device to sign. The device still needs a **physical BOOT press**, and since protocol 3 it signs only a plain ETH or ERC-20 transfer it decodes itself: no bare hashes, token approvals, permits or other contract calls, which is how most wallet drainers work. What remains possible: a transfer to the attacker's address presented as yours. **With the OLED fitted** the device shows the real network, amount and full recipient address from its own decoding before you press: check it against the address you meant to pay. Without a screen it only prints them on its serial console, and an unexpected "press the button" prompt is an attack |
 | Radio eavesdropper | Sees only the `hello` handshake and AES-GCM ciphertext. Session keys need the device's identity key (and, once paired, the phone's pairing key); proofs are single-use and bound to the action and the transaction |
-| Active radio attacker (impostor device) | Before pairing: could pose as your device. Compare the fingerprint the app shows with the one on the device's serial console. After pairing: refused (`wrong_device`) because its identity key differs |
+| Active radio attacker (impostor device) | Before pairing: could pose as your device. Compare the fingerprint the app shows with the ID on the device's screen (the pairing prompt shows it) or serial console. After pairing: refused (`wrong_device`) because its identity key differs |
 | Active radio attacker (fake phone) | Before pairing: could pair first (you would notice: your own pairing then fails with `already_provisioned`). After pairing: cannot open a session, so cannot guess passwords or trigger the self-wipe |
 | The recovery phrase | Everything. Keep it offline |
 
@@ -65,8 +65,9 @@ compares, and wipes).
   was made for; a challenge works once and expires after 60 s.
 - **Trust on first use, with a fingerprint.** The app pins the device's
   identity key at pairing and shows its fingerprint (`XXXX-XXXX-XXXX-XXXX`).
-  The firmware prints the same fingerprint on the USB serial console at
-  boot. Check they match when you pair.
+  The device shows the same fingerprint on its screen (idle and on the
+  pairing prompt) and prints it on the USB serial console at boot. Check
+  they match when you pair.
 - **Physical confirmation.** Pairing, signing and wiping all need BOOT
   pressed within 30 s while the LED blinks fast. Holding BOOT for 10 s
   factory-resets the device (new identity key, paired phone forgotten).
@@ -92,23 +93,26 @@ compares, and wipes).
 | | CheeseKeeper | Ledger, Trezor Safe | Blockstream Jade | Tangem card |
 |---|---|---|---|---|
 | Key isolated from the phone/PC | yes | yes | yes | yes |
-| Shows the transaction on the device | no (serial console only) | yes, own screen | yes, own screen | no (phone shows it) |
+| Shows the transaction on the device | yes with the optional OLED (full address, amount, fee); else serial console only | yes, own screen | yes, own screen | no (phone shows it) |
 | Stored secrets survive a chip readout | only with flash + NVS encryption, and not against fault injection | yes, secure element | yes, with a remote PIN server ("blind oracle") | yes, secure element |
 | Signs arbitrary contract calls | never | yes, after showing what it can decode | n/a (Bitcoin only) | yes |
-| Hardware | any ESP32 board + its BOOT button | custom | ESP32 + screen + camera | NFC smart card |
+| Hardware | any ESP32 board + its BOOT button (+ a 3 USD OLED) | custom | ESP32 + screen + camera | NFC smart card |
 
-CheeseKeeper is closest to Jade (ESP32, BLE, companion app). It lacks Jade's
-screen and its PIN server; in exchange it refuses every transaction it cannot
-fully read.
+CheeseKeeper is closest to Jade (ESP32, BLE, companion app). With the OLED
+it matches Jade's on-device display; it lacks Jade's PIN server, and in
+exchange it refuses every transaction it cannot fully read.
 
 ## Known limits (read before using real funds)
 
-1. **No screen.** The device decodes every transaction and refuses anything
-   but plain transfers, and it prints the recipient and amount on its serial
-   console, but it cannot show them to you on its own. A compromised phone
-   could still show you one recipient and have the device pay another. The
-   fix is hardware: a small display (for example a 0.96" SSD1306 OLED) wired
-   to the ESP32, showing the line the device already prints.
+1. **The screen is optional.** With the OLED fitted the device shows the
+   network, amount, full recipient address and fee from its own decoding, and
+   a compromised phone can no longer show you one recipient while the device
+   pays another - provided you read the device's screen before pressing BOOT.
+   Without it the device can only print them on its serial console. The
+   screen does not help if you yourself pasted the wrong address (address
+   poisoning): compare the whole address, not its first and last characters.
+   The device has one button, so it cannot scroll or let you reject
+   explicitly: letting the 30 s run out refuses.
 2. **ESP32 flash is not encrypted by default.** Someone with the device and a
    USB cable can read flash and then guess the password offline. Enable
    *flash encryption*, *NVS encryption* (the secrets live in NVS, which flash

@@ -23,6 +23,34 @@
 #define CK_BUTTON_PIN 0
 #endif
 
+// Optional screen: a 128x64 OLED module on I2C (SSD1306 0.96" or SH1106 1.3",
+// address 0x3C or 0x3D, 4 pins: VCC to 3V3, GND, SDA, SCL). The firmware
+// looks for it at start-up and works without it. With a screen the device
+// shows every transaction (amount, full recipient address, fee) itself, so
+// you never have to trust the phone's display.
+#define CK_DISPLAY 1  // 0: never look for a screen
+// Default pins. ESP32: 21/22. ESP32-S3: 8/9. RISC-V chips: 5/6 (their usual
+// I2C pins 8/9 are the LED and the BOOT button).
+#if defined(CONFIG_IDF_TARGET_ESP32C2) || defined(CONFIG_IDF_TARGET_ESP32C3) || \
+    defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32H2)
+#define CK_OLED_SDA 5
+#define CK_OLED_SCL 6
+#elif defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32S2)
+#define CK_OLED_SDA 8
+#define CK_OLED_SCL 9
+#else
+#define CK_OLED_SDA 21
+#define CK_OLED_SCL 22
+#endif
+// 1.3" modules usually carry an SH1106: if the picture is shifted with a
+// stripe of noise on the right, set this to 1.
+#define CK_OLED_SH1106 0
+// 1: turn the picture upside down (module mounted the other way round).
+#define CK_OLED_ROTATE 0
+// Switch the panel off after this long with nothing to show (OLEDs burn in).
+// Any event or a short BOOT press wakes it.
+#define CK_SCREEN_SAVER_MS 60000
+
 // Require a physical button press before the device releases its secret,
 // accepts a new owner, or wipes itself. Leave this on: it is what makes a
 // remote attacker unable to use the device even if they know the password.

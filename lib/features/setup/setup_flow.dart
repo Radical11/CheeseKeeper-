@@ -281,12 +281,16 @@ class _DeviceStepState extends State<_DeviceStep> {
             ),
           ),
           if (dm.hello != null && !dm.isSimulator && !info.provisioned)
-            const Padding(
-              padding: EdgeInsets.only(top: 4, bottom: 4),
+            Padding(
+              padding: const EdgeInsets.only(top: 4, bottom: 4),
               child: Text(
-                'Optional check: with the device on USB, its serial console (115200 baud) prints '
-                'the same fingerprint at start-up. A match proves you are talking to your own device.',
-                style: TextStyle(fontSize: 12),
+                dm.hello!.display
+                    ? 'Check: the CheeseKeeper\'s screen shows its ID. It must be the same as the '
+                        'fingerprint above. A match proves you are talking to your own device and '
+                        'not to an impostor in radio range.'
+                    : 'Optional check: with the device on USB, its serial console (115200 baud) prints '
+                        'the same fingerprint at start-up. A match proves you are talking to your own device.',
+                style: const TextStyle(fontSize: 12),
               ),
             ),
           if (dm.isSimulator)
@@ -621,7 +625,10 @@ class _PairingStepState extends State<_PairingStep> {
   Future<void> _pair() async {
     final dm = context.read<DeviceManager>();
     final session = context.read<WalletSession>();
-    final prompt = ButtonPrompt(context, action: 'store your wallet key', onCancel: () => dm.client.cancel());
+    final prompt = ButtonPrompt(context,
+        action: 'store your wallet key',
+        check: dm.hello == null ? null : 'ID ${dm.hello!.fingerprint}',
+        onCancel: () => dm.client.cancel());
     setState(() => _error = null);
     try {
       final record = await WalletService.createWallet(

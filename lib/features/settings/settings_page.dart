@@ -252,7 +252,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             if (record != null)
               DetailRow('Fingerprint', record.deviceFingerprint,
-                  mono: true, sub: dm.isSimulator ? null : 'Printed on the device\'s serial console at start-up'),
+                  mono: true, sub: dm.isSimulator ? null : 'Shown on the device\'s screen (if fitted) and serial console'),
             const SizedBox(height: 8),
             if (dm.isConnected)
               OutlinedButton(onPressed: () => dm.disconnect(), child: const Text('Disconnect'))

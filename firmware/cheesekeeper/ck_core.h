@@ -14,8 +14,8 @@
 // the key never leaves the device. Each payment is a `sign` request carrying
 // a password proof and the full unsigned transaction: the device hashes and
 // decodes it itself, refuses anything but a plain ETH or ERC-20 transfer,
-// shows what it is about to sign, and signs (secp256k1) only after the BOOT
-// button is pressed.
+// shows what it is about to sign (serial console, and the OLED screen when one
+// is fitted), and signs (secp256k1) only after the BOOT button is pressed.
 #pragma once
 
 #include <stddef.h>
@@ -23,7 +23,7 @@
 
 #include "ck_eth.h"
 
-#define CK_FW_VERSION "3.0.0"
+#define CK_FW_VERSION "3.1.0"
 #define CK_PROTO_VERSION 3
 
 namespace ck {
@@ -93,6 +93,29 @@ class Platform {
   virtual void showTransaction(const char* text) { (void)text; }
 };
 
+// What a confirmation prompt is about (see Device::status()).
+enum class Prompt : uint8_t { None, Pair, Sign, Erase };
+
+// Snapshot of the device state for its own screen (ck_ui.h). Everything in
+// it comes from the device itself, never from text the phone sent.
+struct Status {
+  bool faulted = false;
+  bool provisioned = false;
+  bool connected = false;      // a phone is connected over Bluetooth
+  bool session = false;        // ... and has opened the encrypted session
+  uint32_t lockedMs = 0;       // remaining lockout after wrong passwords
+  uint32_t failures = 0;
+  uint32_t maxFailures = 0;
+  Prompt prompt = Prompt::None;
+  uint32_t promptMsLeft = 0;   // until the request is refused
+  uint32_t promptElapsedMs = 0;
+  const TxSummary* tx = nullptr;  // Prompt::Sign: the decoded transaction
+  // Outcome of the last request worth telling the user about, e.g. "signed",
+  // "button_timeout", "unsupported_tx", "bad_proof" (nullptr if none yet).
+  const char* notice = nullptr;
+  uint32_t noticeAgeMs = 0;
+};
+
 struct Config {
   bool requireButton = true;        // physical confirmation for sign/pair/wipe
   uint32_t buttonTimeoutMs = 30000; // how long to wait for the press
@@ -143,6 +166,14 @@ class Device {
   uint32_t failures() const { return failures_; }
   // Uncompressed P-256 identity public key (pinned by the phone).
   const uint8_t* identityPub() const { return idPub_; }
+  // What the screen should show right now.
+  Status status() const;
+  // The platform found a screen: reported to the phone in info/hello, so the
+  // app can tell the user where to read the transaction.
+  void setDisplay(bool present) { display_ = present; }
+  // Record an outcome for the screen (also used by the platform, e.g. after a
+  // factory reset by button hold).
+  void note(const char* code);
 
  private:
   enum class Pending : uint8_t { None, Provision, Sign, Wipe };
@@ -186,6 +217,9 @@ class Device {
   Config cfg_;
 
   bool faulted_ = false;
+  bool display_ = false;
+  const char* notice_ = nullptr;
+  uint32_t noticeAt_ = 0;
   bool connected_ = false;
   bool provisioned_ = false;
   uint8_t authKey_[KEY_LEN] = {0};
