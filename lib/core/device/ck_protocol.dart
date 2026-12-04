@@ -1,4 +1,4 @@
-// Client side of the CheeseKeeper device protocol (version 2): newline-
+// Client side of the CheeseKeeper device protocol (version 3): newline-
 // delimited JSON, independent of how bytes travel (BLE, the in-app
 // simulator, or the PC build of the firmware used by the tests).
 // See docs/PROTOCOL.md.
@@ -6,10 +6,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:web3dart/crypto.dart' show keccak256;
+
+import '../chain/tx_policy.dart';
 import '../crypto/ck_crypto.dart';
 
 /// Protocol version this app speaks.
-const int ckProtocolVersion = 2;
+const int ckProtocolVersion = 3;
 
 /// A bidirectional line-oriented link to a CheeseKeeper.
 abstract class CkTransport {
@@ -38,6 +41,7 @@ class DeviceInfo {
       : firmware = j['fw'] as String? ?? '?',
         protocol = j['proto'] as int? ?? 0,
         provisioned = j['provisioned'] as bool? ?? false,
+        paired = j['paired'] as bool? ?? false,
         failures = j['failures'] as int? ?? 0,
         maxFailures = j['maxFailures'] as int? ?? 0,
         lockedMs = j['lockedMs'] as int? ?? 0,
@@ -47,6 +51,9 @@ class DeviceInfo {
   final String firmware;
   final int protocol;
   final bool provisioned;
+
+  /// Paired with a phone key: only that phone can open a session.
+  final bool paired;
   final int failures;
   final int maxFailures;
   final int lockedMs;
@@ -56,10 +63,18 @@ class DeviceInfo {
 
 /// Result of the session handshake.
 class HelloInfo {
-  HelloInfo(this.firmware, this.protocol, this.provisioned, this.identity);
+  HelloInfo(this.firmware, this.protocol, this.provisioned, this.identity,
+      {this.paired = false, this.sessionOpen = true});
   final String firmware;
   final int protocol;
   final bool provisioned;
+
+  /// The device is paired with a phone key.
+  final bool paired;
+
+  /// False when the device is paired and we did not present its pairing key:
+  /// only plaintext `info` works then.
+  final bool sessionOpen;
 
   /// The device's long-term P-256 identity key (pinned at pairing).
   final Uint8List identity;
@@ -116,8 +131,22 @@ class CkDeviceException implements Exception {
             'differs). If you factory-reset it, set the wallet up again from your recovery '
             'phrase. Otherwise someone may be impersonating your device: do not continue.';
       case 'old_firmware':
-        return 'This CheeseKeeper runs old firmware. Flash firmware 2.x from the '
+        return 'This CheeseKeeper runs old firmware. Flash firmware 3.x from the '
             'project\'s firmware folder.';
+      case 'not_paired':
+        return 'This CheeseKeeper is paired with another phone (or another installation of '
+            'this app) and only talks to that one. To move it to this phone, hold its BOOT '
+            'button for 10 seconds to factory-reset it, then set the wallet up again from '
+            'your recovery phrase.';
+      case 'unsupported_tx':
+        return 'The CheeseKeeper refused to sign: it only signs plain ETH and token '
+            'transfers it can read itself (no contract calls, approvals or deployments).';
+      case 'bad_tx':
+        return 'The CheeseKeeper could not decode the transaction and refused to sign it.';
+      case 'device_mismatch':
+        return 'The CheeseKeeper read the transaction differently from what you asked to '
+            'send, so it was not broadcast. Do not continue: the app or the device may be '
+            'compromised.';
       case 'bad_session':
       case 'need_session':
       case 'handshake_failed':
@@ -133,6 +162,17 @@ class CkDeviceException implements Exception {
 
   @override
   String toString() => message;
+}
+
+/// A signature from the device plus the transaction as the device read it.
+class DeviceSignature {
+  DeviceSignature(this.signature, this.summary);
+
+  /// r||s (64 bytes) over keccak256 of the unsigned transaction.
+  final Uint8List signature;
+
+  /// What the device decoded and signed.
+  final TxSummary summary;
 }
 
 class _Outstanding {
@@ -262,7 +302,10 @@ class CkClient {
 
   /// Opens the encrypted session. If [expectIdentity] is given (the key
   /// pinned at pairing) a different device is refused with `wrong_device`.
-  Future<HelloInfo> hello({Uint8List? expectIdentity}) async {
+  /// A paired device opens a session only for the phone holding its
+  /// [pairingKey] (`not_paired` otherwise). Without a pairing key, a paired
+  /// device's hello succeeds with [HelloInfo.sessionOpen] false.
+  Future<HelloInfo> hello({Uint8List? expectIdentity, P256KeyPair? pairingKey}) async {
     _session?.dispose();
     _session = null;
     final eph = p256Generate();
@@ -287,20 +330,27 @@ class CkClient {
       if (expectIdentity != null && !constantTimeEquals(expectIdentity, identity)) {
         throw CkDeviceException('wrong_device');
       }
+      final paired = r['paired'] as bool? ?? false;
+      final provisioned = r['provisioned'] as bool? ?? false;
+      final fw = r['fw'] as String? ?? '?';
+      if (paired && pairingKey == null) {
+        _hello = HelloInfo(fw, proto, provisioned, identity, paired: true, sessionOpen: false);
+        return _hello!;
+      }
       try {
         _session = SecureSession.phone(
           ephemeral: eph,
           deviceEphemeral: devEph,
           deviceIdentity: identity,
           confirmation: conf,
+          pairing: paired ? pairingKey : null,
         );
       } on SessionException {
-        throw CkDeviceException('handshake_failed');
+        throw CkDeviceException(paired ? 'not_paired' : 'handshake_failed');
       } on FormatException {
         throw CkDeviceException('handshake_failed');
       }
-      _hello = HelloInfo(r['fw'] as String? ?? '?', proto, r['provisioned'] as bool? ?? false,
-          identity);
+      _hello = HelloInfo(fw, proto, provisioned, identity, paired: paired);
       return _hello!;
     } finally {
       eph.dispose();
@@ -317,13 +367,16 @@ class CkClient {
       DeviceInfo.fromJson(await _request({'cmd': 'info'}, plain: _session == null));
 
   /// Pairs an empty device with this wallet: hands it the password verifier
-  /// (A), the unwrap key (U) and the wallet key, which the device encrypts
-  /// and keeps. Returns the public key the device derived from that key.
+  /// (A), the unwrap key (U), the wallet key (which the device encrypts and
+  /// keeps) and this phone's pairing public key (from now on the device
+  /// talks only to this phone). Returns the wallet public key the device
+  /// stored.
   Future<Uint8List> provision({
     required Uint8List authKey,
     required Uint8List unwrapKey,
     required Uint8List privateKey,
     required Uint8List publicKey,
+    required Uint8List phonePairingKey,
     void Function(int timeoutMs)? onButton,
   }) async {
     final r = await _request({
@@ -332,6 +385,7 @@ class CkClient {
       'unwrap': toHex(unwrapKey),
       'key': toHex(privateKey),
       'pub': toHex(publicKey),
+      'phone': toHex(phonePairingKey),
     }, onPending: onButton);
     return fromHex(r['pub'] as String);
   }
@@ -347,25 +401,36 @@ class CkClient {
     await _request({'cmd': 'verify', 'proof': toHex(challengeProof(authKey, labelVerify, nonce))});
   }
 
-  /// Asks the device to sign a 32-byte hash (after a button press).
-  /// Returns r||s (64 bytes).
-  Future<Uint8List> sign({
+  /// Asks the device to sign an unsigned transaction (the exact bytes whose
+  /// keccak-256 is signed). The device decodes it itself, refuses anything
+  /// but plain ETH / ERC-20 transfers, and signs after a button press.
+  Future<DeviceSignature> sign({
     required Uint8List authKey,
     required Uint8List unwrapKey,
-    required Uint8List hash,
+    required Uint8List transaction,
     void Function(int timeoutMs)? onButton,
   }) async {
-    if (hash.length != 32) throw ArgumentError('hash must be 32 bytes');
+    if (transaction.isEmpty || transaction.length > maxTxBytes) {
+      throw ArgumentError('transaction must be 1..$maxTxBytes bytes');
+    }
+    final hash = keccak256(transaction);
     final nonce = await _challenge();
     final r = await _request({
       'cmd': 'sign',
       'proof': toHex(challengeProof(authKey, labelSign, nonce, hash)),
       'unwrap': toHex(unwrapKey),
-      'hash': toHex(hash),
+      'tx': toHex(transaction),
     }, onPending: onButton);
-    final sig = fromHex(r['sig'] as String);
+    final Uint8List sig;
+    final TxSummary summary;
+    try {
+      sig = fromHex(r['sig'] as String);
+      summary = TxSummary.fromJson(r['tx'] as Map<String, dynamic>);
+    } catch (_) {
+      throw CkDeviceException('crypto_error');
+    }
     if (sig.length != 64) throw CkDeviceException('crypto_error');
-    return sig;
+    return DeviceSignature(sig, summary);
   }
 
   /// Erases the device (needs the password and a button press).

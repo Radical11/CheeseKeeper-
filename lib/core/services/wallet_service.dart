@@ -16,8 +16,8 @@ import '../wallet/hd_wallet.dart';
 class WalletService {
   WalletService._();
 
-  static const _recordKey = 'ck_wallet_v2';
-  static const _legacyKeys = ['ck_vault_v1'];
+  static const _recordKey = 'ck_wallet_v3';
+  static const _legacyKeys = ['ck_vault_v1', 'ck_wallet_v2'];
 
   static Future<WalletRecord?> loadRecord() async {
     final prefs = await SharedPreferences.getInstance();
@@ -26,9 +26,9 @@ class WalletService {
       for (final k in _legacyKeys) {
         if (prefs.containsKey(k)) {
           throw WalletRecordException(
-              'This wallet was set up with CheeseKeeper 1.x, which kept an encrypted key on '
-              'the phone. Version 2 keeps the key only on the device. Flash firmware 2.x, '
-              'then set up again and restore from your recovery phrase.');
+              'This wallet was set up with an older CheeseKeeper version. Version 3 pairs the '
+              'device with this phone and has the device read every transaction itself. Flash '
+              'firmware 3.x, then set up again and restore from your recovery phrase.');
         }
       }
       return null;
@@ -69,6 +69,8 @@ class WalletService {
     onProgress?.call('Deriving keys from your password…');
     final salt = randomBytes(16);
     final keys = await PasswordKeys.derive(password, salt, iterations);
+    // This phone's pairing key: from now on the device talks only to it.
+    final pairing = p256Generate();
     try {
       onProgress?.call('Moving your key into the CheeseKeeper…');
       final devicePub = await client.provision(
@@ -76,6 +78,7 @@ class WalletService {
         unwrapKey: keys.unwrapKey,
         privateKey: privateKey,
         publicKey: publicKey,
+        phonePairingKey: pairing.publicKey,
         onButton: onButton,
       );
       wipe(privateKey);
@@ -91,6 +94,7 @@ class WalletService {
         iterations: iterations,
         deviceId: deviceId,
         deviceIdentity: hello.identity,
+        pairingKey: pairing,
         deviceName: deviceName,
         hasMnemonic: hasMnemonic,
       );
@@ -116,13 +120,13 @@ class WalletService {
     }
   }
 
-  /// Has the device sign [hash] (needs password + button press).
-  /// Returns r||s.
-  static Future<Uint8List> signHash({
+  /// Has the device sign the unsigned [transaction] (needs password +
+  /// button press). The device decodes it itself and reports what it signed.
+  static Future<DeviceSignature> signTransaction({
     required CkClient client,
     required WalletRecord record,
     required String password,
-    required Uint8List hash,
+    required Uint8List transaction,
     void Function(int timeoutMs)? onButton,
   }) async {
     final keys = await PasswordKeys.derive(password, record.salt, record.iterations);
@@ -130,7 +134,7 @@ class WalletService {
       return await client.sign(
         authKey: keys.authKey,
         unwrapKey: keys.unwrapKey,
-        hash: hash,
+        transaction: transaction,
         onButton: onButton,
       );
     } finally {

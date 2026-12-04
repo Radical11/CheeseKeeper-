@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:cheese_keeper/core/chain/tx_policy.dart';
 import 'package:cheese_keeper/core/crypto/ck_crypto.dart';
 import 'package:cheese_keeper/core/wallet/device_signer.dart';
 import 'package:cheese_keeper/core/wallet/hd_wallet.dart';
@@ -42,6 +43,31 @@ void main() {
       expect(p256Ecdh(a.privateKey, b.publicKey), p256Ecdh(b.privateKey, a.publicKey));
       final bad = Uint8List.fromList(b.publicKey)..[64] ^= 1;
       expect(() => p256Ecdh(a.privateKey, bad), throwsFormatException);
+    });
+
+    test('keccak-256 (Ethereum) known vectors, including a two-block input', () {
+      expect(toHex(eth.keccak256(Uint8List(0))),
+          'c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470');
+      expect(toHex(eth.keccak256(Uint8List.fromList(utf8.encode('abc')))),
+          '4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45');
+    });
+
+    test('signing policy decodes the EIP-155 spec example like the firmware does', () {
+      final tx = fromHex('ec098504a817c800825208943535353535353535353535353535353535353535'
+          '880de0b6b3a764000080018080');
+      expect(toHex(eth.keccak256(tx)),
+          'daf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53');
+      final s = parseUnsignedTx(tx);
+      expect(s.toJson(), {
+        'type': 0,
+        'chain': '1',
+        'nonce': '9',
+        'to': '0x${'35' * 20}',
+        'token': false,
+        'recipient': '0x${'35' * 20}',
+        'amount': '1000000000000000000',
+        'fee': '420000000000000',
+      });
     });
 
     test('hex round trip and validation', () {
@@ -86,6 +112,41 @@ void main() {
       expect(() => phone.open(mine), throwsA(isA<SessionException>()), reason: 'reflection');
     });
 
+    test('a paired session needs the phone pairing key the device knows', () {
+      final phoneEph = p256Generate(), devEph = p256Generate(), id = p256Generate();
+      final pairing = p256Generate(), stranger = p256Generate();
+      final (device, conf) = SecureSession.device(
+          phoneEphemeral: phoneEph.publicKey,
+          ephemeral: devEph,
+          identity: id,
+          phonePairing: pairing.publicKey);
+      final phone = SecureSession.phone(
+          ephemeral: phoneEph,
+          deviceEphemeral: devEph.publicKey,
+          deviceIdentity: id.publicKey,
+          confirmation: conf,
+          pairing: pairing);
+      expect(device.open(j(phone.seal('hi'))), 'hi');
+      for (final wrong in [stranger, null]) {
+        expect(
+          () => SecureSession.phone(
+              ephemeral: phoneEph,
+              deviceEphemeral: devEph.publicKey,
+              deviceIdentity: id.publicKey,
+              confirmation: conf,
+              pairing: wrong),
+          throwsA(isA<SessionException>()),
+        );
+      }
+    });
+
+    test('a pairing key survives a round trip through its private scalar', () {
+      final k = p256Generate();
+      final back = P256KeyPair.fromPrivate(k.privateKey);
+      expect(back.publicKey, k.publicKey);
+      expect(() => P256KeyPair.fromPrivate(Uint8List(32)), throwsFormatException);
+    });
+
     test('identity fingerprint is short and stable', () {
       final id = p256Generate().publicKey;
       expect(identityFingerprint(id), matches(RegExp(r'^[0-9A-F]{4}(-[0-9A-F]{4}){3}$')));
@@ -94,7 +155,7 @@ void main() {
   });
 
   group('wallet record', () {
-    test('JSON round trip; holds no secret', () {
+    test('JSON round trip; holds no wallet secret', () {
       final pk = randomBytes(32);
       final r = WalletRecord(
         address: HdWallet.addressOf(pk),
@@ -103,6 +164,7 @@ void main() {
         iterations: 1000,
         deviceId: 'AA:BB',
         deviceIdentity: p256Generate().publicKey,
+        pairingKey: p256Generate(),
         deviceName: 'CheeseKeeper-1A2B',
       );
       final json = jsonEncode(r.toJson());
@@ -112,10 +174,12 @@ void main() {
       expect(back.publicKey, r.publicKey);
       expect(back.deviceIdentity, r.deviceIdentity);
       expect(back.deviceFingerprint, r.deviceFingerprint);
+      expect(back.pairingKey.publicKey, r.pairingKey.publicKey);
     });
 
-    test('a version 1 vault is refused with a clear message', () {
+    test('older records are refused with a clear message', () {
       expect(() => WalletRecord.fromJson({'v': 1}), throwsA(isA<WalletRecordException>()));
+      expect(() => WalletRecord.fromJson({'v': 2}), throwsA(isA<WalletRecordException>()));
     });
   });
 

@@ -89,7 +89,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<CkClient> _client() async {
     final dm = context.read<DeviceManager>();
     final record = context.read<WalletSession>().record!;
-    await dm.connectSaved(record.deviceId, record.deviceIdentity);
+    await dm.connectSaved(record.deviceId, record.deviceIdentity, record.pairingKey);
     return dm.client;
   }
 

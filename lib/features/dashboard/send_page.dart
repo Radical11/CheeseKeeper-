@@ -257,7 +257,7 @@ class _SendPageState extends State<SendPage> {
     final dm = context.read<DeviceManager>();
     final record = session.record!;
     setState(() => _status = 'Connecting to your CheeseKeeper…');
-    await dm.connectSaved(record.deviceId, record.deviceIdentity);
+    await dm.connectSaved(record.deviceId, record.deviceIdentity, record.pairingKey);
     if (!mounted) return;
     final prompt = ButtonPrompt(context, action: 'sign this payment', onCancel: () => dm.client.cancel());
     final sent = await PaymentService.signAndSend(

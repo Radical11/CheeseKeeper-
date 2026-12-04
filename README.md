@@ -3,25 +3,31 @@
 CheeseKeeper is a dual-key Ethereum wallet: an Android app plus a small
 ESP32 board that acts as a hardware signer. The private key lives **inside
 the ESP32**, encrypted under a key that needs both your password and a secret
-that never leaves the device. To spend, the phone sends the device a
-transaction hash; the device checks your password, waits for you to press its
-button, signs, and returns only the signature.
+that never leaves the device. To spend, the phone sends the device the
+unsigned transaction; the device decodes and hashes it itself, checks your
+password, waits for you to press its button, signs, and returns only the
+signature.
 
 - A stolen phone holds no key and nothing to guess a password against.
 - A stolen device needs the password: ten wrong tries (with growing delays)
-  and it erases itself.
+  and it erases itself. Once paired, it opens a session only for your phone,
+  so nobody else in radio range can even try.
 - Malware on the phone cannot sign on its own: every signature needs a
-  physical press of the device's BOOT button.
+  physical press of the device's BOOT button, and the device signs only plain
+  ETH and token transfers it can read: no approvals, permits or other
+  contract calls (the usual wallet-drainer tricks).
 - A 12-word recovery phrase (BIP39, MetaMask/Ledger compatible) restores
   everything if you lose both.
 
 ```
- password ─PBKDF2 600k─► P ─┬─► A = HMAC(P,"ck-auth-v2")    password proofs (device checks them)
-                            └─► U = HMAC(P,"ck-unwrap-v2")  sent only with a sign request
+ password ─PBKDF2 600k─► P ─┬─► A = HMAC(P,"ck-auth-v3")    password proofs (device checks them)
+                            └─► U = HMAC(P,"ck-unwrap-v3")  sent only with a sign request
  ESP32:  S = random secret (never leaves)
-         wallet key stored as AES-256-GCM( K = HMAC(U, "ck-wrap-v2" ‖ S) )
- phone ⇄ device: encrypted session (P-256 ECDH + pinned device identity, AES-GCM)
- payment: phone → hash + proof + U ─► device ─(BOOT pressed)─► signature ─► phone broadcasts
+         wallet key stored as AES-256-GCM( K = HMAC(U, "ck-wrap-v3" ‖ S) )
+ phone ⇄ device: encrypted session, P-256 ECDH with the pinned device identity
+                 and (once paired) the phone's pairing key, AES-GCM
+ payment: phone → unsigned tx + proof + U ─► device decodes it, refuses non-transfers,
+          prints "Send X to Y" ─(BOOT pressed)─► signature + its reading ─► phone checks, broadcasts
 ```
 
 Details: [docs/SECURITY.md](docs/SECURITY.md) (threat model, limits) and
@@ -176,10 +182,16 @@ flutter test                                                       # all tests
   the device, and checks balances, history and the wrong-chain guard
   (skipped when no chain is running).
 
+The protocol suite also covers protocol 3: only the paired phone gets a
+session, the device decodes what it signs (ETH, ERC-20, legacy, a 256-bit
+two-block transaction) and refuses contract calls, approvals, creation,
+pre-EIP-155 and malformed encodings, with the app's parser agreeing on every
+case.
+
 ## Status and limits
 
 This is a hobby/educational hardware wallet, not an audited product. The
-device has no screen, so it cannot show what it signs: the phone's review
-screen is your check. Read [docs/SECURITY.md](docs/SECURITY.md) before
+device decodes every transaction and prints it on its serial console, but has
+no screen of its own: the phone's review screen is your check. Read [docs/SECURITY.md](docs/SECURITY.md) before
 trusting it with real funds; in particular, enable ESP32 flash encryption for
 anything beyond testing.

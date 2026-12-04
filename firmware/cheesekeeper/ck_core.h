@@ -6,20 +6,25 @@
 //
 // Wire protocol: newline-delimited JSON objects. See docs/PROTOCOL.md.
 //
-// Protocol 2 in one paragraph: the phone opens an encrypted session with
+// Protocol 3 in one paragraph: the phone opens an encrypted session with
 // `hello` (ephemeral ECDH P-256, authenticated by the device's long-term
-// identity key, which the phone pins at pairing). Inside the session the
-// phone provisions the wallet key once; from then on the key never leaves
-// the device. Each payment is a `sign` request carrying a password proof and
-// the transaction hash; the device signs (secp256k1) only after the BOOT
+// identity key, which the phone pins at pairing, and - once paired - by the
+// phone's own pairing key, so no other phone can even talk to the device).
+// Inside the session the phone provisions the wallet key once; from then on
+// the key never leaves the device. Each payment is a `sign` request carrying
+// a password proof and the full unsigned transaction: the device hashes and
+// decodes it itself, refuses anything but a plain ETH or ERC-20 transfer,
+// shows what it is about to sign, and signs (secp256k1) only after the BOOT
 // button is pressed.
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define CK_FW_VERSION "2.0.0"
-#define CK_PROTO_VERSION 2
+#include "ck_eth.h"
+
+#define CK_FW_VERSION "3.0.0"
+#define CK_PROTO_VERSION 3
 
 namespace ck {
 
@@ -29,8 +34,8 @@ constexpr size_t PUB_LEN = 65;        // uncompressed EC point 04||X||Y
 constexpr size_t GCM_NONCE_LEN = 12;
 constexpr size_t GCM_TAG_LEN = 16;
 constexpr size_t WRAPPED_LEN = GCM_NONCE_LEN + KEY_LEN + GCM_TAG_LEN;  // stored wallet key
-constexpr size_t MAX_LINE = 1536;     // longest accepted request line (sealed provision ~0.9 KB)
-constexpr size_t MAX_PLAIN = 640;     // longest decrypted request
+constexpr size_t MAX_LINE = 2304;     // longest accepted request line (sealed sign ~2 KB max)
+constexpr size_t MAX_PLAIN = 1024;    // longest decrypted request
 constexpr size_t MAX_OUT = 1024;      // longest response line (after sealing)
 
 // What the status LED should be showing. The platform turns this into a
@@ -83,6 +88,9 @@ class Platform {
   virtual bool storeErase() = 0;
   // Deliver one response line to the phone. The platform appends '\n'.
   virtual void sendLine(const char* line) = 0;
+  // A transaction is waiting for the button: show the user, on the device's
+  // own output (serial console, display), what will be signed.
+  virtual void showTransaction(const char* text) { (void)text; }
 };
 
 struct Config {
@@ -126,6 +134,9 @@ class Device {
 
   LedMode ledMode() const;
   bool provisioned() const { return provisioned_; }
+  // Provisioned devices are paired with one phone key: only that phone can
+  // open a session.
+  bool paired() const { return provisioned_; }
   bool faulted() const { return faulted_; }
   bool connected() const { return connected_; }
   bool sessionOpen() const { return session_; }
@@ -140,10 +151,10 @@ class Device {
   void cmdHello(int32_t id, const char* epkHex);
   void cmdInfo(int32_t id);
   void cmdProvision(int32_t id, const char* authHex, const char* unwrapHex, const char* keyHex,
-                    const char* pubHex);
+                    const char* pubHex, const char* phoneHex);
   void cmdChallenge(int32_t id);
   void cmdVerify(int32_t id, const char* proofHex);
-  void cmdSign(int32_t id, const char* proofHex, const char* unwrapHex, const char* hashHex);
+  void cmdSign(int32_t id, const char* proofHex, const char* unwrapHex, const char* txHex);
   void cmdWipe(int32_t id, const char* proofHex);
   void cmdCancel(int32_t id);
 
@@ -181,6 +192,7 @@ class Device {
   uint8_t secret_[KEY_LEN] = {0};
   uint8_t wrapped_[WRAPPED_LEN] = {0};
   uint8_t walletPub_[PUB_LEN] = {0};
+  uint8_t phonePub_[PUB_LEN] = {0};  // pairing key of the one phone allowed in
   uint32_t failures_ = 0;
   uint32_t lockUntil_ = 0;
   bool locked_ = false;
@@ -206,8 +218,15 @@ class Device {
   uint8_t pendingUnwrap_[KEY_LEN] = {0};
   uint8_t pendingKey_[KEY_LEN] = {0};
   uint8_t pendingPub_[PUB_LEN] = {0};
+  uint8_t pendingPhone_[PUB_LEN] = {0};
   uint8_t pendingHash_[32] = {0};
+  TxSummary pendingTx_;
 };
+
+// The transaction as JSON for the phone: {"type":2,"chain":"1","nonce":"0",
+// "to":"0x..","token":false,"recipient":"0x..","amount":"..","fee":".."}
+// (numbers as decimal strings). The app compares it with what it meant to send.
+void summaryJson(const TxSummary& s, char* out, size_t outLen);
 
 // Helpers shared with the platforms / tests.
 bool hexDecode(const char* hex, uint8_t* out, size_t outLen);

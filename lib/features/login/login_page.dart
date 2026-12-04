@@ -45,7 +45,7 @@ class _LoginPageState extends State<LoginPage> {
       _status = 'Connecting to ${record.deviceName ?? 'your CheeseKeeper'}…';
     });
     try {
-      final info = await dm.connectSaved(record.deviceId, record.deviceIdentity);
+      final info = await dm.connectSaved(record.deviceId, record.deviceIdentity, record.pairingKey);
       if (!info.provisioned) throw CkDeviceException('not_provisioned');
       if (info.lockedMs > 0) throw CkDeviceException('locked', retryMs: info.lockedMs);
       setState(() => _status = 'Checking your password on the device…');

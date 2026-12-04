@@ -1,19 +1,20 @@
-// Cryptography shared by the app and the CheeseKeeper device (protocol 2).
+// Cryptography shared by the app and the CheeseKeeper device (protocol 3).
 //
 // Password keys (phone):
 //   P = PBKDF2-HMAC-SHA256(password, salt16, iterations)
-//   A = HMAC(P, "ck-auth-v2")     proves the password to the device
-//   U = HMAC(P, "ck-unwrap-v2")   lets the device decrypt the wallet key
+//   A = HMAC(P, "ck-auth-v3")     proves the password to the device
+//   U = HMAC(P, "ck-unwrap-v3")   lets the device decrypt the wallet key
 //
 // Device (ESP32), at pairing:
 //   S = 32 random bytes
-//   K = HMAC(U, "ck-wrap-v2" || S)
+//   K = HMAC(U, "ck-wrap-v3" || S)
 //   stored: A, S, AES-256-GCM(K, wallet private key)
 // So the stored wallet key needs the password AND the device to open, and
 // it is only ever opened inside the device, for one signature.
 //
 // Session (every connection): ephemeral ECDH P-256 mixed with the device's
-// long-term identity key (pinned by the phone at pairing), HKDF-SHA256,
+// long-term identity key (pinned by the phone at pairing) and, once paired,
+// with the phone's pairing key (so only that phone gets in), HKDF-SHA256,
 // AES-256-GCM per message with sequence-number nonces. See docs/PROTOCOL.md.
 //
 // The labels below must match firmware/cheesekeeper/ck_core.cpp.
@@ -25,17 +26,17 @@ import 'package:flutter/foundation.dart' show compute;
 import 'package:pointycastle/export.dart';
 import 'package:web3dart/crypto.dart' as eth;
 
-const String labelAuth = 'ck-auth-v2';
-const String labelUnwrap = 'ck-unwrap-v2';
-const String labelVerify = 'ck-verify-v2';
-const String labelSign = 'ck-sign-v2';
-const String labelWipe = 'ck-wipe-v2';
-const String labelWrap = 'ck-wrap-v2';
-const String labelWrappedKeyAad = 'ck-wkey-v2';
-const String labelHello = 'ck-hello-v2';
-const String labelSession = 'ck-session-v2';
-const String labelConfirm = 'ck-confirm-v2';
-const String labelMessageAad = 'ck-msg-v2';
+const String labelAuth = 'ck-auth-v3';
+const String labelUnwrap = 'ck-unwrap-v3';
+const String labelVerify = 'ck-verify-v3';
+const String labelSign = 'ck-sign-v3';
+const String labelWipe = 'ck-wipe-v3';
+const String labelWrap = 'ck-wrap-v3';
+const String labelWrappedKeyAad = 'ck-wkey-v3';
+const String labelHello = 'ck-hello-v3';
+const String labelSession = 'ck-session-v3';
+const String labelConfirm = 'ck-confirm-v3';
+const String labelMessageAad = 'ck-msg-v3';
 
 /// PBKDF2 iterations for new wallets (OWASP 2023 guidance for
 /// PBKDF2-HMAC-SHA256). Stored with each wallet, so it can change later.
@@ -133,6 +134,15 @@ final ECDomainParameters _p256 = ECDomainParameters('secp256r1');
 
 class P256KeyPair {
   P256KeyPair(this.privateKey, this.publicKey);
+
+  /// Rebuilds a key pair from its private scalar.
+  factory P256KeyPair.fromPrivate(Uint8List privateKey) {
+    final d = _bytesToBigInt(privateKey);
+    if (d == BigInt.zero || d >= _p256.n) throw const FormatException('bad P-256 key');
+    final q = (_p256.G * d)!;
+    return P256KeyPair(Uint8List.fromList(privateKey), Uint8List.fromList(q.getEncoded(false)));
+  }
+
   final Uint8List privateKey; // 32-byte scalar
   final Uint8List publicKey; // 65-byte uncompressed point
   void dispose() => wipe(privateKey);
@@ -245,18 +255,22 @@ class SecureSession {
   static final Uint8List _aad = Uint8List.fromList(utf8.encode(labelMessageAad));
 
   /// Phone side of the handshake. Throws [SessionException] if the device
-  /// cannot prove it holds the identity key it claims.
+  /// cannot prove it holds the identity key it claims (or, for a paired
+  /// device, if it was paired with a different phone key than [pairing]).
   static SecureSession phone({
     required P256KeyPair ephemeral,
     required Uint8List deviceEphemeral,
     required Uint8List deviceIdentity,
     required Uint8List confirmation,
+    P256KeyPair? pairing,
   }) {
     final z = Uint8List.fromList([
       ...p256Ecdh(ephemeral.privateKey, deviceEphemeral),
       ...p256Ecdh(ephemeral.privateKey, deviceIdentity),
+      if (pairing != null) ...p256Ecdh(pairing.privateKey, deviceEphemeral),
     ]);
-    final okm = _schedule(ephemeral.publicKey, deviceEphemeral, deviceIdentity, z);
+    final okm =
+        _schedule(ephemeral.publicKey, deviceEphemeral, deviceIdentity, pairing?.publicKey, z);
     final expected = labelledMac(okm.sublist(64, 96), labelConfirm);
     if (!constantTimeEquals(expected, confirmation)) {
       throw SessionException('The device failed the session handshake.');
@@ -264,18 +278,22 @@ class SecureSession {
     return SecureSession._(okm.sublist(0, 32), okm.sublist(32, 64), _phoneToDevice, _deviceToPhone);
   }
 
-  /// Device side (used by the in-app simulator). Returns the session and the
-  /// confirmation MAC to send back.
+  /// Device side (used by the in-app simulator). [phonePairing] is the
+  /// pairing key of the paired phone (null while the device is empty).
+  /// Returns the session and the confirmation MAC to send back.
   static (SecureSession, Uint8List) device({
     required Uint8List phoneEphemeral,
     required P256KeyPair ephemeral,
     required P256KeyPair identity,
+    Uint8List? phonePairing,
   }) {
     final z = Uint8List.fromList([
       ...p256Ecdh(ephemeral.privateKey, phoneEphemeral),
       ...p256Ecdh(identity.privateKey, phoneEphemeral),
+      if (phonePairing != null) ...p256Ecdh(ephemeral.privateKey, phonePairing),
     ]);
-    final okm = _schedule(phoneEphemeral, ephemeral.publicKey, identity.publicKey, z);
+    final okm =
+        _schedule(phoneEphemeral, ephemeral.publicKey, identity.publicKey, phonePairing, z);
     final conf = labelledMac(okm.sublist(64, 96), labelConfirm);
     return (
       SecureSession._(okm.sublist(32, 64), okm.sublist(0, 32), _deviceToPhone, _phoneToDevice),
@@ -283,8 +301,10 @@ class SecureSession {
     );
   }
 
-  static Uint8List _schedule(Uint8List phoneEph, Uint8List devEph, Uint8List devId, Uint8List z) {
-    final th = labelledMac(utf8.encode(labelHello), '', [...phoneEph, ...devEph, ...devId]);
+  static Uint8List _schedule(
+      Uint8List phoneEph, Uint8List devEph, Uint8List devId, Uint8List? phonePairing, Uint8List z) {
+    final th = labelledMac(utf8.encode(labelHello), '',
+        [...phoneEph, ...devEph, ...devId, if (phonePairing != null) ...phonePairing]);
     final okm = hkdf(th, z, utf8.encode(labelSession), 96);
     wipe(z);
     return okm;
@@ -351,9 +371,11 @@ class WalletRecordException implements Exception {
   String toString() => message;
 }
 
-/// What the phone stores about the wallet. It contains NO secret: the
+/// What the phone stores about the wallet. It contains no wallet secret: the
 /// private key lives (encrypted) only inside the CheeseKeeper. The salt and
-/// iteration count let the phone turn the password into A and U again.
+/// iteration count let the phone turn the password into A and U again. The
+/// pairing key is this phone's own P-256 key: the device lets only the
+/// holder of it open a session.
 class WalletRecord {
   WalletRecord({
     required this.address,
@@ -362,11 +384,12 @@ class WalletRecord {
     required this.iterations,
     required this.deviceId,
     required this.deviceIdentity,
+    required this.pairingKey,
     this.deviceName,
     this.hasMnemonic = true,
   });
 
-  static const int version = 2;
+  static const int version = 3;
 
   final String address; // EIP-55 checksummed
   final Uint8List publicKey; // 65-byte secp256k1 public key
@@ -374,6 +397,7 @@ class WalletRecord {
   final int iterations;
   final String deviceId; // BLE remote id of the paired CheeseKeeper
   final Uint8List deviceIdentity; // pinned P-256 identity key of that device
+  final P256KeyPair pairingKey; // this phone's key, known to the device
   final String? deviceName;
   final bool hasMnemonic; // false when imported from a raw private key
 
@@ -386,6 +410,7 @@ class WalletRecord {
         iterations: iterations,
         deviceId: deviceId ?? this.deviceId,
         deviceIdentity: deviceIdentity,
+        pairingKey: pairingKey,
         deviceName: deviceName ?? this.deviceName,
         hasMnemonic: hasMnemonic,
       );
@@ -399,6 +424,7 @@ class WalletRecord {
         'salt': base64Encode(salt),
         'deviceId': deviceId,
         'deviceKey': toHex(deviceIdentity),
+        'pairing': toHex(pairingKey.privateKey),
         if (deviceName != null) 'deviceName': deviceName,
         'mnemonic': hasMnemonic,
       };
@@ -406,8 +432,8 @@ class WalletRecord {
   factory WalletRecord.fromJson(Map<String, dynamic> json) {
     if (json['v'] != version) {
       throw WalletRecordException(
-          'This wallet was set up with an older CheeseKeeper version. Set it up again '
-          'and restore it from your recovery phrase.');
+          'This wallet was set up with an older CheeseKeeper version. Flash firmware 3.x, '
+          'then set the wallet up again and restore it from your recovery phrase.');
     }
     return WalletRecord(
       address: json['address'] as String,
@@ -416,6 +442,7 @@ class WalletRecord {
       salt: base64Decode(json['salt'] as String),
       deviceId: json['deviceId'] as String,
       deviceIdentity: fromHex(json['deviceKey'] as String),
+      pairingKey: P256KeyPair.fromPrivate(fromHex(json['pairing'] as String)),
       deviceName: json['deviceName'] as String?,
       hasMnemonic: json['mnemonic'] as bool? ?? true,
     );

@@ -1,5 +1,5 @@
 // In-app simulation of the CheeseKeeper firmware (a Dart port of
-// firmware/cheesekeeper/ck_core.cpp, protocol 2) so the app can be demoed and
+// firmware/cheesekeeper/ck_core.cpp, protocol 3) so the app can be demoed and
 // developed without an ESP32. It is only offered in debug builds: a simulated
 // device lives on the phone itself, so it gives NO hardware protection.
 //
@@ -12,6 +12,7 @@ import 'dart:typed_data';
 import 'package:pointycastle/export.dart' show InvalidCipherTextException;
 import 'package:web3dart/crypto.dart' as eth;
 
+import '../chain/tx_policy.dart';
 import '../crypto/ck_crypto.dart';
 import 'ck_protocol.dart';
 
@@ -43,7 +44,7 @@ class SimulatedDevice implements CkTransport {
   final int maxFailures;
   final bool requireButton;
 
-  /// Tests only: lockout delays divided by 100.
+  /// Tests only: lockout delays divided by 10.
   final bool fastLockout;
 
   final _out = StreamController<String>.broadcast();
@@ -56,6 +57,7 @@ class SimulatedDevice implements CkTransport {
   Uint8List? _secret;
   Uint8List? _wrapped; // nonce12 || ct32 || tag16
   Uint8List? _walletPub;
+  Uint8List? _phone; // pairing key of the paired phone
   int _failures = 0;
   late P256KeyPair _identity;
 
@@ -69,6 +71,10 @@ class SimulatedDevice implements CkTransport {
   String? _pendingKind; // provision | sign | wipe
   int? _pendingId;
   Map<String, Uint8List> _pending = {};
+  TxSummary? _pendingTx;
+
+  /// The last transaction shown "on the device" (its serial console).
+  String? lastShownTransaction;
   Timer? _pendingTimer;
   Timer? _autoPress;
 
@@ -125,6 +131,7 @@ class SimulatedDevice implements CkTransport {
     _secret = null;
     _wrapped = null;
     _walletPub = null;
+    _phone = null;
     _failures = 0;
     _lockUntil = DateTime.fromMillisecondsSinceEpoch(0);
     _identity = p256Generate(); // a reset device is a new device
@@ -141,6 +148,7 @@ class SimulatedDevice implements CkTransport {
     _secret = hex('secret');
     _wrapped = hex('wkey');
     _walletPub = hex('wpub');
+    _phone = hex('phone3');
     _failures = m['fails'] as int? ?? 0;
     final idPriv = hex('idpriv'), idPub = hex('idpub');
     if (idPriv != null && idPub != null) {
@@ -159,13 +167,15 @@ class SimulatedDevice implements CkTransport {
       if (_secret != null) 'secret': toHex(_secret!),
       if (_wrapped != null) 'wkey': toHex(_wrapped!),
       if (_walletPub != null) 'wpub': toHex(_walletPub!),
+      if (_phone != null) 'phone3': toHex(_phone!),
       'fails': _failures,
       'idpriv': toHex(_identity.privateKey),
       'idpub': toHex(_identity.publicKey),
     }));
   }
 
-  bool get _provisioned => _auth != null && _secret != null && _wrapped != null && _walletPub != null;
+  bool get _provisioned =>
+      _auth != null && _secret != null && _wrapped != null && _walletPub != null && _phone != null;
 
   Duration _lockoutDelay(int failures) {
     const table = [0, 0, 0, 5000, 15000, 30000, 60000, 300000, 900000, 3600000];
@@ -241,9 +251,10 @@ class SimulatedDevice implements CkTransport {
     if (cmd == 'info') {
       final lockedMs = _lockUntil.difference(DateTime.now()).inMilliseconds;
       return _ok(id, {
-        'fw': '2.0.0-sim',
+        'fw': '3.0.0-sim',
         'proto': ckProtocolVersion,
         'provisioned': _provisioned,
+        'paired': _provisioned,
         'failures': _failures,
         'maxFailures': maxFailures,
         'lockedMs': lockedMs > 0 ? lockedMs : 0,
@@ -278,16 +289,17 @@ class SimulatedDevice implements CkTransport {
       case 'provision':
         if (_provisioned) return _error(id, 'already_provisioned');
         final auth = hex('auth', 32), unwrap = hex('unwrap', 32), key = hex('key', 32);
-        final pub = hex('pub', 65);
-        if (auth == null || unwrap == null || key == null || pub == null) {
+        final pub = hex('pub', 65), phone = hex('phone', 65);
+        if (auth == null || unwrap == null || key == null || pub == null || phone == null) {
           return _error(id, 'bad_param');
         }
         try {
           if (!constantTimeEquals(ethPublicKey(key), pub)) return _error(id, 'bad_param');
+          p256Ecdh(_identity.privateKey, phone); // must be a valid P-256 point
         } catch (_) {
           return _error(id, 'bad_param');
         }
-        _pending = {'auth': auth, 'unwrap': unwrap, 'key': key, 'pub': pub};
+        _pending = {'auth': auth, 'unwrap': unwrap, 'key': key, 'pub': pub, 'phone': phone};
         return _startPending('provision', id);
       case 'challenge':
         if (!_provisioned) return _error(id, 'not_provisioned');
@@ -301,8 +313,23 @@ class SimulatedDevice implements CkTransport {
         await _persist();
         return _ok(id);
       case 'sign':
-        final hash = hex('hash', 32), unwrap = hex('unwrap', 32);
-        if (hash == null || unwrap == null) return _error(id, 'bad_param');
+        final unwrap = hex('unwrap', 32);
+        Uint8List? tx;
+        try {
+          tx = fromHex(req['tx'] as String? ?? '');
+        } catch (_) {
+          tx = null;
+        }
+        if (tx == null || tx.isEmpty || tx.length > maxTxBytes || unwrap == null) {
+          return _error(id, 'bad_param');
+        }
+        final TxSummary summary;
+        try {
+          summary = parseUnsignedTx(tx);
+        } on TxRejected catch (e) {
+          return _error(id, e.code);
+        }
+        final hash = eth.keccak256(tx);
         if (!await _checkProof(id, labelSign, req['proof'], hash)) return;
         final key = _unwrap(unwrap);
         if (key == null) {
@@ -319,6 +346,8 @@ class SimulatedDevice implements CkTransport {
         _lockUntil = DateTime.fromMillisecondsSinceEpoch(0);
         await _persist();
         _pending = {'unwrap': unwrap, 'hash': hash};
+        _pendingTx = summary;
+        lastShownTransaction = summary.toString();
         return _startPending('sign', id);
       case 'wipe':
         if (!await _checkProof(id, labelWipe, req['proof'], const [])) return;
@@ -343,15 +372,19 @@ class SimulatedDevice implements CkTransport {
     _clearPending();
     final eph = p256Generate();
     try {
+      // Once paired, the session also needs the phone's pairing key.
+      final paired = _provisioned;
       final (session, conf) = SecureSession.device(
         phoneEphemeral: peer,
         ephemeral: eph,
         identity: _identity,
+        phonePairing: paired ? _phone : null,
       );
       _ok(id, {
         'proto': ckProtocolVersion,
-        'fw': '2.0.0-sim',
+        'fw': '3.0.0-sim',
         'provisioned': _provisioned,
+        'paired': paired,
         'epk': toHex(eph.publicKey),
         'idk': toHex(_identity.publicKey),
         'conf': toHex(conf),
@@ -436,7 +469,11 @@ class SimulatedDevice implements CkTransport {
       _completePending();
       return;
     }
-    _ok(id, {'pending': 'button', 'timeoutMs': buttonTimeout.inMilliseconds});
+    _ok(id, {
+      'pending': 'button',
+      'timeoutMs': buttonTimeout.inMilliseconds,
+      if (kind == 'sign' && _pendingTx != null) 'tx': _pendingTx!.toJson(),
+    });
     _pendingTimer = Timer(buttonTimeout, () {
       final pid = _pendingId;
       _clearPending();
@@ -452,6 +489,7 @@ class SimulatedDevice implements CkTransport {
     final kind = _pendingKind;
     final id = _pendingId;
     final p = _pending;
+    final txSummary = _pendingTx;
     _clearPending(wipeData: false);
     switch (kind) {
       case 'wipe':
@@ -466,6 +504,7 @@ class SimulatedDevice implements CkTransport {
         _wrapped = Uint8List.fromList([...nonce, ...aesGcm(true, k, nonce, _wrapAad(_walletPub!), p['key']!)]);
         wipe(k);
         _auth = p['auth'];
+        _phone = p['phone'];
         _failures = 0;
         await _persist();
         wipe(p['key']);
@@ -477,7 +516,10 @@ class SimulatedDevice implements CkTransport {
         if (key == null) return _error(id, 'crypto_error');
         final sig = eth.sign(p['hash']!, key);
         wipe(key);
-        _ok(id, {'sig': toHex([...bigIntTo32(sig.r), ...bigIntTo32(sig.s)])});
+        _ok(id, {
+          'sig': toHex([...bigIntTo32(sig.r), ...bigIntTo32(sig.s)]),
+          'tx': txSummary!.toJson(),
+        });
     }
   }
 
@@ -488,9 +530,10 @@ class SimulatedDevice implements CkTransport {
     _autoPress = null;
     _pendingKind = null;
     _pendingId = null;
+    _pendingTx = null;
     if (wipeData) {
       for (final v in _pending.values) {
-        if (!identical(v, _auth)) wipe(v);
+        if (!identical(v, _auth) && !identical(v, _phone)) wipe(v);
       }
     }
     _pending = {};

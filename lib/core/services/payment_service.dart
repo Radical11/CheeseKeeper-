@@ -1,6 +1,8 @@
-// A payment end to end: the prepared transaction is hashed on the phone,
-// signed by the CheeseKeeper (password + button), assembled into a raw
-// transaction and broadcast. The private key is never on the phone.
+// A payment end to end: the unsigned transaction goes to the CheeseKeeper,
+// which decodes and hashes it itself and signs after the password and a
+// button press; the phone checks the device read it the same way, assembles
+// the raw transaction and broadcasts it. The private key is never on the phone.
+import '../chain/tx_policy.dart';
 import '../crypto/ck_crypto.dart';
 import '../device/ck_protocol.dart';
 import '../models/transaction.dart';
@@ -29,16 +31,25 @@ class PaymentService {
     await ChainService.assertChain(tx.network.chainId);
 
     final unsigned = tx.unsigned();
+    // What the device must report back. Refuses up front what the device
+    // would refuse anyway.
+    final TxSummary expected;
+    try {
+      expected = parseUnsignedTx(unsigned.payload);
+    } on TxRejected catch (e) {
+      throw CkDeviceException(e.code);
+    }
     onStage?.call(PaymentStage.waitingForDevice);
-    final signature = await WalletService.signHash(
+    final signed = await WalletService.signTransaction(
       client: client,
       record: record,
       password: password,
-      hash: unsigned.hash,
+      transaction: unsigned.payload,
       onButton: onButton,
     );
-    // Also checks the device signed with the wallet's key.
-    final raw = DeviceSigner.assemble(unsigned, signature, record.publicKey);
+    if (signed.summary != expected) throw CkDeviceException('device_mismatch');
+    // Also checks the device signed this transaction with the wallet's key.
+    final raw = DeviceSigner.assemble(unsigned, signed.signature, record.publicKey);
 
     onStage?.call(PaymentStage.broadcasting);
     final hash = await ChainService.broadcast(raw);

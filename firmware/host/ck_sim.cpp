@@ -191,6 +191,10 @@ class HostPlatform : public ck::Platform {
     return save();
   }
 
+  void showTransaction(const char* text) override {
+    fprintf(stderr, "ck_sim: SIGN REQUEST: %s\n", text);
+  }
+
   void sendLine(const char* line) override {
     std::lock_guard<std::mutex> lock(outMutex_);
     fputs(line, stdout);

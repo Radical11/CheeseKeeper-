@@ -5,11 +5,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:cheese_keeper/core/chain/erc20.dart';
+import 'package:cheese_keeper/core/chain/tx_policy.dart';
 import 'package:cheese_keeper/core/crypto/ck_crypto.dart';
 import 'package:cheese_keeper/core/device/ck_protocol.dart';
 import 'package:cheese_keeper/core/wallet/device_signer.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:web3dart/crypto.dart' as eth;
+import 'package:web3dart/web3dart.dart';
 
 import 'support/device_harness.dart';
 
@@ -24,29 +27,77 @@ void main() {
 Matcher deviceError(String code) =>
     throwsA(isA<CkDeviceException>().having((e) => e.code, 'code', code));
 
-/// A test wallet: password keys plus an Ethereum key pair.
+/// A test wallet: password keys, an Ethereum key pair and this "phone's"
+/// pairing key.
 class TestWallet {
   TestWallet([String password = 'correct horse 1'])
       : keys = PasswordKeys.deriveSync(password, salt, 1000),
-        privateKey = randomBytes(32) {
+        privateKey = randomBytes(32),
+        pairing = p256Generate() {
     publicKey = ethPublicKey(privateKey);
   }
   static final Uint8List salt = randomBytes(16);
   final PasswordKeys keys;
   final Uint8List privateKey;
+  final P256KeyPair pairing;
   late final Uint8List publicKey;
 
-  Future<Uint8List> provision(CkClient c, {void Function(int)? onButton}) => c.provision(
-        authKey: keys.authKey,
-        unwrapKey: keys.unwrapKey,
-        privateKey: Uint8List.fromList(privateKey),
-        publicKey: publicKey,
-        onButton: onButton,
-      );
+  Future<Uint8List> provision(DeviceHarness h, {void Function(int)? onButton}) async {
+    final pub = await h.client.provision(
+      authKey: keys.authKey,
+      unwrapKey: keys.unwrapKey,
+      privateKey: Uint8List.fromList(privateKey),
+      publicKey: publicKey,
+      phonePairingKey: pairing.publicKey,
+      onButton: onButton,
+    );
+    h.pairing = pairing;
+    return pub;
+  }
 
-  Future<Uint8List> sign(CkClient c, Uint8List hash, {void Function(int)? onButton}) =>
-      c.sign(authKey: keys.authKey, unwrapKey: keys.unwrapKey, hash: hash, onButton: onButton);
+  Future<DeviceSignature> sign(CkClient c, Uint8List tx, {void Function(int)? onButton}) =>
+      c.sign(authKey: keys.authKey, unwrapKey: keys.unwrapKey, transaction: tx, onButton: onButton);
 }
+
+final EthereumAddress bob = EthereumAddress.fromHex('0x00000000000000000000000000000000000b0b00');
+final EthereumAddress tokenContract =
+    EthereumAddress.fromHex('0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238');
+
+/// An unsigned transaction as the app builds it (the bytes the device gets).
+Uint8List ethTx({
+  int chainId = 1337,
+  BigInt? value,
+  int nonce = 0,
+  bool eip1559 = true,
+  Uint8List? data,
+  EthereumAddress? to,
+  bool creation = false,
+  BigInt? feePerGas,
+  int gas = 21000,
+}) {
+  final fee = EtherAmount.inWei(feePerGas ?? BigInt.from(3000000000));
+  return UnsignedTx(
+    Transaction(
+      to: creation ? null : (to ?? bob),
+      value: EtherAmount.inWei(value ?? BigInt.from(10).pow(18)),
+      maxGas: gas,
+      nonce: nonce,
+      data: data ?? Uint8List(0),
+      maxFeePerGas: eip1559 ? fee : null,
+      maxPriorityFeePerGas: eip1559 ? EtherAmount.inWei(BigInt.from(1000000000)) : null,
+      gasPrice: eip1559 ? null : fee,
+    ),
+    chainId,
+  ).payload;
+}
+
+Uint8List tokenTx(BigInt amount, {int chainId = 1337, BigInt? value}) => ethTx(
+      chainId: chainId,
+      to: tokenContract,
+      value: value ?? BigInt.zero,
+      data: Erc20.transferData(bob.hexEip55, amount),
+      gas: 65000,
+    );
 
 void protocolSuite(String name, HarnessFactory create, {String? skip}) {
   group(name, () {
@@ -66,14 +117,16 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
 
     final wallet = TestWallet();
     final other = TestWallet('wrong horse 2');
-    final hash = eth.keccak256(Uint8List.fromList(utf8.encode('pay 1 ETH to bob')));
+    final tx = ethTx();
+    final hash = eth.keccak256(tx);
 
-    test('fresh device: encrypted session, unprovisioned, protocol 2', () async {
+    test('fresh device: encrypted session, unprovisioned, protocol 3', () async {
       final h = await start();
       expect(h.client.hasSession, isTrue);
       final info = await h.client.info();
       expect(info.provisioned, isFalse);
-      expect(info.protocol, 2);
+      expect(info.paired, isFalse);
+      expect(info.protocol, 3);
       expect(info.session, isTrue);
       expect(info.failures, 0);
       expect(info.requiresButton, isTrue);
@@ -101,13 +154,13 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
     test('pairing waits for the button and hands the key to the device', () async {
       final h = await start(const DeviceOptions());
       final asked = Completer<int>();
-      final future = wallet.provision(h.client, onButton: asked.complete);
+      final future = wallet.provision(h, onButton: asked.complete);
       expect(await asked.future.timeout(const Duration(seconds: 5)), 30000,
           reason: 'device must ask for the button first');
       await h.pressButton();
       expect(await future, wallet.publicKey);
       expect((await h.client.info()).provisioned, isTrue);
-      await expectLater(other.provision(h.client), deviceError('already_provisioned'));
+      await expectLater(other.provision(h), deviceError('already_provisioned'));
     });
 
     test('pairing rejects a public key that does not belong to the private key', () async {
@@ -118,6 +171,7 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
           unwrapKey: wallet.keys.unwrapKey,
           privateKey: Uint8List.fromList(wallet.privateKey),
           publicKey: other.publicKey,
+          phonePairingKey: wallet.pairing.publicKey,
         ),
         deviceError('bad_param'),
       );
@@ -126,15 +180,16 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
 
     test('signs with the wallet key only with the right password and a button press', () async {
       final h = await start();
-      await wallet.provision(h.client);
+      await wallet.provision(h);
       await h.client.verify(wallet.keys.authKey);
       var prompts = 0;
-      final sig = await wallet.sign(h.client, hash, onButton: (_) => prompts++);
+      final signed = await wallet.sign(h.client, tx, onButton: (_) => prompts++);
       expect(prompts, 1);
-      // The signature recovers to the wallet's public key.
-      final msg = DeviceSigner.recoverable(hash, sig, wallet.publicKey);
+      // The signature (over keccak256 computed by the device) recovers to
+      // the wallet's public key.
+      final msg = DeviceSigner.recoverable(hash, signed.signature, wallet.publicKey);
       expect(msg.v, anyOf(27, 28));
-      await expectLater(other.sign(h.client, hash), deviceError('bad_proof'));
+      await expectLater(other.sign(h.client, tx), deviceError('bad_proof'));
       await expectLater(h.client.verify(other.keys.authKey), deviceError('bad_proof'));
       expect((await h.client.info()).failures, 2);
       await h.client.verify(wallet.keys.authKey);
@@ -144,35 +199,156 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
     test('a valid proof with the wrong unwrap key cannot sign (needs the password, not just A)',
         () async {
       final h = await start();
-      await wallet.provision(h.client);
+      await wallet.provision(h);
       await expectLater(
-        h.client.sign(authKey: wallet.keys.authKey, unwrapKey: randomBytes(32), hash: hash),
+        h.client.sign(authKey: wallet.keys.authKey, unwrapKey: randomBytes(32), transaction: tx),
         deviceError('bad_proof'),
       );
       expect((await h.client.info()).failures, 1);
     });
 
-    test('the signing proof is bound to the hash', () async {
+    test('the signing proof is bound to the transaction', () async {
       final h = await start();
-      await wallet.provision(h.client);
+      await wallet.provision(h);
       final c = await h.client.request({'cmd': 'challenge'});
       final nonce = fromHex(c['nonce'] as String);
-      final otherHash = eth.keccak256(Uint8List.fromList(utf8.encode('pay 100 ETH to eve')));
+      final bigger = ethTx(value: BigInt.from(10).pow(20)); // 100 ETH instead of 1
       final proof = challengeProof(wallet.keys.authKey, labelSign, nonce, hash);
       await expectLater(
         h.client.request({
           'cmd': 'sign',
           'proof': toHex(proof),
           'unwrap': toHex(wallet.keys.unwrapKey),
-          'hash': toHex(otherHash),
+          'tx': toHex(bigger),
         }),
         deviceError('bad_proof'),
       );
     });
 
+    test('the device decodes what it signs and reports it (ETH, ERC-20, legacy)', () async {
+      final h = await start();
+      await wallet.provision(h);
+      final cases = {
+        'ETH (EIP-1559)': ethTx(nonce: 5),
+        'ETH (legacy, EIP-155)': ethTx(eip1559: false, chainId: 11155111),
+        'ERC-20 transfer': tokenTx(BigInt.from(1234567)),
+      };
+      for (final MapEntry(key: name, value: t) in cases.entries) {
+        final signed = await wallet.sign(h.client, t);
+        expect(signed.summary, parseUnsignedTx(t), reason: name);
+        DeviceSigner.recoverable(eth.keccak256(t), signed.signature, wallet.publicKey);
+      }
+      final token = await wallet.sign(h.client, tokenTx(BigInt.from(42)));
+      expect(token.summary.token, isTrue);
+      expect(token.summary.to, tokenContract.hex);
+      expect(token.summary.recipient, bob.hex);
+      expect(token.summary.amount, BigInt.from(42));
+      final eth1 = await wallet.sign(h.client, tx);
+      expect(eth1.summary.token, isFalse);
+      expect(eth1.summary.recipient, bob.hex);
+      expect(eth1.summary.amount, BigInt.from(10).pow(18));
+      expect(eth1.summary.chainId, BigInt.from(1337));
+      expect(eth1.summary.maxFee, BigInt.from(21000 * 3000000000));
+    });
+
+    test('a long transaction (two keccak blocks, 256-bit values) is hashed right', () async {
+      final h = await start();
+      await wallet.provision(h);
+      final t = UnsignedTx(
+        Transaction(
+          to: tokenContract,
+          value: EtherAmount.zero(),
+          maxGas: 1 << 40,
+          nonce: 1 << 62,
+          data: Erc20.transferData(bob.hexEip55, (BigInt.one << 256) - BigInt.one),
+          maxFeePerGas: EtherAmount.inWei(BigInt.one << 200),
+          maxPriorityFeePerGas: EtherAmount.inWei(BigInt.one << 199),
+        ),
+        1 << 40,
+      ).payload;
+      expect(t.length, greaterThan(136), reason: 'must span two keccak blocks');
+      final signed = await wallet.sign(h.client, t);
+      DeviceSigner.recoverable(eth.keccak256(t), signed.signature, wallet.publicKey);
+      expect(signed.summary, parseUnsignedTx(t));
+    });
+
+    test('refuses to sign anything it cannot read as a plain transfer', () async {
+      final h = await start();
+      await wallet.provision(h);
+      final to = List<int>.filled(19, 0) + [0xb0];
+      // legacy without an EIP-155 chain id: replayable on every chain
+      final preEip155 = Uint8List.fromList(
+          [0xdc, 0x80, 0x01, 0x82, 0x52, 0x08, 0x94, ...to, 0x01, 0x80]);
+      // nonce 5 written as 0x81 0x05 instead of 0x05
+      final nonCanonical = Uint8List.fromList(
+          [0xe0, 0x81, 0x05, 0x01, 0x82, 0x52, 0x08, 0x94, ...to, 0x01, 0x80, 0x01, 0x80, 0x80]);
+      final approve = Uint8List.fromList([
+        ...fromHex('095ea7b3'),
+        ...List.filled(12, 0), ...bob.addressBytes,
+        ...List.filled(32, 0xff),
+      ]);
+      final cases = <String, (Uint8List, String)>{
+        'contract call': (ethTx(data: fromHex('d0e30db0')), 'unsupported_tx'),
+        'token approval': (ethTx(value: BigInt.zero, data: approve, to: tokenContract), 'unsupported_tx'),
+        'token transfer with ETH attached':
+            (tokenTx(BigInt.one, value: BigInt.one), 'unsupported_tx'),
+        'contract creation': (ethTx(creation: true, data: fromHex('6000')), 'unsupported_tx'),
+        'pre-EIP-155 legacy': (preEip155, 'unsupported_tx'),
+        'EIP-2930 type 1': (Uint8List.fromList([0x01, 0xc0]), 'unsupported_tx'),
+        'trailing bytes': (Uint8List.fromList([...tx, 0x00]), 'bad_tx'),
+        'non-canonical integer': (nonCanonical, 'bad_tx'),
+        'truncated': (Uint8List.fromList(tx.sublist(0, tx.length - 3)), 'bad_tx'),
+      };
+      for (final MapEntry(key: name, value: (t, code)) in cases.entries) {
+        await expectLater(wallet.sign(h.client, t), deviceError(code), reason: name);
+        expect(() => parseUnsignedTx(t), throwsA(isA<TxRejected>().having((e) => e.code, 'code', code)),
+            reason: 'app-side policy must agree: $name');
+      }
+      expect((await h.client.info()).failures, 0, reason: 'a refusal is not a password failure');
+    });
+
+    test('only the paired phone can open a session with a provisioned device', () async {
+      final h = await start();
+      await wallet.provision(h);
+      // A stranger without the pairing key: the handshake runs, but no session.
+      final stranger = await h.client.hello();
+      expect(stranger.paired, isTrue);
+      expect(stranger.sessionOpen, isFalse);
+      expect(h.client.hasSession, isFalse);
+      expect((await h.client.info()).paired, isTrue, reason: 'plain info still answers');
+      await expectLater(h.client.verify(other.keys.authKey), deviceError('need_session'));
+      // A phone with another pairing key is told so...
+      await expectLater(h.client.hello(pairingKey: other.pairing), deviceError('not_paired'));
+      // ...and sealed lines under keys it guessed are dropped unread.
+      final forged = jsonEncode({'s': 0, 'c': toHex(randomBytes(64))});
+      expect((await h.raw(forged))['err'], anyOf('bad_session', 'need_session'));
+      expect((await h.client.info()).failures, 0, reason: 'strangers cannot even try passwords');
+      // The paired phone gets in.
+      final mine = await h.client.hello(pairingKey: wallet.pairing);
+      expect(mine.sessionOpen, isTrue);
+      await h.client.verify(wallet.keys.authKey);
+      final signed = await wallet.sign(h.client, tx);
+      DeviceSigner.recoverable(hash, signed.signature, wallet.publicKey);
+    });
+
+    test('pairing rejects a phone key that is not a valid P-256 point', () async {
+      final h = await start();
+      final bad = Uint8List.fromList(wallet.pairing.publicKey)..[64] ^= 1;
+      await expectLater(
+        h.client.provision(
+          authKey: wallet.keys.authKey,
+          unwrapKey: wallet.keys.unwrapKey,
+          privateKey: Uint8List.fromList(wallet.privateKey),
+          publicKey: wallet.publicKey,
+          phonePairingKey: bad,
+        ),
+        deviceError('bad_param'),
+      );
+    });
+
     test('a challenge can be used only once', () async {
       final h = await start();
-      await wallet.provision(h.client);
+      await wallet.provision(h);
       final c = await h.client.request({'cmd': 'challenge'});
       final proof = toHex(challengeProof(wallet.keys.authKey, labelVerify, fromHex(c['nonce'] as String)));
       expect((await h.client.request({'cmd': 'verify', 'proof': proof}))['ok'], isTrue);
@@ -181,7 +357,7 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
 
     test('a proof for one action cannot be used for another', () async {
       final h = await start();
-      await wallet.provision(h.client);
+      await wallet.provision(h);
       final c = await h.client.request({'cmd': 'challenge'});
       final verifyProof =
           toHex(challengeProof(wallet.keys.authKey, labelVerify, fromHex(c['nonce'] as String)));
@@ -191,17 +367,17 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
     test('button timeout aborts the signature', () async {
       final h = await start(const DeviceOptions(buttonTimeoutMs: 300));
       final asked = Completer<void>();
-      final p = wallet.provision(h.client, onButton: (_) => asked.complete());
+      final p = wallet.provision(h, onButton: (_) => asked.complete());
       await asked.future.timeout(const Duration(seconds: 5));
       await h.pressButton();
       await p;
-      await expectLater(wallet.sign(h.client, hash), deviceError('button_timeout'));
+      await expectLater(wallet.sign(h.client, tx), deviceError('button_timeout'));
     });
 
     test('other commands are refused while a button press is pending; cancel aborts', () async {
       final h = await start(const DeviceOptions());
       final asked = Completer<void>();
-      final p = wallet.provision(h.client, onButton: (_) => asked.complete());
+      final p = wallet.provision(h, onButton: (_) => asked.complete());
       await asked.future.timeout(const Duration(seconds: 5));
       await expectLater(h.client.request({'cmd': 'challenge'}), deviceError('busy'));
       final cancelled = expectLater(p, deviceError('cancelled'));
@@ -212,7 +388,7 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
 
     test('wrong passwords lock the device out, and the counter survives a reboot', () async {
       final h = await start();
-      await wallet.provision(h.client);
+      await wallet.provision(h);
       for (var i = 0; i < 3; i++) {
         await expectLater(h.client.verify(other.keys.authKey), deviceError('bad_proof'));
       }
@@ -228,7 +404,7 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
 
     test('the device erases itself after too many wrong passwords', () async {
       final h = await start(const DeviceOptions(autoButton: true, maxFailures: 4));
-      await wallet.provision(h.client);
+      await wallet.provision(h);
       final idBefore = h.client.helloInfo!.identity;
       for (var i = 0; i < 3; i++) {
         await expectLater(h.client.verify(other.keys.authKey), deviceError('bad_proof'));
@@ -242,7 +418,7 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
 
     test('wipe needs the password and the button, and rotates the identity', () async {
       final h = await start();
-      await wallet.provision(h.client);
+      await wallet.provision(h);
       final idBefore = h.client.helloInfo!.identity;
       await expectLater(h.client.wipe(other.keys.authKey), deviceError('bad_proof'));
       expect((await h.client.info()).provisioned, isTrue);
@@ -255,7 +431,7 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
 
     test('holding the button factory-resets the device', () async {
       final h = await start();
-      await wallet.provision(h.client);
+      await wallet.provision(h);
       final idBefore = h.client.helloInfo!.identity;
       await h.holdButtonForReset();
       // The reset ends the session: the old one is refused...
@@ -300,7 +476,7 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
         final s = await manualHello(h);
         final r = await h.raw(s.seal('{"id":2,"cmd":"info"}'));
         expect(r.containsKey('c'), isTrue, reason: 'reply must be encrypted');
-        expect(openReply(s, r)['proto'], 2);
+        expect(openReply(s, r)['proto'], 3);
       });
 
       test('a tampered message closes the session', () async {

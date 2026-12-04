@@ -13,20 +13,21 @@ const char* const KEY_AUTH = "auth";      // A: password verifier
 const char* const KEY_SECRET = "secret";  // S: device secret mixed into the key wrap
 const char* const KEY_WRAPPED = "wkey";   // wallet key, AES-GCM wrapped
 const char* const KEY_WPUB = "wpub";      // wallet public key (secp256k1)
+const char* const KEY_PHONE = "phone3";   // pairing key of the paired phone (P-256)
 const char* const KEY_FAILURES = "fails";
 const char* const KEY_ID_PRIV = "idpriv"; // device identity (P-256)
 const char* const KEY_ID_PUB = "idpub";
 
 // Domain-separation labels. Must match lib/core/crypto/ck_crypto.dart.
-const char* const LABEL_VERIFY = "ck-verify-v2";
-const char* const LABEL_SIGN = "ck-sign-v2";
-const char* const LABEL_WIPE = "ck-wipe-v2";
-const char* const LABEL_WRAP = "ck-wrap-v2";
-const char* const LABEL_WKEY_AAD = "ck-wkey-v2";
-const char* const LABEL_HELLO = "ck-hello-v2";
-const char* const LABEL_SESSION = "ck-session-v2";
-const char* const LABEL_CONFIRM = "ck-confirm-v2";
-const char* const LABEL_MSG_AAD = "ck-msg-v2";
+const char* const LABEL_VERIFY = "ck-verify-v3";
+const char* const LABEL_SIGN = "ck-sign-v3";
+const char* const LABEL_WIPE = "ck-wipe-v3";
+const char* const LABEL_WRAP = "ck-wrap-v3";
+const char* const LABEL_WKEY_AAD = "ck-wkey-v3";
+const char* const LABEL_HELLO = "ck-hello-v3";
+const char* const LABEL_SESSION = "ck-session-v3";
+const char* const LABEL_CONFIRM = "ck-confirm-v3";
+const char* const LABEL_MSG_AAD = "ck-msg-v3";
 const uint8_t DIR_PD[4] = {'c', 'k', 'p', 'd'};  // phone -> device nonce prefix
 const uint8_t DIR_DP[4] = {'c', 'k', 'd', 'p'};  // device -> phone nonce prefix
 
@@ -148,6 +149,14 @@ bool selfTest(Platform& p) {
   }
   if (!constantTimeEqual(mac, expected, sizeof(mac))) return false;
 
+  // Keccak-256 of the empty string (Ethereum's well-known empty hash).
+  static const uint8_t emptyKeccak[32] = {
+      0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d,
+      0xb2, 0xdc, 0xc7, 0x03, 0xc0, 0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82,
+      0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70};
+  keccak256(nullptr, 0, mac);
+  if (!constantTimeEqual(mac, emptyKeccak, sizeof(mac))) return false;
+
   // RNG sanity: two draws must differ and must not be all-zero.
   uint8_t r1[32], r2[32], zero[32] = {0};
   p.randomBytes(r1, sizeof(r1));
@@ -203,11 +212,15 @@ bool Device::begin() {
   provisioned_ = p_.storeLoad(KEY_AUTH, authKey_, KEY_LEN) &&
                  p_.storeLoad(KEY_SECRET, secret_, KEY_LEN) &&
                  p_.storeLoad(KEY_WRAPPED, wrapped_, WRAPPED_LEN) &&
-                 p_.storeLoad(KEY_WPUB, walletPub_, PUB_LEN);
+                 p_.storeLoad(KEY_WPUB, walletPub_, PUB_LEN) &&
+                 p_.storeLoad(KEY_PHONE, phonePub_, PUB_LEN);
+  // (A record from firmware 2.x has no phone key: the device then counts as
+  // empty and is set up again from the recovery phrase.)
   if (!provisioned_) {
     secureZero(authKey_, KEY_LEN);
     secureZero(secret_, KEY_LEN);
     secureZero(wrapped_, WRAPPED_LEN);
+    secureZero(phonePub_, PUB_LEN);
   }
   uint8_t f[4];
   failures_ = 0;
@@ -274,6 +287,7 @@ bool Device::factoryReset() {
   secureZero(secret_, KEY_LEN);
   secureZero(wrapped_, WRAPPED_LEN);
   secureZero(walletPub_, PUB_LEN);
+  secureZero(phonePub_, PUB_LEN);
   provisioned_ = false;
   failures_ = 0;
   locked_ = false;
@@ -295,7 +309,9 @@ void Device::clearPending() {
   secureZero(pendingUnwrap_, KEY_LEN);
   secureZero(pendingKey_, KEY_LEN);
   secureZero(pendingPub_, PUB_LEN);
+  secureZero(pendingPhone_, PUB_LEN);
   secureZero(pendingHash_, sizeof(pendingHash_));
+  pendingTx_ = TxSummary();
 }
 
 void Device::closeSession() {
@@ -383,12 +399,12 @@ void Device::dispatch(const char* line, size_t len, bool sealed) {
 
   if (strcmp(cmd, "provision") == 0) {
     return cmdProvision(id, doc["auth"] | "", doc["unwrap"] | "", doc["key"] | "",
-                        doc["pub"] | "");
+                        doc["pub"] | "", doc["phone"] | "");
   }
   if (strcmp(cmd, "challenge") == 0) return cmdChallenge(id);
   if (strcmp(cmd, "verify") == 0) return cmdVerify(id, doc["proof"] | "");
   if (strcmp(cmd, "sign") == 0) {
-    return cmdSign(id, doc["proof"] | "", doc["unwrap"] | "", doc["hash"] | "");
+    return cmdSign(id, doc["proof"] | "", doc["unwrap"] | "", doc["tx"] | "");
   }
   if (strcmp(cmd, "wipe") == 0) return cmdWipe(id, doc["proof"] | "");
   sendError(id, "unknown_cmd");
@@ -405,21 +421,30 @@ void Device::cmdHello(int32_t id, const char* epkHex) {
   clearChallenge();
   clearPending();
 
+  // Paired device: the session also needs the phone's pairing key (z3), so
+  // only that phone can open it - anyone else's first sealed message fails
+  // to decrypt. That stops strangers in radio range from guessing passwords
+  // or running the device into its self-wipe.
+  const bool paired = provisioned_;
   uint8_t ePriv[KEY_LEN], ePub[PUB_LEN];
-  uint8_t z[64];       // z1 (ephemeral-ephemeral) || z2 (identity-ephemeral)
+  uint8_t z[96];       // z1 (eph-eph) || z2 (identity-eph) || z3 (eph-phone pairing key)
   uint8_t th[32];      // transcript hash
   uint8_t okm[96];     // keyPd || keyDp || keyConfirm
   uint8_t conf[32];
-  uint8_t transcript[PUB_LEN * 3];
+  uint8_t transcript[PUB_LEN * 4];
+  const size_t zLen = paired ? 96 : 64;
+  const size_t tLen = paired ? PUB_LEN * 4 : PUB_LEN * 3;
   bool ok = p_.p256Generate(ePriv, ePub) && p_.p256Ecdh(ePriv, ePub, peer, z) &&
-            p_.p256Ecdh(idPriv_, idPub_, peer, z + 32);
+            p_.p256Ecdh(idPriv_, idPub_, peer, z + 32) &&
+            (!paired || p_.p256Ecdh(ePriv, ePub, phonePub_, z + 64));
   if (ok) {
     memcpy(transcript, peer, PUB_LEN);
     memcpy(transcript + PUB_LEN, ePub, PUB_LEN);
     memcpy(transcript + 2 * PUB_LEN, idPub_, PUB_LEN);
+    if (paired) memcpy(transcript + 3 * PUB_LEN, phonePub_, PUB_LEN);
     ok = p_.hmacSha256(reinterpret_cast<const uint8_t*>(LABEL_HELLO), strlen(LABEL_HELLO),
-                       transcript, sizeof(transcript), th) &&
-         hkdf(p_, th, sizeof(th), z, sizeof(z), LABEL_SESSION, okm, sizeof(okm)) &&
+                       transcript, tLen, th) &&
+         hkdf(p_, th, sizeof(th), z, zLen, LABEL_SESSION, okm, sizeof(okm)) &&
          labelMac(p_, okm + 64, 32, LABEL_CONFIRM, nullptr, 0, nullptr, 0, conf);
   }
   secureZero(ePriv, sizeof(ePriv));
@@ -439,6 +464,7 @@ void Device::cmdHello(int32_t id, const char* epkHex) {
   doc["proto"] = CK_PROTO_VERSION;
   doc["fw"] = CK_FW_VERSION;
   doc["provisioned"] = provisioned_;
+  doc["paired"] = paired;
   doc["epk"] = epk;
   doc["idk"] = idk;
   doc["conf"] = confHex;
@@ -462,6 +488,7 @@ void Device::cmdInfo(int32_t id) {
   doc["fw"] = CK_FW_VERSION;
   doc["proto"] = CK_PROTO_VERSION;
   doc["provisioned"] = provisioned_;
+  doc["paired"] = provisioned_;
   doc["failures"] = failures_;
   doc["maxFailures"] = cfg_.maxFailures;
   uint32_t now = p_.nowMs();
@@ -475,12 +502,18 @@ void Device::cmdInfo(int32_t id) {
 }
 
 void Device::cmdProvision(int32_t id, const char* authHex, const char* unwrapHex,
-                          const char* keyHex, const char* pubHex) {
+                          const char* keyHex, const char* pubHex, const char* phoneHex) {
   if (provisioned_) return sendError(id, "already_provisioned");
-  if (!hexDecode(authHex, pendingAuth_, KEY_LEN) ||
-      !hexDecode(unwrapHex, pendingUnwrap_, KEY_LEN) ||
-      !hexDecode(keyHex, pendingKey_, KEY_LEN) || !hexDecode(pubHex, pendingPub_, PUB_LEN) ||
-      !p_.k1Check(pendingKey_, pendingPub_)) {
+  uint8_t probe[KEY_LEN];
+  // The phone's pairing key must be a valid P-256 point (ECDH rejects others).
+  bool ok = hexDecode(authHex, pendingAuth_, KEY_LEN) &&
+            hexDecode(unwrapHex, pendingUnwrap_, KEY_LEN) &&
+            hexDecode(keyHex, pendingKey_, KEY_LEN) && hexDecode(pubHex, pendingPub_, PUB_LEN) &&
+            hexDecode(phoneHex, pendingPhone_, PUB_LEN) && pendingPhone_[0] == 0x04 &&
+            p_.p256Ecdh(idPriv_, idPub_, pendingPhone_, probe) &&
+            p_.k1Check(pendingKey_, pendingPub_);
+  secureZero(probe, sizeof(probe));
+  if (!ok) {
     clearPending();
     return sendError(id, "bad_param");
   }
@@ -570,11 +603,23 @@ void Device::cmdVerify(int32_t id, const char* proofHex) {
 }
 
 void Device::cmdSign(int32_t id, const char* proofHex, const char* unwrapHex,
-                     const char* hashHex) {
+                     const char* txHex) {
+  // The device signs only a transaction it has decoded itself. It hashes the
+  // bytes on its own, so what it shows is exactly what it signs.
+  static uint8_t tx[MAX_TX];
+  size_t txLen = strlen(txHex) / 2;
   uint8_t hash[32], unwrap[KEY_LEN];
-  if (!hexDecode(hashHex, hash, sizeof(hash)) || !hexDecode(unwrapHex, unwrap, KEY_LEN)) {
+  if (txLen == 0 || txLen > MAX_TX || strlen(txHex) != txLen * 2 || !hexDecode(txHex, tx, txLen) ||
+      !hexDecode(unwrapHex, unwrap, KEY_LEN)) {
     return sendError(id, "bad_param");
   }
+  TxSummary summary;
+  const char* refusal = parseTransaction(tx, txLen, summary);
+  if (refusal != nullptr) {
+    secureZero(unwrap, sizeof(unwrap));
+    return sendError(id, refusal);
+  }
+  keccak256(tx, txLen, hash);
   if (!checkProof(id, LABEL_SIGN, proofHex, hash, sizeof(hash))) {
     secureZero(unwrap, sizeof(unwrap));
     return;
@@ -605,7 +650,11 @@ void Device::cmdSign(int32_t id, const char* proofHex, const char* unwrapHex,
   pendingSince_ = p_.nowMs();
   memcpy(pendingUnwrap_, unwrap, KEY_LEN);
   memcpy(pendingHash_, hash, sizeof(hash));
+  pendingTx_ = summary;
   secureZero(unwrap, sizeof(unwrap));
+  static char text[384];
+  describeTransaction(summary, text, sizeof(text));
+  p_.showTransaction(text);
   if (cfg_.requireButton) {
     sendPendingButton(id);
   } else {
@@ -658,7 +707,8 @@ void Device::completePending() {
     ok = ok && p_.storeSave(KEY_AUTH, pendingAuth_, KEY_LEN) &&
          p_.storeSave(KEY_SECRET, secret, KEY_LEN) &&
          p_.storeSave(KEY_WRAPPED, wrapped, WRAPPED_LEN) &&
-         p_.storeSave(KEY_WPUB, pendingPub_, PUB_LEN) && clearFailures();
+         p_.storeSave(KEY_WPUB, pendingPub_, PUB_LEN) &&
+         p_.storeSave(KEY_PHONE, pendingPhone_, PUB_LEN) && clearFailures();
     secureZero(secret, sizeof(secret));
     if (!ok) {
       clearPending();
@@ -668,6 +718,7 @@ void Device::completePending() {
     memcpy(authKey_, pendingAuth_, KEY_LEN);
     memcpy(wrapped_, wrapped, WRAPPED_LEN);
     memcpy(walletPub_, pendingPub_, PUB_LEN);
+    memcpy(phonePub_, pendingPhone_, PUB_LEN);
     provisioned_ = true;
     char pubHex[PUB_LEN * 2 + 1];
     hexEncode(walletPub_, PUB_LEN, pubHex);
@@ -691,11 +742,14 @@ void Device::completePending() {
   uint8_t key[KEY_LEN], sig[64];
   bool ok = unwrapWalletKey(pendingUnwrap_, key) && p_.k1Sign(key, walletPub_, pendingHash_, sig);
   secureZero(key, sizeof(key));
+  static char txJson[512];
+  summaryJson(pendingTx_, txJson, sizeof(txJson));
   clearPending();
   if (!ok) return sendError(id, "crypto_error");
   char sigHex[129];
   hexEncode(sig, sizeof(sig), sigHex);
   doc["sig"] = sigHex;
+  doc["tx"] = serialized(static_cast<const char*>(txJson));
   serializeJson(doc, out, sizeof(out));
   emit(out);
 }
@@ -732,7 +786,7 @@ bool Device::clearFailures() {
   return p_.storeSave(KEY_FAILURES, f, sizeof(f));
 }
 
-// K = HMAC(U, "ck-wrap-v2" || S): needs the password (U) and this device (S).
+// K = HMAC(U, "ck-wrap-v3" || S): needs the password (U) and this device (S).
 bool Device::wrapKeyFor(const uint8_t unwrap[KEY_LEN], uint8_t out[KEY_LEN]) {
   return labelMac(p_, unwrap, KEY_LEN, LABEL_WRAP, secret_, KEY_LEN, nullptr, 0, out);
 }
@@ -797,9 +851,34 @@ void Device::sendPendingButton(int32_t id) {
   doc["ok"] = true;
   doc["pending"] = "button";
   doc["timeoutMs"] = cfg_.buttonTimeoutMs;
-  char out[128];
+  static char txJson[512];
+  if (pending_ == Pending::Sign) {
+    summaryJson(pendingTx_, txJson, sizeof(txJson));
+    doc["tx"] = serialized(static_cast<const char*>(txJson));
+  }
+  static char out[MAX_OUT];
   serializeJson(doc, out, sizeof(out));
   emit(out);
+}
+
+void summaryJson(const TxSummary& s, char* out, size_t outLen) {
+  char to[43], recipient[43], amount[80], fee[80], chain[24], nonce[24];
+  hexAddress(s.to, to);
+  hexAddress(s.recipient, recipient);
+  u256ToDecimal(s.amount, amount);
+  u256ToDecimal(s.maxFee, fee);
+  u64ToDecimal(s.chainId, chain);
+  u64ToDecimal(s.nonce, nonce);
+  JsonDocument doc;
+  doc["type"] = s.type;
+  doc["chain"] = chain;
+  doc["nonce"] = nonce;
+  doc["to"] = to;
+  doc["token"] = s.token;
+  doc["recipient"] = recipient;
+  doc["amount"] = amount;
+  doc["fee"] = fee;
+  serializeJson(doc, out, outLen);
 }
 
 void Device::sendError(int32_t id, const char* code, uint32_t retryMs) {

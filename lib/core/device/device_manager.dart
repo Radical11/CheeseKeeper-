@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../crypto/ck_crypto.dart' show P256KeyPair;
 import 'ble_transport.dart';
 import 'ck_protocol.dart';
 import 'simulated_device.dart';
@@ -53,8 +54,9 @@ class DeviceManager extends ChangeNotifier {
 
   /// Makes sure we have an encrypted session with the device a wallet was
   /// paired with, reconnecting if needed. [identity] is the key pinned at
-  /// pairing: any other device is refused (`wrong_device`).
-  Future<DeviceInfo> connectSaved(String deviceId, Uint8List identity) async {
+  /// pairing: any other device is refused (`wrong_device`). [pairing] is
+  /// this phone's pairing key, without which the device opens no session.
+  Future<DeviceInfo> connectSaved(String deviceId, Uint8List identity, P256KeyPair pairing) async {
     final c = _client;
     if (isConnected && _transport!.id == deviceId && c != null && c.hasSession &&
         _hello != null && listEquals(_hello!.identity, identity)) {
@@ -68,7 +70,7 @@ class DeviceManager extends ChangeNotifier {
       if (!simulatorAllowed) {
         throw CkDeviceException('simulator_disabled');
       }
-      return _connect(_openSimulator, pin: identity);
+      return _connect(_openSimulator, pin: identity, pairing: pairing);
     }
     return _connect(() async {
       final device = await BleTransport.find(deviceId);
@@ -77,7 +79,7 @@ class DeviceManager extends ChangeNotifier {
             'Your CheeseKeeper was not found. Make sure it is powered and nearby.');
       }
       return BleTransport.connect(device);
-    }, pin: identity);
+    }, pin: identity, pairing: pairing);
   }
 
   Future<CkTransport> _openSimulator() async {
@@ -90,7 +92,8 @@ class DeviceManager extends ChangeNotifier {
     return sim;
   }
 
-  Future<DeviceInfo> _connect(Future<CkTransport> Function() open, {Uint8List? pin}) async {
+  Future<DeviceInfo> _connect(Future<CkTransport> Function() open,
+      {Uint8List? pin, P256KeyPair? pairing}) async {
     await disconnect();
     _state = DeviceLinkState.connecting;
     _error = null;
@@ -107,7 +110,7 @@ class DeviceManager extends ChangeNotifier {
         }
       });
       _state = DeviceLinkState.connected;
-      _hello = await _client!.hello(expectIdentity: pin);
+      _hello = await _client!.hello(expectIdentity: pin, pairingKey: pairing);
       _info = await _client!.info();
       notifyListeners();
       return _info!;

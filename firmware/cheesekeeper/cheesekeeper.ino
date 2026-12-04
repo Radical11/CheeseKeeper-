@@ -3,9 +3,11 @@
 // The ESP32 is the signer of the CheeseKeeper wallet. It keeps the wallet's
 // private key (encrypted under a key that also needs the user's password)
 // and signs Ethereum transactions only after (1) a password-derived
-// challenge/response proof and (2) a press of the BOOT button. The key never
-// leaves the device. The phone talks to it over an encrypted session
-// (ECDH P-256 + AES-256-GCM) authenticated by the device's identity key.
+// challenge/response proof and (2) a press of the BOOT button. It decodes
+// every transaction itself and signs only plain ETH / ERC-20 transfers. The
+// key never leaves the device. The phone talks to it over an encrypted
+// session (ECDH P-256 + AES-256-GCM) authenticated by the device's identity
+// key and by the pairing key of the one phone it was set up with.
 //
 // Board:   any ESP32 with Bluetooth LE (ESP32-WROOM-32 DevKit recommended)
 // Core:    Arduino-ESP32 4.x  (Boards Manager: "esp32" by Espressif)
@@ -181,6 +183,14 @@ class Esp32Platform : public ck::Platform {
   }
 
   bool storeErase() override { return prefs.clear(); }
+
+  // What the device is about to sign, decoded by the device itself. Shown
+  // on the serial console (and on a display, if one is added).
+  void showTransaction(const char* text) override {
+    Serial.println("[ck] ================ SIGN REQUEST ================");
+    Serial.printf("[ck] %s\n", text);
+    Serial.println("[ck] Press BOOT to sign, or wait 30 s to refuse.");
+  }
 
   void sendLine(const char* line) override {
     if (!rspChar || !bleServer || bleServer.getConnectedCount() == 0) {

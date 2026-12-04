@@ -1,4 +1,4 @@
-# CheeseKeeper security model (protocol 2)
+# CheeseKeeper security model (protocol 3)
 
 CheeseKeeper is a hobby/educational hardware wallet. It has **not been
 audited**. This page explains what it protects against, what it does not, and
@@ -11,88 +11,119 @@ how to harden it. Wire-level details are in [PROTOCOL.md](PROTOCOL.md).
 | Wallet private key | ESP32 flash, AES-256-GCM encrypted | Opened only inside the device, for one signature, after a password proof **and** a BOOT press. Never sent back to the phone |
 | Device secret `S` | ESP32 flash | 32 random bytes mixed into the key that encrypts the wallet key. Never leaves the device |
 | Password verifier `A` | ESP32 flash | Lets the device check password proofs |
+| Phone pairing public key | ESP32 flash | The one phone allowed to open a session |
 | Password | your head | Turned into `A` and the unwrap key `U` with PBKDF2-SHA256, 600 000 iterations |
-| Wallet record | phone | Address, public key, salt, iteration count, pinned device identity. **No secret** |
+| Wallet record | phone (app-private storage, backups off) | Address, public key, salt, iteration count, pinned device identity, the phone's pairing private key. **No wallet secret** |
 | Recovery phrase | paper, offline | BIP39, path `m/44'/60'/0'/0/0`. Restores everything |
 
-The phone handles the private key only during setup (generated or imported,
-sent to the device inside the encrypted session, then wiped from memory) and
-when you check your recovery phrase (it derives the address, compares, and
-wipes).
+The phone handles the wallet private key only during setup (generated or
+imported, sent to the device inside the encrypted session, then wiped from
+memory) and when you check your recovery phrase (it derives the address,
+compares, and wipes).
 
 ## What an attacker needs, case by case
 
 | Attacker has | Result |
 |---|---|
-| Your phone (unlocked or not) | The record holds no key. Nothing to steal without the device |
-| Your phone's storage, copied | Salt and iteration count, but no verifier: a password guess cannot be checked offline without the device |
-| The device | Needs the password. Online guessing gets 10 tries with growing delays (up to 1 h), then the device erases itself |
-| Device + flash readout (USB, no flash encryption) | Gets `A`, `S` and the wrapped key: **offline password guessing becomes possible** (each guess costs 600 000 PBKDF2 rounds). A strong password is the defence; enable flash encryption (below) |
-| Malware on the phone, device nearby | Can capture the password as you type it and ask the device to sign. The device still needs a **physical BOOT press**. The device has no screen, so it cannot show you what it is signing: an unexpected "press the button" prompt is an attack. Never press when you did not just tap Send |
-| Radio eavesdropper | Sees only the `hello` handshake and AES-GCM ciphertext. Session keys need the device's identity key; proofs are single-use and bound to the action and the transaction hash |
+| Your phone (unlocked or not) | The record holds no wallet key. With the pairing key the thief can talk to your device, but still needs the password and a physical BOOT press, and gets 10 tries |
+| Your phone's storage, copied | Salt, iteration count and the pairing key, but no verifier: a password guess cannot be checked offline without the device |
+| The device alone | Needs the password, and from someone in radio range it cannot even be asked: only the paired phone can open a session. Holding BOOT 10 s erases it rather than unlocking it |
+| Device + flash readout (USB, no flash encryption) | Gets `A`, `S` and the wrapped key: **offline password guessing becomes possible** (each guess costs 600 000 PBKDF2 rounds). A strong password is the defence; enable flash and NVS encryption (below) |
+| Malware on the phone, device nearby | Can capture the password as you type it and ask the device to sign. The device still needs a **physical BOOT press**, and since protocol 3 it signs only a plain ETH or ERC-20 transfer it decodes itself: no bare hashes, token approvals, permits or other contract calls, which is how most wallet drainers work. What remains possible: a transfer to the attacker's address presented as yours. The device prints the real recipient and amount on its serial console, but has no screen of its own; an unexpected "press the button" prompt is an attack |
+| Radio eavesdropper | Sees only the `hello` handshake and AES-GCM ciphertext. Session keys need the device's identity key (and, once paired, the phone's pairing key); proofs are single-use and bound to the action and the transaction |
 | Active radio attacker (impostor device) | Before pairing: could pose as your device. Compare the fingerprint the app shows with the one on the device's serial console. After pairing: refused (`wrong_device`) because its identity key differs |
-| Active radio attacker (fake phone) | Can connect when your phone is not connected and spend password tries, eventually erasing the device. A denial of service, not a theft: restore from the recovery phrase |
+| Active radio attacker (fake phone) | Before pairing: could pair first (you would notice: your own pairing then fails with `already_provisioned`). After pairing: cannot open a session, so cannot guess passwords or trigger the self-wipe |
 | The recovery phrase | Everything. Keep it offline |
 
 ## Design choices
 
 - **The key never leaves the device after setup.** The phone sends the
-  device a transaction hash; the device returns an ECDSA signature. The phone
-  checks that the signature recovers to the wallet address before
+  device the unsigned transaction; the device returns an ECDSA signature.
+  The phone checks that the signature recovers to the wallet address before
   broadcasting, and that the node's returned hash matches the signed
   transaction.
+- **The device reads what it signs.** It hashes the transaction itself
+  (keccak-256), decodes it with a strict RLP parser that accepts exactly one
+  encoding per transaction, and refuses anything that is not a plain transfer
+  with a chain id (table in PROTOCOL.md). It reports its reading, and the app
+  refuses to broadcast if that differs from what the user asked to send.
+- **Mutual authentication.** Sessions mix three ECDH results: ephemeral ×
+  ephemeral (forward secrecy), the device identity key (the phone knows which
+  device it talks to) and, once paired, the phone's pairing key (the device
+  knows which phone talks to it). This closes the old "anyone in range can
+  burn your ten password tries" hole.
 - **Two-factor wrapping.** The wallet key is encrypted under
-  `K = HMAC(U, "ck-wrap-v2" ‖ S)`: it needs the password (`U`) and the device
+  `K = HMAC(U, "ck-wrap-v3" ‖ S)`: it needs the password (`U`) and the device
   (`S`). `U` is sent only with a `sign` request, inside the session, and the
   device checks it before asking for the button.
 - **Password checked by the device, counted first.** The failure counter is
   written to flash *before* each proof is checked, so cutting power cannot
   reset it. Lockout: none for two mistakes, then 5 s, 15 s, 30 s, 1 min,
   5 min, 15 min, 1 h; the tenth wrong password erases the device.
-- **Proofs bound to their purpose.** `HMAC(A, label ‖ challenge ‖ hash)`: a
-  login proof cannot sign; a signing proof only signs the transaction it was
-  made for; a challenge works once and expires after 60 s.
-- **Encrypted, authenticated session.** Ephemeral P-256 ECDH mixed with the
-  device's long-term identity key, HKDF-SHA256, AES-256-GCM with per-direction
-  sequence numbers. Replayed, reordered or altered messages end the session.
+- **Proofs bound to their purpose.** `HMAC(A, label ‖ challenge ‖ keccak256(tx))`:
+  a login proof cannot sign; a signing proof only signs the transaction it
+  was made for; a challenge works once and expires after 60 s.
 - **Trust on first use, with a fingerprint.** The app pins the device's
   identity key at pairing and shows its fingerprint (`XXXX-XXXX-XXXX-XXXX`).
   The firmware prints the same fingerprint on the USB serial console at
   boot. Check they match when you pair.
 - **Physical confirmation.** Pairing, signing and wiping all need BOOT
   pressed within 30 s while the LED blinks fast. Holding BOOT for 10 s
-  factory-resets the device (new identity key).
-- **Self-test.** At boot the device checks HMAC-SHA256 (RFC 4231), the RNG,
-  AES-GCM (round trip and tamper rejection) and ECDH. It refuses to run on
-  failure. The radio starts before key generation because the ESP32 RNG is
-  only a true RNG while the radio runs.
+  factory-resets the device (new identity key, paired phone forgotten).
+- **Self-test.** At boot the device checks HMAC-SHA256 (RFC 4231),
+  keccak-256, the RNG, AES-GCM (round trip and tamper rejection) and ECDH. It
+  refuses to run on failure. The radio starts before key generation because
+  the ESP32 RNG is only a true RNG while the radio runs.
+- **Standard primitives only.** PBKDF2, HMAC-SHA256, HKDF, AES-256-GCM, ECDH
+  P-256, ECDSA secp256k1 (RFC 6979), keccak-256. Nothing is invented: the
+  design is a composition of well-studied pieces, the same way Noise or TLS
+  are built.
 - **Standard Ethereum transactions.** EIP-1559 (type 2) when the network has
   a base fee, otherwise legacy EIP-155; low-s signatures (EIP-2). The app
-  checks the node's chain id before every signature, so a node that switched
-  chains gets nothing signed.
+  checks the node's chain id before every signature, and the device refuses
+  transactions without one.
 - **Phone hygiene.** Android backups are disabled for the app
   (`allowBackup="false"`), screenshots are blocked in release builds
   (`FLAG_SECURE`), and the app locks after 1–60 minutes idle (default 5) or
   one minute in the background.
 
+## How it compares
+
+| | CheeseKeeper | Ledger, Trezor Safe | Blockstream Jade | Tangem card |
+|---|---|---|---|---|
+| Key isolated from the phone/PC | yes | yes | yes | yes |
+| Shows the transaction on the device | no (serial console only) | yes, own screen | yes, own screen | no (phone shows it) |
+| Stored secrets survive a chip readout | only with flash + NVS encryption, and not against fault injection | yes, secure element | yes, with a remote PIN server ("blind oracle") | yes, secure element |
+| Signs arbitrary contract calls | never | yes, after showing what it can decode | n/a (Bitcoin only) | yes |
+| Hardware | any ESP32 board + its BOOT button | custom | ESP32 + screen + camera | NFC smart card |
+
+CheeseKeeper is closest to Jade (ESP32, BLE, companion app). It lacks Jade's
+screen and its PIN server; in exchange it refuses every transaction it cannot
+fully read.
+
 ## Known limits (read before using real funds)
 
-1. **Blind signing.** The device has no display, so it cannot show the
-   recipient or amount. A compromised phone could show you one transaction
-   and send another hash. Mitigations: the button press, checking the review
-   screen, and keeping the phone clean. A device with a screen would close
-   this gap.
+1. **No screen.** The device decodes every transaction and refuses anything
+   but plain transfers, and it prints the recipient and amount on its serial
+   console, but it cannot show them to you on its own. A compromised phone
+   could still show you one recipient and have the device pay another. The
+   fix is hardware: a small display (for example a 0.96" SSD1306 OLED) wired
+   to the ESP32, showing the line the device already prints.
 2. **ESP32 flash is not encrypted by default.** Someone with the device and a
    USB cable can read flash and then guess the password offline. Enable
-   *flash encryption* and *NVS encryption* (ideally *secure boot* too). This
-   burns eFuses and cannot be undone; follow Espressif's guides for your chip
-   (docs.espressif.com → Security → Flash Encryption / Secure Boot v2) and
-   use *Release* mode only when you are sure. Use a long password regardless.
+   *flash encryption*, *NVS encryption* (the secrets live in NVS, which flash
+   encryption alone does not cover) and ideally *secure boot*. On ESP32-S3/C3
+   the HMAC peripheral can derive the NVS key from an eFuse key that software
+   cannot read. This burns eFuses and cannot be undone; follow Espressif's
+   guides for your chip (docs.espressif.com → Security) and use *Release* mode
+   only when you are sure. Even then the ESP32 is not a secure element:
+   published fault-injection attacks have extracted eFuse keys from some
+   ESP32 revisions. Use a long password regardless.
 3. **Pairing is trust on first use.** If you skip the fingerprint check, an
    impostor present at pairing time could receive your key.
-4. **BLE is not paired at the link layer.** All protection is in the
-   application protocol. Anyone in range can connect when your phone is not
-   connected (see "fake phone" above).
+4. **The pairing key is in app storage, not the Android Keystore.** It only
+   decides which phone may talk to the device; the password and the button
+   are still required.
 5. **The simulator is not secure.** Debug builds (and web demo builds made
    with `--dart-define=CK_ALLOW_SIMULATOR=true`) offer a "Simulated
    CheeseKeeper" that runs inside the app. Release phone builds do not.

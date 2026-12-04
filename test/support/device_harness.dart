@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:cheese_keeper/core/crypto/ck_crypto.dart';
 import 'package:cheese_keeper/core/device/ck_protocol.dart';
 import 'package:cheese_keeper/core/device/simulated_device.dart';
 
@@ -36,8 +37,13 @@ abstract class DeviceHarness {
   Future<void> reboot();
   Future<void> close();
 
+  /// The pairing key of the phone this device was provisioned with (set by
+  /// the tests after a successful provision); used by [hello] and reboot.
+  P256KeyPair? pairing;
+
   /// Opens the encrypted session (done automatically by start/reboot).
-  Future<HelloInfo> hello({Uint8List? expectIdentity}) => client.hello(expectIdentity: expectIdentity);
+  Future<HelloInfo> hello({Uint8List? expectIdentity}) =>
+      client.hello(expectIdentity: expectIdentity, pairingKey: pairing);
 
   /// Sends a raw line and returns the next response line.
   Future<Map<String, dynamic>> raw(String line) async {
@@ -147,7 +153,7 @@ class FirmwareSimHarness extends DeviceHarness {
   Future<void> reboot() async {
     await _t.control('!reboot');
     await Future<void>.delayed(const Duration(milliseconds: 50));
-    await client.hello();
+    await hello();
   }
 
   @override
@@ -203,7 +209,7 @@ class DartSimHarness extends DeviceHarness {
     _device = _make();
     await _device.connect();
     _client = CkClient(_device);
-    await _client.hello();
+    await hello();
   }
 
   @override
