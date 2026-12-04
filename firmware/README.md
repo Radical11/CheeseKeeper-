@@ -1,8 +1,11 @@
 # CheeseKeeper firmware
 
-Arduino firmware for the ESP32 hardware key. It stores a random 32-byte
-device secret plus a password check value, and releases the secret over
-Bluetooth LE only after a password proof and a press of the BOOT button.
+Arduino firmware for the ESP32 hardware signer (protocol 2). The wallet's
+private key is stored on the device, encrypted under a key that needs the
+user's password and a random secret that never leaves the device. The phone
+talks to it over an encrypted Bluetooth LE session; the device signs a
+transaction hash (secp256k1) only after a password proof and a press of the
+BOOT button. See [../docs/PROTOCOL.md](../docs/PROTOCOL.md).
 
 | File | Purpose |
 |---|---|
@@ -20,10 +23,12 @@ Bluetooth LE only after a password proof and a press of the BOOT button.
   (it uses the new `BLE.h` API introduced in 4.0; core 3.x will not compile it).
 - Library **ArduinoJson 7.x**.
 
-Build sizes with core 4.0.0: ESP32 87 % of the default 1.25 MB app partition,
-ESP32-S3 50 %, ESP32-C3 54 %. If a future core grows past the limit, pick
-*Tools → Partition Scheme → Huge APP* (or add `:PartitionScheme=huge_app`
-to the FQBN).
+**Partition scheme:** protocol 2 adds mbedTLS PSA crypto (P-256, AES-GCM,
+secp256k1). The classic ESP32 build fills about 94 % of the default 1.25 MB
+app partition, so use *Tools → Partition Scheme → Huge APP* (FQBN suffix
+`:PartitionScheme=huge_app`) to leave headroom; ESP32-S3 and ESP32-C3 builds
+fit the default comfortably. Huge APP drops OTA, which this firmware does not
+use.
 
 ## Flashing
 
@@ -35,18 +40,24 @@ until it starts.
 arduino-cli:
 
 ```powershell
-arduino-cli compile --fqbn esp32:esp32:esp32 firmware/cheesekeeper
-arduino-cli upload  --fqbn esp32:esp32:esp32 -p COM5 firmware/cheesekeeper
+arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app firmware/cheesekeeper
+arduino-cli upload  --fqbn esp32:esp32:esp32:PartitionScheme=huge_app -p COM5 firmware/cheesekeeper
 arduino-cli monitor -p COM5 -c baudrate=115200
 ```
 
 Serial output at boot:
 
 ```
-=== CheeseKeeper firmware 1.0.0 ===
+=== CheeseKeeper firmware 2.0.0 ===
 [ck] self-test ok; provisioned=no failures=0
+[ck] device fingerprint E375-4D60-BD32-5038
 [ck] advertising as CheeseKeeper-1A2B (ok)
 ```
+
+The **device fingerprint** identifies this board's identity key. The app
+shows the same value while pairing and in *Settings → Device*; if they
+differ, something else answered the phone, so do not continue. A factory
+reset creates a new identity (and prints the new fingerprint).
 
 The log never contains passwords, proofs or secrets, only command sizes and
 events.
@@ -75,24 +86,33 @@ LED works fine; you just lose the status display. To add one: GPIO 2 →
 
 ## Button
 
-- **Short press while the LED blinks fast:** approves the pending request
-  (pairing, unlocking for a payment or for showing the recovery phrase,
-  erasing). A press at any other time does nothing.
-- **Hold for 10 s:** factory reset: erases the device secret, the password
-  check value and the failure counter. LED stays on while held, then flashes
-  10 times. The wallet on the phone can then only be recovered with the
-  recovery phrase (set up again and choose *Restore*).
+- **Short press while the LED blinks fast:** approves the pending request:
+  pairing (storing the wallet key), signing one payment, or erasing. A press
+  at any other time does nothing. If the LED blinks fast and you did not just
+  start one of those in the app, do not press.
+- **Hold for 10 s:** factory reset: erases the wallet key, the device secret,
+  the password check value and the failure counter, and creates a new
+  identity key. LED stays on while held, then flashes 10 times. The wallet
+  can then only be recovered with the recovery phrase (set up again and
+  choose *Restore*).
 
 ## Security behaviour
 
-- Wrong passwords: from the 3rd one on, the device makes you wait before
-  the next try: 1 s, doubling up to 5 minutes. The counter is written to flash *before* each
-  check, so pulling the power does not reset it. After 10 failures the device
-  erases itself. A correct password resets the counter.
-- Every proof uses a fresh single-use challenge that expires after 60 s.
+- Everything except `info` and the `hello` handshake runs inside an
+  encrypted session (P-256 ECDH with the device identity key, AES-256-GCM,
+  sequence numbers). Tampered, replayed or reordered messages end it.
+- The private key is decrypted only inside `sign`, after the button press,
+  and wiped right after signing. It is never sent back to the phone.
+- Wrong passwords: after the 3rd, 4th, … 9th the device makes you wait 5 s,
+  15 s, 30 s, 1 min, 5 min, 15 min, 1 h before the next try. The counter is
+  written to flash *before* each check, so pulling the power does not reset
+  it (a reboot restarts the current delay). The 10th wrong password erases the
+  device. A correct password resets the counter.
+- Every proof uses a fresh single-use challenge that expires after 60 s and
+  is bound to its action (and, for signing, to the transaction hash).
 - A button request times out after 30 s.
-- At boot the device checks HMAC-SHA256 against RFC 4231 and sanity-checks the
-  hardware RNG; on failure it never advertises.
+- At boot the device checks HMAC-SHA256 (RFC 4231), the hardware RNG, AES-GCM
+  and ECDH; on failure it never advertises.
 - Hardening for real funds (flash encryption, secure boot):
   see [../docs/SECURITY.md](../docs/SECURITY.md).
 
@@ -101,6 +121,7 @@ LED works fine; you just lose the status display. To add one: GPIO 2 →
 | Problem | Try |
 |---|---|
 | Phone does not find the device | LED blinking every 2 s? Bluetooth and (Android ≤ 11) location on? Only one phone can be connected at a time; close nRF Connect or other apps |
+| App says "not the CheeseKeeper your wallet is paired with" | The device was factory-reset (new identity) or another device answered. If you reset it, set the wallet up again from the recovery phrase |
 | "Device is already paired" when setting up | It belongs to another wallet. Hold BOOT 10 s to erase it (only if you have that wallet's recovery phrase) |
 | Compile error `BLE2902.h` / `BLEDevice.h` | You are on esp32 core 3.x or older; install 4.x |
 | Compile error `ArduinoJson.h` | Install the ArduinoJson library |
@@ -109,10 +130,11 @@ LED works fine; you just lose the status display. To add one: GPIO 2 →
 ## Running the core on a PC
 
 `host/build.ps1` compiles `ck_core.cpp` with MSVC into `host/build/ck_sim.exe`
-(HMAC and RNG from Windows CNG). It speaks the same newline-delimited JSON on
-stdin/stdout; lines starting with `!` simulate hardware (`!button`, `!hold`,
-`!reboot`, `!disconnect`, `!quit`). The Flutter tests run the full protocol
-suite against it.
+(HMAC, RNG, P-256, AES-GCM and secp256k1 from Windows CNG; secp256k1 needs
+Windows 10 or later). It speaks the same newline-delimited JSON on
+stdin/stdout; lines starting with `!` simulate hardware (`!button`, `!hold`
+(factory reset), `!reboot`, `!disconnect`, `!quit`). The Flutter tests run the
+full protocol suite against it.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware\host\build.ps1

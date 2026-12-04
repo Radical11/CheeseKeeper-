@@ -1,9 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import '../core/chain/networks.dart';
 import '../core/device/ble_transport.dart';
 import '../core/device/device_manager.dart';
 
@@ -103,7 +106,8 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
               widget.isSimulator
                   ? 'The simulated device will "press" its button automatically.'
                   : 'Press the BOOT button on the device to ${widget.action}.\n'
-                      'Its LED is blinking fast while it waits.',
+                      'Its LED blinks fast while it waits. Do not press it if you '
+                      'did not start this.',
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 16),
@@ -258,8 +262,8 @@ class _DevicePickerState extends State<_DevicePicker> {
                 child: ListTile(
                   leading: const Icon(Icons.science_outlined),
                   title: const Text('Simulated CheeseKeeper'),
-                  subtitle: const Text('Debug builds only. Runs inside the app: no hardware '
-                      'protection - never use with real funds.'),
+                  subtitle: const Text('Demo and debug builds only. Runs inside the app: no '
+                      'hardware protection - never use with real funds.'),
                   onTap: () => Navigator.pop(context, PickedSimulator()),
                 ),
               ),
@@ -308,4 +312,138 @@ class MessageBanner extends StatelessWidget {
       ]),
     );
   }
+}
+
+/// 0x1234…abcd
+String shortAddress(String a, {int head = 6, int tail = 4}) =>
+    a.length > head + tail + 1 ? '${a.substring(0, head)}…${a.substring(a.length - tail)}' : a;
+
+/// Opens a web page (block explorer, faucet) outside the app.
+Future<void> openExternal(BuildContext context, String url) async {
+  final messenger = ScaffoldMessenger.of(context);
+  final ok = await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+  if (!ok) messenger.showSnackBar(SnackBar(content: Text('Could not open $url')));
+}
+
+/// Copies [text] and confirms with a snack bar.
+void copyText(BuildContext context, String text, {String what = 'Address'}) {
+  Clipboard.setData(ClipboardData(text: text));
+  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$what copied')));
+}
+
+/// Shows which network the wallet is on; red for real funds.
+class NetworkChip extends StatelessWidget {
+  const NetworkChip(this.network, {super.key});
+  final EvmNetwork network;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = network.realFunds
+        ? theme.colorScheme.error
+        : (network.isLocal ? theme.colorScheme.secondary : theme.colorScheme.primary);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: color.withValues(alpha: 0.5)),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Container(width: 7, height: 7, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+        const SizedBox(width: 6),
+        Text(network.name, style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.w600)),
+      ]),
+    );
+  }
+}
+
+/// Card with a small coloured heading, used for grouped settings.
+class SectionCard extends StatelessWidget {
+  const SectionCard({super.key, required this.title, required this.children, this.icon});
+  final String title;
+  final IconData? icon;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            if (icon != null) ...[Icon(icon, size: 18, color: theme.colorScheme.primary), const SizedBox(width: 8)],
+            Text(title,
+                style: theme.textTheme.titleSmall
+                    ?.copyWith(color: theme.colorScheme.primary, fontWeight: FontWeight.w700, letterSpacing: 0.4)),
+          ]),
+          const SizedBox(height: 12),
+          ...children,
+        ]),
+      ),
+    );
+  }
+}
+
+/// A label/value row for review sheets and detail dialogs.
+class DetailRow extends StatelessWidget {
+  const DetailRow(this.label, this.value, {super.key, this.mono = false, this.emphasis = false, this.sub});
+  final String label;
+  final String value;
+  final String? sub;
+  final bool mono;
+  final bool emphasis;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        SizedBox(width: 96, child: Text(label, style: theme.textTheme.bodyMedium)),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            SelectableText(
+              value,
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                fontFamily: mono ? 'monospace' : null,
+                fontSize: emphasis ? 17 : 14,
+                fontWeight: emphasis ? FontWeight.w700 : FontWeight.w500,
+                color: theme.colorScheme.onSurface,
+              ),
+            ),
+            if (sub != null)
+              Text(sub!, textAlign: TextAlign.right, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+          ]),
+        ),
+      ]),
+    );
+  }
+}
+
+/// Asks for the wallet password. Returns null when cancelled.
+Future<String?> askPassword(BuildContext context, {required String title, required String action, String? message}) {
+  final ctrl = TextEditingController();
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (message != null) ...[Text(message), const SizedBox(height: 12)],
+        TextField(
+          controller: ctrl,
+          obscureText: true,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: 'Password'),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
+        ),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+        ElevatedButton(onPressed: () => Navigator.pop(ctx, ctrl.text), child: Text(action)),
+      ],
+    ),
+  ).whenComplete(ctrl.dispose);
 }

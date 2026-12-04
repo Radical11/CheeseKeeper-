@@ -16,18 +16,23 @@ class DeviceManager extends ChangeNotifier {
   static const _simStateKey = 'ck_sim_device_state';
 
   /// The simulator gives no hardware protection, so it is offered only in
-  /// debug builds (or when explicitly enabled for tests/demos).
-  static bool simulatorAllowed = kDebugMode;
+  /// debug builds, or in a demo build made with
+  /// --dart-define=CK_ALLOW_SIMULATOR=true.
+  static bool simulatorAllowed = kDebugMode || const bool.fromEnvironment('CK_ALLOW_SIMULATOR');
 
   CkTransport? _transport;
   CkClient? _client;
   DeviceInfo? _info;
+  HelloInfo? _hello;
   DeviceLinkState _state = DeviceLinkState.disconnected;
   String? _error;
 
   DeviceLinkState get state => _state;
   bool get isConnected => _state == DeviceLinkState.connected && (_transport?.isConnected ?? false);
   DeviceInfo? get info => _info;
+
+  /// Identity of the connected device (from the encrypted-session handshake).
+  HelloInfo? get hello => _hello;
   String? get error => _error;
   String? get deviceId => _transport?.id;
   String? get deviceName => _transport?.name;
@@ -40,27 +45,30 @@ class DeviceManager extends ChangeNotifier {
     return c;
   }
 
+  /// Connects to a device the user picked (setup: no identity pinned yet).
   Future<DeviceInfo> connectBle(BluetoothDevice device) =>
       _connect(() => BleTransport.connect(device));
 
-  Future<DeviceInfo> connectSimulator() => _connect(() async {
-        final prefs = await SharedPreferences.getInstance();
-        final sim = SimulatedDevice(
-          load: () async => prefs.getString(_simStateKey),
-          save: (s) => prefs.setString(_simStateKey, s),
-        );
-        await sim.connect();
-        return sim;
-      });
+  Future<DeviceInfo> connectSimulator() => _connect(_openSimulator);
 
-  /// Reconnects to the device a wallet was paired with.
-  Future<DeviceInfo> connectSaved(String deviceId) async {
-    if (isConnected && _transport!.id == deviceId) return refreshInfo();
+  /// Makes sure we have an encrypted session with the device a wallet was
+  /// paired with, reconnecting if needed. [identity] is the key pinned at
+  /// pairing: any other device is refused (`wrong_device`).
+  Future<DeviceInfo> connectSaved(String deviceId, Uint8List identity) async {
+    final c = _client;
+    if (isConnected && _transport!.id == deviceId && c != null && c.hasSession &&
+        _hello != null && listEquals(_hello!.identity, identity)) {
+      try {
+        return await refreshInfo();
+      } on CkDeviceException {
+        // session went stale: reconnect below
+      }
+    }
     if (deviceId == SimulatedDevice.simulatorId) {
       if (!simulatorAllowed) {
         throw CkDeviceException('simulator_disabled');
       }
-      return connectSimulator();
+      return _connect(_openSimulator, pin: identity);
     }
     return _connect(() async {
       final device = await BleTransport.find(deviceId);
@@ -69,10 +77,20 @@ class DeviceManager extends ChangeNotifier {
             'Your CheeseKeeper was not found. Make sure it is powered and nearby.');
       }
       return BleTransport.connect(device);
-    });
+    }, pin: identity);
   }
 
-  Future<DeviceInfo> _connect(Future<CkTransport> Function() open) async {
+  Future<CkTransport> _openSimulator() async {
+    final prefs = await SharedPreferences.getInstance();
+    final sim = SimulatedDevice(
+      load: () async => prefs.getString(_simStateKey),
+      save: (s) => prefs.setString(_simStateKey, s),
+    );
+    await sim.connect();
+    return sim;
+  }
+
+  Future<DeviceInfo> _connect(Future<CkTransport> Function() open, {Uint8List? pin}) async {
     await disconnect();
     _state = DeviceLinkState.connecting;
     _error = null;
@@ -89,6 +107,7 @@ class DeviceManager extends ChangeNotifier {
         }
       });
       _state = DeviceLinkState.connected;
+      _hello = await _client!.hello(expectIdentity: pin);
       _info = await _client!.info();
       notifyListeners();
       return _info!;
@@ -107,12 +126,20 @@ class DeviceManager extends ChangeNotifier {
     return _info!;
   }
 
+  /// Re-runs the handshake on the current link (e.g. after a factory reset
+  /// rotated the device identity during setup).
+  Future<DeviceInfo> rehandshake() async {
+    _hello = await client.hello();
+    return refreshInfo();
+  }
+
   Future<void> disconnect({bool notify = true}) async {
     final t = _transport;
     final c = _client;
     _transport = null;
     _client = null;
     _info = null;
+    _hello = null;
     _state = DeviceLinkState.disconnected;
     await c?.dispose();
     await t?.close();

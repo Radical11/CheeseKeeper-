@@ -9,15 +9,26 @@ namespace ck {
 namespace {
 
 // Storage keys (NVS keys are limited to 15 characters).
-const char* const KEY_AUTH = "auth";
-const char* const KEY_SECRET = "secret";
+const char* const KEY_AUTH = "auth";      // A: password verifier
+const char* const KEY_SECRET = "secret";  // S: device secret mixed into the key wrap
+const char* const KEY_WRAPPED = "wkey";   // wallet key, AES-GCM wrapped
+const char* const KEY_WPUB = "wpub";      // wallet public key (secp256k1)
 const char* const KEY_FAILURES = "fails";
+const char* const KEY_ID_PRIV = "idpriv"; // device identity (P-256)
+const char* const KEY_ID_PUB = "idpub";
 
-// Domain-separation labels. Must match lib/core/device/ck_protocol.dart.
-const char* const LABEL_VERIFY = "ck-verify-v1";
-const char* const LABEL_UNLOCK = "ck-unlock-v1";
-const char* const LABEL_WIPE = "ck-wipe-v1";
-const char* const LABEL_XPORT = "ck-xport-v1";
+// Domain-separation labels. Must match lib/core/crypto/ck_crypto.dart.
+const char* const LABEL_VERIFY = "ck-verify-v2";
+const char* const LABEL_SIGN = "ck-sign-v2";
+const char* const LABEL_WIPE = "ck-wipe-v2";
+const char* const LABEL_WRAP = "ck-wrap-v2";
+const char* const LABEL_WKEY_AAD = "ck-wkey-v2";
+const char* const LABEL_HELLO = "ck-hello-v2";
+const char* const LABEL_SESSION = "ck-session-v2";
+const char* const LABEL_CONFIRM = "ck-confirm-v2";
+const char* const LABEL_MSG_AAD = "ck-msg-v2";
+const uint8_t DIR_PD[4] = {'c', 'k', 'p', 'd'};  // phone -> device nonce prefix
+const uint8_t DIR_DP[4] = {'c', 'k', 'd', 'p'};  // device -> phone nonce prefix
 
 bool timeReached(uint32_t now, uint32_t deadline) {
   return static_cast<int32_t>(now - deadline) >= 0;
@@ -28,6 +39,29 @@ int hexNibble(char c) {
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
   if (c >= 'A' && c <= 'F') return c - 'A' + 10;
   return -1;
+}
+
+void msgNonce(const uint8_t dir[4], uint32_t seq, uint8_t out[GCM_NONCE_LEN]) {
+  memcpy(out, dir, 4);
+  memset(out + 4, 0, 4);
+  out[8] = static_cast<uint8_t>(seq >> 24);
+  out[9] = static_cast<uint8_t>(seq >> 16);
+  out[10] = static_cast<uint8_t>(seq >> 8);
+  out[11] = static_cast<uint8_t>(seq);
+}
+
+// HMAC(key, label || a || b)
+bool labelMac(Platform& p, const uint8_t* key, size_t keyLen, const char* label, const uint8_t* a,
+              size_t aLen, const uint8_t* b, size_t bLen, uint8_t out[32]) {
+  uint8_t msg[64 + PUB_LEN * 3];
+  size_t labelLen = strlen(label);
+  if (labelLen + aLen + bLen > sizeof(msg)) return false;
+  memcpy(msg, label, labelLen);
+  if (aLen) memcpy(msg + labelLen, a, aLen);
+  if (bLen) memcpy(msg + labelLen + aLen, b, bLen);
+  bool ok = p.hmacSha256(key, keyLen, msg, labelLen + aLen + bLen, out);
+  secureZero(msg, sizeof(msg));
+  return ok;
 }
 
 }  // namespace
@@ -66,12 +100,37 @@ void secureZero(void* p, size_t len) {
   while (len--) *v++ = 0;
 }
 
+bool hkdf(Platform& p, const uint8_t* salt, size_t saltLen, const uint8_t* ikm, size_t ikmLen,
+          const char* info, uint8_t* out, size_t outLen) {
+  uint8_t prk[32];
+  if (!p.hmacSha256(salt, saltLen, ikm, ikmLen, prk)) return false;
+  size_t infoLen = strlen(info);
+  uint8_t block[32 + 64 + 1];
+  if (infoLen > 64) return false;
+  uint8_t t[32];
+  size_t tLen = 0;
+  size_t done = 0;
+  bool ok = true;
+  for (uint8_t counter = 1; done < outLen && ok; counter++) {
+    memcpy(block, t, tLen);
+    memcpy(block + tLen, info, infoLen);
+    block[tLen + infoLen] = counter;
+    ok = p.hmacSha256(prk, sizeof(prk), block, tLen + infoLen + 1, t);
+    tLen = 32;
+    size_t n = outLen - done < 32 ? outLen - done : 32;
+    memcpy(out + done, t, n);
+    done += n;
+  }
+  secureZero(prk, sizeof(prk));
+  secureZero(block, sizeof(block));
+  secureZero(t, sizeof(t));
+  return ok;
+}
+
 uint32_t lockoutDelayMs(uint32_t failures) {
-  if (failures < 3) return 0;
-  uint32_t shift = failures - 3;
-  if (shift > 8) return 300000;
-  uint32_t ms = 1000u << shift;
-  return ms > 300000 ? 300000 : ms;
+  static const uint32_t table[] = {0, 0, 0, 5000, 15000, 30000, 60000, 300000, 900000, 3600000};
+  const size_t n = sizeof(table) / sizeof(table[0]);
+  return failures < n ? table[failures] : table[n - 1];
 }
 
 bool selfTest(Platform& p) {
@@ -95,7 +154,27 @@ bool selfTest(Platform& p) {
   p.randomBytes(r2, sizeof(r2));
   if (constantTimeEqual(r1, r2, sizeof(r1))) return false;
   if (constantTimeEqual(r1, zero, sizeof(r1))) return false;
-  return true;
+
+  // AES-GCM: round trip, and a flipped bit must be rejected.
+  uint8_t nonce[GCM_NONCE_LEN] = {0};
+  uint8_t ct[32 + GCM_TAG_LEN], pt[32];
+  if (!p.aesGcm(true, r1, nonce, r2, 8, r2, 32, ct)) return false;
+  if (!p.aesGcm(false, r1, nonce, r2, 8, ct, sizeof(ct), pt)) return false;
+  if (!constantTimeEqual(pt, r2, 32)) return false;
+  ct[3] ^= 1;
+  if (p.aesGcm(false, r1, nonce, r2, 8, ct, sizeof(ct), pt)) return false;
+
+  // ECDH: both sides must agree.
+  uint8_t aPriv[KEY_LEN], aPub[PUB_LEN], bPriv[KEY_LEN], bPub[PUB_LEN], z1[32], z2[32];
+  bool ok = p.p256Generate(aPriv, aPub) && p.p256Generate(bPriv, bPub) &&
+            p.p256Ecdh(aPriv, aPub, bPub, z1) && p.p256Ecdh(bPriv, bPub, aPub, z2) &&
+            constantTimeEqual(z1, z2, sizeof(z1));
+  secureZero(aPriv, sizeof(aPriv));
+  secureZero(bPriv, sizeof(bPriv));
+  secureZero(z1, sizeof(z1));
+  secureZero(z2, sizeof(z2));
+  secureZero(r1, sizeof(r1));
+  return ok;
 }
 
 // ----------------------------------------------------------------- device --
@@ -103,16 +182,32 @@ bool selfTest(Platform& p) {
 Device::Device(Platform& platform, const Config& config)
     : p_(platform), cfg_(config) {}
 
+bool Device::loadIdentity() {
+  return p_.storeLoad(KEY_ID_PRIV, idPriv_, KEY_LEN) && p_.storeLoad(KEY_ID_PUB, idPub_, PUB_LEN);
+}
+
+bool Device::createIdentity() {
+  if (!p_.p256Generate(idPriv_, idPub_)) return false;
+  return p_.storeSave(KEY_ID_PRIV, idPriv_, KEY_LEN) && p_.storeSave(KEY_ID_PUB, idPub_, PUB_LEN);
+}
+
 bool Device::begin() {
   if (!selfTest(p_)) {
     faulted_ = true;
     return false;
   }
+  if (!loadIdentity() && !createIdentity()) {
+    faulted_ = true;
+    return false;
+  }
   provisioned_ = p_.storeLoad(KEY_AUTH, authKey_, KEY_LEN) &&
-                 p_.storeLoad(KEY_SECRET, secret_, KEY_LEN);
+                 p_.storeLoad(KEY_SECRET, secret_, KEY_LEN) &&
+                 p_.storeLoad(KEY_WRAPPED, wrapped_, WRAPPED_LEN) &&
+                 p_.storeLoad(KEY_WPUB, walletPub_, PUB_LEN);
   if (!provisioned_) {
     secureZero(authKey_, KEY_LEN);
     secureZero(secret_, KEY_LEN);
+    secureZero(wrapped_, WRAPPED_LEN);
   }
   uint8_t f[4];
   failures_ = 0;
@@ -123,6 +218,7 @@ bool Device::begin() {
   }
   // A reboot restarts (never skips) the current lockout delay.
   uint32_t delay = lockoutDelayMs(failures_);
+  if (cfg_.fastLockout) delay /= 10;
   locked_ = delay > 0;
   lockUntil_ = p_.nowMs() + delay;
   return true;
@@ -137,12 +233,14 @@ LedMode Device::ledMode() const {
 
 void Device::onConnect() {
   connected_ = true;
+  closeSession();
   clearChallenge();
   clearPending();
 }
 
 void Device::onDisconnect() {
   connected_ = false;
+  closeSession();
   clearChallenge();
   clearPending();
 }
@@ -157,12 +255,14 @@ void Device::tick() {
       timeReached(now, pendingSince_ + cfg_.buttonTimeoutMs)) {
     int32_t id = pendingId_;
     clearPending();
+    replySealed_ = true;  // pending requests always came in sealed
     sendError(id, "button_timeout");
   }
 }
 
 void Device::onButtonPress() {
   if (pending_ == Pending::None) return;
+  replySealed_ = true;  // pending requests always came in sealed
   completePending();
 }
 
@@ -172,9 +272,14 @@ bool Device::factoryReset() {
   bool ok = p_.storeErase();
   secureZero(authKey_, KEY_LEN);
   secureZero(secret_, KEY_LEN);
+  secureZero(wrapped_, WRAPPED_LEN);
+  secureZero(walletPub_, PUB_LEN);
   provisioned_ = false;
   failures_ = 0;
   locked_ = false;
+  // A reset device is a new device: phones paired with the old identity
+  // will refuse to talk to it until they are paired again.
+  ok = createIdentity() && ok;
   return ok;
 }
 
@@ -186,8 +291,19 @@ void Device::clearChallenge() {
 void Device::clearPending() {
   pending_ = Pending::None;
   pendingId_ = -1;
-  secureZero(pendingNonce_, NONCE_LEN);
   secureZero(pendingAuth_, KEY_LEN);
+  secureZero(pendingUnwrap_, KEY_LEN);
+  secureZero(pendingKey_, KEY_LEN);
+  secureZero(pendingPub_, PUB_LEN);
+  secureZero(pendingHash_, sizeof(pendingHash_));
+}
+
+void Device::closeSession() {
+  session_ = false;
+  secureZero(keyPd_, KEY_LEN);
+  secureZero(keyDp_, KEY_LEN);
+  rxSeq_ = 0;
+  txSeq_ = 0;
 }
 
 // ---------------------------------------------------------------- dispatch --
@@ -203,6 +319,50 @@ void Device::handleLine(const char* line, size_t len) {
     return;
   }
 
+  replySealed_ = false;  // a plaintext request gets a plaintext answer
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, line, len);
+  if (err || !doc.is<JsonObject>()) {
+    sendError(-1, "bad_json");
+    return;
+  }
+
+  // Sealed request: {"s": seq, "c": hex(ciphertext || tag)}
+  if (!doc["c"].isNull()) {
+    if (!session_) return sendError(-1, "need_session");
+    const char* ctHex = doc["c"] | "";
+    uint32_t seq = doc["s"] | 0xffffffffu;
+    size_t ctLen = strlen(ctHex) / 2;
+    if (seq != rxSeq_ || ctLen <= GCM_TAG_LEN || ctLen > MAX_PLAIN + GCM_TAG_LEN) {
+      closeSession();
+      return sendError(-1, "bad_session");
+    }
+    static uint8_t ct[MAX_PLAIN + GCM_TAG_LEN];
+    static char plain[MAX_PLAIN + 1];
+    uint8_t nonce[GCM_NONCE_LEN];
+    msgNonce(DIR_PD, seq, nonce);
+    bool ok = hexDecode(ctHex, ct, ctLen) &&
+              p_.aesGcm(false, keyPd_, nonce, reinterpret_cast<const uint8_t*>(LABEL_MSG_AAD),
+                        strlen(LABEL_MSG_AAD), ct, ctLen, reinterpret_cast<uint8_t*>(plain));
+    if (!ok) {
+      closeSession();
+      return sendError(-1, "bad_session");
+    }
+    rxSeq_++;
+    replySealed_ = true;
+    size_t plainLen = ctLen - GCM_TAG_LEN;
+    plain[plainLen] = 0;
+    doc.clear();
+    dispatch(plain, plainLen, true);
+    secureZero(plain, sizeof(plain));
+    secureZero(ct, sizeof(ct));
+    return;
+  }
+  doc.clear();
+  dispatch(line, len, false);
+}
+
+void Device::dispatch(const char* line, size_t len, bool sealed) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, line, len);
   if (err || !doc.is<JsonObject>()) {
@@ -213,20 +373,87 @@ void Device::handleLine(const char* line, size_t len) {
   const char* cmd = doc["cmd"] | "";
 
   if (strcmp(cmd, "info") == 0) return cmdInfo(id);
-  if (strcmp(cmd, "cancel") == 0) return cmdCancel(id);
+  if (strcmp(cmd, "hello") == 0) return cmdHello(id, doc["epk"] | "");
 
+  // Everything else only inside the encrypted session.
+  if (!sealed) return sendError(id, "need_session");
+
+  if (strcmp(cmd, "cancel") == 0) return cmdCancel(id);
   if (pending_ != Pending::None) return sendError(id, "busy");
 
-  if (strcmp(cmd, "provision") == 0) return cmdProvision(id, doc["auth"] | "");
-  if (strcmp(cmd, "challenge") == 0) return cmdChallenge(id);
-  if (strcmp(cmd, "verify") == 0 || strcmp(cmd, "unlock") == 0 ||
-      strcmp(cmd, "wipe") == 0) {
-    return cmdProof(id, cmd, doc["proof"] | "");
+  if (strcmp(cmd, "provision") == 0) {
+    return cmdProvision(id, doc["auth"] | "", doc["unwrap"] | "", doc["key"] | "",
+                        doc["pub"] | "");
   }
+  if (strcmp(cmd, "challenge") == 0) return cmdChallenge(id);
+  if (strcmp(cmd, "verify") == 0) return cmdVerify(id, doc["proof"] | "");
+  if (strcmp(cmd, "sign") == 0) {
+    return cmdSign(id, doc["proof"] | "", doc["unwrap"] | "", doc["hash"] | "");
+  }
+  if (strcmp(cmd, "wipe") == 0) return cmdWipe(id, doc["proof"] | "");
   sendError(id, "unknown_cmd");
 }
 
 // ---------------------------------------------------------------- commands --
+
+void Device::cmdHello(int32_t id, const char* epkHex) {
+  uint8_t peer[PUB_LEN];
+  if (!hexDecode(epkHex, peer, PUB_LEN) || peer[0] != 0x04) return sendError(id, "bad_param");
+
+  // A new session replaces the old one and anything it had in flight.
+  closeSession();
+  clearChallenge();
+  clearPending();
+
+  uint8_t ePriv[KEY_LEN], ePub[PUB_LEN];
+  uint8_t z[64];       // z1 (ephemeral-ephemeral) || z2 (identity-ephemeral)
+  uint8_t th[32];      // transcript hash
+  uint8_t okm[96];     // keyPd || keyDp || keyConfirm
+  uint8_t conf[32];
+  uint8_t transcript[PUB_LEN * 3];
+  bool ok = p_.p256Generate(ePriv, ePub) && p_.p256Ecdh(ePriv, ePub, peer, z) &&
+            p_.p256Ecdh(idPriv_, idPub_, peer, z + 32);
+  if (ok) {
+    memcpy(transcript, peer, PUB_LEN);
+    memcpy(transcript + PUB_LEN, ePub, PUB_LEN);
+    memcpy(transcript + 2 * PUB_LEN, idPub_, PUB_LEN);
+    ok = p_.hmacSha256(reinterpret_cast<const uint8_t*>(LABEL_HELLO), strlen(LABEL_HELLO),
+                       transcript, sizeof(transcript), th) &&
+         hkdf(p_, th, sizeof(th), z, sizeof(z), LABEL_SESSION, okm, sizeof(okm)) &&
+         labelMac(p_, okm + 64, 32, LABEL_CONFIRM, nullptr, 0, nullptr, 0, conf);
+  }
+  secureZero(ePriv, sizeof(ePriv));
+  secureZero(z, sizeof(z));
+  if (!ok) {
+    secureZero(okm, sizeof(okm));
+    return sendError(id, "crypto_error");
+  }
+
+  char epk[PUB_LEN * 2 + 1], idk[PUB_LEN * 2 + 1], confHex[65];
+  hexEncode(ePub, PUB_LEN, epk);
+  hexEncode(idPub_, PUB_LEN, idk);
+  hexEncode(conf, sizeof(conf), confHex);
+  JsonDocument doc;
+  if (id >= 0) doc["id"] = id;
+  doc["ok"] = true;
+  doc["proto"] = CK_PROTO_VERSION;
+  doc["fw"] = CK_FW_VERSION;
+  doc["provisioned"] = provisioned_;
+  doc["epk"] = epk;
+  doc["idk"] = idk;
+  doc["conf"] = confHex;
+  static char out[MAX_OUT];
+  serializeJson(doc, out, sizeof(out));
+  emit(out);  // still plaintext: the session starts after this reply
+
+  memcpy(keyPd_, okm, KEY_LEN);
+  memcpy(keyDp_, okm + 32, KEY_LEN);
+  secureZero(okm, sizeof(okm));
+  secureZero(conf, sizeof(conf));
+  rxSeq_ = 0;
+  txSeq_ = 0;
+  session_ = true;
+}
 
 void Device::cmdInfo(int32_t id) {
   JsonDocument doc;
@@ -241,17 +468,22 @@ void Device::cmdInfo(int32_t id) {
   doc["lockedMs"] = (locked_ && !timeReached(now, lockUntil_)) ? (lockUntil_ - now) : 0;
   doc["button"] = cfg_.requireButton;
   doc["pending"] = pending_ != Pending::None;
-  char out[MAX_OUT];
+  doc["session"] = session_;
+  static char out[MAX_OUT];
   serializeJson(doc, out, sizeof(out));
-  p_.sendLine(out);
+  emit(out);
 }
 
-void Device::cmdProvision(int32_t id, const char* authHex) {
+void Device::cmdProvision(int32_t id, const char* authHex, const char* unwrapHex,
+                          const char* keyHex, const char* pubHex) {
   if (provisioned_) return sendError(id, "already_provisioned");
-  uint8_t auth[KEY_LEN];
-  if (!hexDecode(authHex, auth, KEY_LEN)) return sendError(id, "bad_param");
-  memcpy(pendingAuth_, auth, KEY_LEN);
-  secureZero(auth, KEY_LEN);
+  if (!hexDecode(authHex, pendingAuth_, KEY_LEN) ||
+      !hexDecode(unwrapHex, pendingUnwrap_, KEY_LEN) ||
+      !hexDecode(keyHex, pendingKey_, KEY_LEN) || !hexDecode(pubHex, pendingPub_, PUB_LEN) ||
+      !p_.k1Check(pendingKey_, pendingPub_)) {
+    clearPending();
+    return sendError(id, "bad_param");
+  }
   pending_ = Pending::Provision;
   pendingId_ = id;
   pendingSince_ = p_.nowMs();
@@ -273,67 +505,120 @@ void Device::cmdChallenge(int32_t id) {
   if (id >= 0) doc["id"] = id;
   doc["ok"] = true;
   doc["nonce"] = hex;
-  char out[MAX_OUT];
+  static char out[MAX_OUT];
   serializeJson(doc, out, sizeof(out));
-  p_.sendLine(out);
+  emit(out);
 }
 
-void Device::cmdProof(int32_t id, const char* cmd, const char* proofHex) {
-  if (!provisioned_) return sendError(id, "not_provisioned");
-  if (!checkLockout(id)) return;
+bool Device::checkProof(int32_t id, const char* label, const char* proofHex,
+                        const uint8_t* extra, size_t extraLen) {
+  if (!provisioned_) {
+    sendError(id, "not_provisioned");
+    return false;
+  }
+  if (!checkLockout(id)) return false;
 
   uint8_t proof[32];
-  if (!hexDecode(proofHex, proof, sizeof(proof))) return sendError(id, "bad_param");
-  if (!haveChallenge_) return sendError(id, "no_challenge");
+  if (!hexDecode(proofHex, proof, sizeof(proof))) {
+    sendError(id, "bad_param");
+    return false;
+  }
+  if (!haveChallenge_) {
+    sendError(id, "no_challenge");
+    return false;
+  }
 
   // A challenge is single-use: consume it whatever the outcome.
   uint8_t nonce[NONCE_LEN];
   memcpy(nonce, challenge_, NONCE_LEN);
   clearChallenge();
 
-  const char* label = LABEL_VERIFY;
-  Pending kind = Pending::None;
-  if (strcmp(cmd, "unlock") == 0) {
-    label = LABEL_UNLOCK;
-    kind = Pending::Unlock;
-  } else if (strcmp(cmd, "wipe") == 0) {
-    label = LABEL_WIPE;
-    kind = Pending::Wipe;
-  }
-
   // Count the attempt as failed *before* checking it, so cutting power right
   // after a wrong guess can't avoid the counter.
   if (!recordFailure()) {
     secureZero(nonce, NONCE_LEN);
-    return sendError(id, "storage_error");
+    sendError(id, "storage_error");
+    return false;
   }
 
   uint8_t expected[32];
-  bool computed = computeProof(label, nonce, expected);
+  bool computed = labelMac(p_, authKey_, KEY_LEN, label, nonce, NONCE_LEN, extra, extraLen,
+                           expected);
   bool match = computed && constantTimeEqual(expected, proof, sizeof(proof));
   secureZero(expected, sizeof(expected));
+  secureZero(nonce, NONCE_LEN);
 
   if (!match) {
-    secureZero(nonce, NONCE_LEN);
     if (failures_ >= cfg_.maxFailures) {
       factoryReset();
-      return sendError(id, "wiped");
+      sendError(id, "wiped");
+      closeSession();
+      return false;
     }
-    return sendError(id, "bad_proof", lockoutDelayMs(failures_));
+    uint32_t delay = lockoutDelayMs(failures_);
+    if (cfg_.fastLockout) delay /= 10;
+    sendError(id, "bad_proof", delay);
+    return false;
   }
+  return true;  // the caller clears the counter once everything checks out
+}
 
-  clearFailures();
+void Device::cmdVerify(int32_t id, const char* proofHex) {
+  if (!checkProof(id, LABEL_VERIFY, proofHex, nullptr, 0)) return;
+  if (!clearFailures()) return sendError(id, "storage_error");
+  sendOk(id);
+}
 
-  if (kind == Pending::None) {  // verify: password + device presence check
-    secureZero(nonce, NONCE_LEN);
-    return sendOk(id);
+void Device::cmdSign(int32_t id, const char* proofHex, const char* unwrapHex,
+                     const char* hashHex) {
+  uint8_t hash[32], unwrap[KEY_LEN];
+  if (!hexDecode(hashHex, hash, sizeof(hash)) || !hexDecode(unwrapHex, unwrap, KEY_LEN)) {
+    return sendError(id, "bad_param");
   }
-
-  pending_ = kind;
+  if (!checkProof(id, LABEL_SIGN, proofHex, hash, sizeof(hash))) {
+    secureZero(unwrap, sizeof(unwrap));
+    return;
+  }
+  // The unwrap key comes from the same password as the proof. Check it now
+  // (before asking for the button) by opening the wrapped wallet key.
+  uint8_t key[KEY_LEN];
+  bool ok = unwrapWalletKey(unwrap, key);
+  secureZero(key, sizeof(key));
+  if (!ok) {  // right proof, wrong unwrap key: someone holding A but not the password
+    secureZero(unwrap, sizeof(unwrap));
+    if (failures_ >= cfg_.maxFailures) {
+      factoryReset();
+      sendError(id, "wiped");
+      closeSession();
+      return;
+    }
+    uint32_t delay = lockoutDelayMs(failures_);
+    if (cfg_.fastLockout) delay /= 10;
+    return sendError(id, "bad_proof", delay);  // already counted by checkProof()
+  }
+  if (!clearFailures()) {
+    secureZero(unwrap, sizeof(unwrap));
+    return sendError(id, "storage_error");
+  }
+  pending_ = Pending::Sign;
   pendingId_ = id;
   pendingSince_ = p_.nowMs();
-  memcpy(pendingNonce_, nonce, NONCE_LEN);
-  secureZero(nonce, NONCE_LEN);
+  memcpy(pendingUnwrap_, unwrap, KEY_LEN);
+  memcpy(pendingHash_, hash, sizeof(hash));
+  secureZero(unwrap, sizeof(unwrap));
+  if (cfg_.requireButton) {
+    sendPendingButton(id);
+  } else {
+    completePending();
+  }
+}
+
+void Device::cmdWipe(int32_t id, const char* proofHex) {
+  if (!checkProof(id, LABEL_WIPE, proofHex, nullptr, 0)) return;
+  if (!clearFailures()) return sendError(id, "storage_error");
+  pending_ = Pending::Wipe;
+  pendingId_ = id;
+  pendingSince_ = p_.nowMs();
   if (cfg_.requireButton) {
     sendPendingButton(id);
   } else {
@@ -352,64 +637,67 @@ void Device::cmdCancel(int32_t id) {
 void Device::completePending() {
   int32_t id = pendingId_;
   Pending kind = pending_;
-
-  if (kind == Pending::Provision) {
-    uint8_t secret[KEY_LEN];
-    p_.randomBytes(secret, KEY_LEN);
-    if (!p_.storeSave(KEY_AUTH, pendingAuth_, KEY_LEN) ||
-        !p_.storeSave(KEY_SECRET, secret, KEY_LEN) || !clearFailures()) {
-      secureZero(secret, KEY_LEN);
-      clearPending();
-      p_.storeErase();
-      return sendError(id, "storage_error");
-    }
-    memcpy(authKey_, pendingAuth_, KEY_LEN);
-    memcpy(secret_, secret, KEY_LEN);
-    secureZero(secret, KEY_LEN);
-    provisioned_ = true;
-    // Deliver S to the phone, masked with a key only the password holder has.
-    p_.randomBytes(pendingNonce_, NONCE_LEN);
-  } else if (kind == Pending::Wipe) {
-    clearPending();
-    bool ok = factoryReset();
-    if (!ok) return sendError(id, "storage_error");
-    JsonDocument doc;
-    if (id >= 0) doc["id"] = id;
-    doc["ok"] = true;
-    doc["wiped"] = true;
-    char out[MAX_OUT];
-    serializeJson(doc, out, sizeof(out));
-    p_.sendLine(out);
-    return;
-  }
-
-  // Provision and Unlock both answer with the masked device secret.
-  uint8_t mask[32];
-  if (!secretMask(pendingNonce_, mask)) {
-    clearPending();
-    return sendError(id, "crypto_error");
-  }
-  uint8_t masked[KEY_LEN];
-  for (size_t i = 0; i < KEY_LEN; i++) masked[i] = secret_[i] ^ mask[i];
-  secureZero(mask, sizeof(mask));
-
-  char secretHex[KEY_LEN * 2 + 1];
-  char nonceHex[NONCE_LEN * 2 + 1];
-  hexEncode(masked, KEY_LEN, secretHex);
-  hexEncode(pendingNonce_, NONCE_LEN, nonceHex);
-  secureZero(masked, sizeof(masked));
-
+  static char out[MAX_OUT];
   JsonDocument doc;
   if (id >= 0) doc["id"] = id;
   doc["ok"] = true;
-  if (kind == Pending::Provision) doc["nonce"] = nonceHex;
-  doc["secret"] = secretHex;
-  char out[MAX_OUT];
-  serializeJson(doc, out, sizeof(out));
+
+  if (kind == Pending::Provision) {
+    uint8_t secret[KEY_LEN], wrapKey[KEY_LEN], wrapped[WRAPPED_LEN];
+    uint8_t aad[16 + PUB_LEN];
+    size_t aadLabel = strlen(LABEL_WKEY_AAD);
+    memcpy(aad, LABEL_WKEY_AAD, aadLabel);
+    memcpy(aad + aadLabel, pendingPub_, PUB_LEN);
+    p_.randomBytes(secret, KEY_LEN);
+    p_.randomBytes(wrapped, GCM_NONCE_LEN);
+    memcpy(secret_, secret, KEY_LEN);  // wrapKeyFor() reads secret_
+    bool ok = wrapKeyFor(pendingUnwrap_, wrapKey) &&
+              p_.aesGcm(true, wrapKey, wrapped, aad, aadLabel + PUB_LEN, pendingKey_, KEY_LEN,
+                        wrapped + GCM_NONCE_LEN);
+    secureZero(wrapKey, sizeof(wrapKey));
+    ok = ok && p_.storeSave(KEY_AUTH, pendingAuth_, KEY_LEN) &&
+         p_.storeSave(KEY_SECRET, secret, KEY_LEN) &&
+         p_.storeSave(KEY_WRAPPED, wrapped, WRAPPED_LEN) &&
+         p_.storeSave(KEY_WPUB, pendingPub_, PUB_LEN) && clearFailures();
+    secureZero(secret, sizeof(secret));
+    if (!ok) {
+      clearPending();
+      factoryReset();
+      return sendError(id, "storage_error");
+    }
+    memcpy(authKey_, pendingAuth_, KEY_LEN);
+    memcpy(wrapped_, wrapped, WRAPPED_LEN);
+    memcpy(walletPub_, pendingPub_, PUB_LEN);
+    provisioned_ = true;
+    char pubHex[PUB_LEN * 2 + 1];
+    hexEncode(walletPub_, PUB_LEN, pubHex);
+    doc["pub"] = pubHex;
+    clearPending();
+    serializeJson(doc, out, sizeof(out));
+    return emit(out);
+  }
+
+  if (kind == Pending::Wipe) {
+    clearPending();
+    if (!factoryReset()) return sendError(id, "storage_error");
+    doc["wiped"] = true;
+    serializeJson(doc, out, sizeof(out));
+    emit(out);
+    closeSession();  // the identity this session was opened with is gone
+    return;
+  }
+
+  // Sign: decrypt the wallet key for the moment it takes to sign.
+  uint8_t key[KEY_LEN], sig[64];
+  bool ok = unwrapWalletKey(pendingUnwrap_, key) && p_.k1Sign(key, walletPub_, pendingHash_, sig);
+  secureZero(key, sizeof(key));
   clearPending();
-  p_.sendLine(out);
-  secureZero(secretHex, sizeof(secretHex));
-  secureZero(out, sizeof(out));
+  if (!ok) return sendError(id, "crypto_error");
+  char sigHex[129];
+  hexEncode(sig, sizeof(sig), sigHex);
+  doc["sig"] = sigHex;
+  serializeJson(doc, out, sizeof(out));
+  emit(out);
 }
 
 // --------------------------------------------------------------- security --
@@ -431,6 +719,7 @@ bool Device::recordFailure() {
                   static_cast<uint8_t>(failures_ >> 24)};
   bool ok = p_.storeSave(KEY_FAILURES, f, sizeof(f));
   uint32_t delay = lockoutDelayMs(failures_);
+  if (cfg_.fastLockout) delay /= 10;
   locked_ = delay > 0;
   lockUntil_ = p_.nowMs() + delay;
   return ok;
@@ -443,30 +732,63 @@ bool Device::clearFailures() {
   return p_.storeSave(KEY_FAILURES, f, sizeof(f));
 }
 
-bool Device::computeProof(const char* label, const uint8_t nonce[NONCE_LEN],
-                          uint8_t out[32]) {
-  uint8_t msg[32 + NONCE_LEN];
-  size_t labelLen = strlen(label);
-  memcpy(msg, label, labelLen);
-  memcpy(msg + labelLen, nonce, NONCE_LEN);
-  bool ok = p_.hmacSha256(authKey_, KEY_LEN, msg, labelLen + NONCE_LEN, out);
-  secureZero(msg, sizeof(msg));
+// K = HMAC(U, "ck-wrap-v2" || S): needs the password (U) and this device (S).
+bool Device::wrapKeyFor(const uint8_t unwrap[KEY_LEN], uint8_t out[KEY_LEN]) {
+  return labelMac(p_, unwrap, KEY_LEN, LABEL_WRAP, secret_, KEY_LEN, nullptr, 0, out);
+}
+
+bool Device::unwrapWalletKey(const uint8_t unwrap[KEY_LEN], uint8_t key[KEY_LEN]) {
+  uint8_t wrapKey[KEY_LEN];
+  uint8_t aad[16 + PUB_LEN];
+  size_t aadLabel = strlen(LABEL_WKEY_AAD);
+  memcpy(aad, LABEL_WKEY_AAD, aadLabel);
+  memcpy(aad + aadLabel, walletPub_, PUB_LEN);
+  bool ok = wrapKeyFor(unwrap, wrapKey) &&
+            p_.aesGcm(false, wrapKey, wrapped_, aad, aadLabel + PUB_LEN, wrapped_ + GCM_NONCE_LEN,
+                      KEY_LEN + GCM_TAG_LEN, key);
+  secureZero(wrapKey, sizeof(wrapKey));
   return ok;
 }
 
-bool Device::secretMask(const uint8_t nonce[NONCE_LEN], uint8_t out[32]) {
-  return computeProof(LABEL_XPORT, nonce, out);
-}
-
 // ---------------------------------------------------------------- replies --
+
+void Device::emit(const char* json) {
+  if (!session_ || !replySealed_) {
+    p_.sendLine(json);
+    return;
+  }
+  size_t len = strlen(json);
+  static uint8_t ct[MAX_OUT];
+  static char line[MAX_OUT * 2 + 48];
+  if (len + GCM_TAG_LEN > sizeof(ct)) {
+    p_.sendLine("{\"ok\":false,\"err\":\"fault\"}");
+    return;
+  }
+  uint8_t nonce[GCM_NONCE_LEN];
+  msgNonce(DIR_DP, txSeq_, nonce);
+  if (!p_.aesGcm(true, keyDp_, nonce, reinterpret_cast<const uint8_t*>(LABEL_MSG_AAD),
+                 strlen(LABEL_MSG_AAD), reinterpret_cast<const uint8_t*>(json), len, ct)) {
+    p_.sendLine("{\"ok\":false,\"err\":\"crypto_error\"}");
+    return;
+  }
+  int n = snprintf(line, sizeof(line), "{\"s\":%lu,\"c\":\"", static_cast<unsigned long>(txSeq_));
+  hexEncode(ct, len + GCM_TAG_LEN, line + n);
+  size_t end = n + 2 * (len + GCM_TAG_LEN);
+  line[end] = '"';
+  line[end + 1] = '}';
+  line[end + 2] = 0;
+  txSeq_++;
+  p_.sendLine(line);
+  secureZero(ct, sizeof(ct));
+}
 
 void Device::sendOk(int32_t id) {
   JsonDocument doc;
   if (id >= 0) doc["id"] = id;
   doc["ok"] = true;
-  char out[MAX_OUT];
+  char out[96];
   serializeJson(doc, out, sizeof(out));
-  p_.sendLine(out);
+  emit(out);
 }
 
 void Device::sendPendingButton(int32_t id) {
@@ -475,9 +797,9 @@ void Device::sendPendingButton(int32_t id) {
   doc["ok"] = true;
   doc["pending"] = "button";
   doc["timeoutMs"] = cfg_.buttonTimeoutMs;
-  char out[MAX_OUT];
+  char out[128];
   serializeJson(doc, out, sizeof(out));
-  p_.sendLine(out);
+  emit(out);
 }
 
 void Device::sendError(int32_t id, const char* code, uint32_t retryMs) {
@@ -490,9 +812,14 @@ void Device::sendError(int32_t id, const char* code, uint32_t retryMs) {
     doc["failures"] = failures_;
     doc["maxFailures"] = cfg_.maxFailures;
   }
-  char out[MAX_OUT];
+  char out[192];
   serializeJson(doc, out, sizeof(out));
-  p_.sendLine(out);
+  // Session failures are reported in clear: the phone can no longer decrypt.
+  if (strcmp(code, "bad_session") == 0 || strcmp(code, "need_session") == 0) {
+    p_.sendLine(out);
+    return;
+  }
+  emit(out);
 }
 
 }  // namespace ck

@@ -5,6 +5,7 @@
 //
 // Usage: ck_sim [--state FILE] [--auto-button MS] [--no-button]
 //               [--button-timeout MS] [--challenge-ttl MS] [--max-failures N]
+//               [--fast-lockout]   (lockout delays divided by 10, for tests)
 //
 // Lines on stdin that start with '!' control the simulator instead:
 //   !button      press the confirmation button
@@ -31,15 +32,16 @@
 
 #include "ck_core.h"
 
-#ifdef _WIN32
+#ifndef _WIN32
+#error "ck_sim uses Windows CNG (bcrypt) for its crypto; build it on Windows"
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
-#else
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
-#include <openssl/rand.h>
+
+#ifndef STATUS_AUTH_TAG_MISMATCH
+#define STATUS_AUTH_TAG_MISMATCH ((NTSTATUS)0xC000A002L)
 #endif
 
 namespace {
@@ -53,25 +55,116 @@ class HostPlatform : public ck::Platform {
   void reboot() { boot_ = Clock::now(); }
 
   void randomBytes(uint8_t* out, size_t len) override {
-#ifdef _WIN32
     BCryptGenRandom(nullptr, out, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-#else
-    RAND_bytes(out, static_cast<int>(len));
-#endif
   }
 
   bool hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* msg, size_t msgLen,
                   uint8_t out[32]) override {
-#ifdef _WIN32
     NTSTATUS st = BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, const_cast<PUCHAR>(key),
                              static_cast<ULONG>(keyLen), const_cast<PUCHAR>(msg),
                              static_cast<ULONG>(msgLen), out, 32);
     return BCRYPT_SUCCESS(st);
-#else
-    unsigned int outLen = 32;
-    return HMAC(EVP_sha256(), key, static_cast<int>(keyLen), msg, msgLen, out, &outLen) !=
-           nullptr;
-#endif
+  }
+
+  // --- P-256 ECDH -----------------------------------------------------------
+  bool p256Generate(uint8_t priv[32], uint8_t pub[65]) override {
+    BCRYPT_KEY_HANDLE key = nullptr;
+    uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + 96];
+    ULONG cb = 0;
+    bool ok = BCRYPT_SUCCESS(BCryptGenerateKeyPair(ecdhAlg(), &key, 256, 0)) &&
+              BCRYPT_SUCCESS(BCryptFinalizeKeyPair(key, 0)) &&
+              BCRYPT_SUCCESS(BCryptExportKey(key, nullptr, BCRYPT_ECCPRIVATE_BLOB, blob,
+                                             sizeof(blob), &cb, 0)) &&
+              cb == sizeof(blob);
+    if (key) BCryptDestroyKey(key);
+    if (!ok) return false;
+    const uint8_t* xyd = blob + sizeof(BCRYPT_ECCKEY_BLOB);
+    pub[0] = 0x04;
+    memcpy(pub + 1, xyd, 64);
+    memcpy(priv, xyd + 64, 32);
+    ck::secureZero(blob, sizeof(blob));
+    return true;
+  }
+
+  bool p256Ecdh(const uint8_t priv[32], const uint8_t ownPub[65], const uint8_t peerPub[65],
+                uint8_t out[32]) override {
+    if (ownPub[0] != 0x04 || peerPub[0] != 0x04) return false;
+    BCRYPT_KEY_HANDLE mine = importEcc(ecdhAlg(), BCRYPT_ECDH_PRIVATE_P256_MAGIC, ownPub, priv);
+    BCRYPT_KEY_HANDLE peer = importEcc(ecdhAlg(), BCRYPT_ECDH_PUBLIC_P256_MAGIC, peerPub, nullptr);
+    BCRYPT_SECRET_HANDLE secret = nullptr;
+    uint8_t raw[32];
+    ULONG cb = 0;
+    bool ok = mine && peer && BCRYPT_SUCCESS(BCryptSecretAgreement(mine, peer, &secret, 0)) &&
+              BCRYPT_SUCCESS(BCryptDeriveKey(secret, BCRYPT_KDF_RAW_SECRET, nullptr, raw,
+                                             sizeof(raw), &cb, 0)) &&
+              cb == 32;
+    if (secret) BCryptDestroySecret(secret);
+    if (mine) BCryptDestroyKey(mine);
+    if (peer) BCryptDestroyKey(peer);
+    if (ok) {
+      for (int i = 0; i < 32; i++) out[i] = raw[31 - i];  // CNG returns little-endian
+    }
+    ck::secureZero(raw, sizeof(raw));
+    return ok;
+  }
+
+  // --- AES-256-GCM ------------------------------------------------------------
+  bool aesGcm(bool encrypt, const uint8_t key[32], const uint8_t nonce[12], const uint8_t* aad,
+              size_t aadLen, const uint8_t* in, size_t inLen, uint8_t* out) override {
+    if (!encrypt && inLen < 16) return false;
+    size_t dataLen = encrypt ? inLen : inLen - 16;
+    BCRYPT_KEY_HANDLE k = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptGenerateSymmetricKey(aesAlg(), &k, nullptr, 0,
+                                                    const_cast<PUCHAR>(key), 32, 0))) {
+      return false;
+    }
+    uint8_t tag[16];
+    if (!encrypt) memcpy(tag, in + dataLen, 16);
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = const_cast<PUCHAR>(nonce);
+    info.cbNonce = 12;
+    info.pbAuthData = const_cast<PUCHAR>(aad);
+    info.cbAuthData = static_cast<ULONG>(aadLen);
+    info.pbTag = tag;
+    info.cbTag = 16;
+    ULONG cb = 0;
+    NTSTATUS st;
+    if (encrypt) {
+      st = BCryptEncrypt(k, const_cast<PUCHAR>(in), static_cast<ULONG>(dataLen), &info, nullptr, 0,
+                         out, static_cast<ULONG>(dataLen), &cb, 0);
+      if (BCRYPT_SUCCESS(st)) memcpy(out + dataLen, tag, 16);
+    } else {
+      st = BCryptDecrypt(k, const_cast<PUCHAR>(in), static_cast<ULONG>(dataLen), &info, nullptr, 0,
+                         out, static_cast<ULONG>(dataLen), &cb, 0);
+    }
+    BCryptDestroyKey(k);
+    return BCRYPT_SUCCESS(st) && cb == dataLen;
+  }
+
+  // --- secp256k1 ECDSA (Ethereum) --------------------------------------------
+  bool k1Check(const uint8_t priv[32], const uint8_t pub[65]) override {
+    // Sign a random hash with d and verify it with (X, Y): only succeeds if
+    // the public key really belongs to the private key.
+    uint8_t hash[32], sig[64];
+    randomBytes(hash, sizeof(hash));
+    if (!k1Sign(priv, pub, hash, sig)) return false;
+    BCRYPT_KEY_HANDLE pk = importEcc(k1Alg(), BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC, pub, nullptr);
+    if (!pk) return false;
+    NTSTATUS st = BCryptVerifySignature(pk, nullptr, hash, 32, sig, 64, 0);
+    BCryptDestroyKey(pk);
+    return BCRYPT_SUCCESS(st);
+  }
+
+  bool k1Sign(const uint8_t priv[32], const uint8_t pub[65], const uint8_t hash[32],
+              uint8_t sig[64]) override {
+    if (pub[0] != 0x04) return false;
+    BCRYPT_KEY_HANDLE k = importEcc(k1Alg(), BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC, pub, priv);
+    if (!k) return false;
+    ULONG cb = 0;
+    NTSTATUS st = BCryptSignHash(k, nullptr, const_cast<PUCHAR>(hash), 32, sig, 64, &cb, 0);
+    BCryptDestroyKey(k);
+    return BCRYPT_SUCCESS(st) && cb == 64;
   }
 
   uint32_t nowMs() override {
@@ -106,6 +199,58 @@ class HostPlatform : public ck::Platform {
   }
 
  private:
+  static BCRYPT_ALG_HANDLE open(LPCWSTR id) {
+    BCRYPT_ALG_HANDLE h = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&h, id, nullptr, 0))) return nullptr;
+    return h;
+  }
+  static BCRYPT_ALG_HANDLE ecdhAlg() {
+    static BCRYPT_ALG_HANDLE h = open(BCRYPT_ECDH_P256_ALGORITHM);
+    return h;
+  }
+  static BCRYPT_ALG_HANDLE aesAlg() {
+    static BCRYPT_ALG_HANDLE h = [] {
+      BCRYPT_ALG_HANDLE a = open(BCRYPT_AES_ALGORITHM);
+      if (a) {
+        BCryptSetProperty(a, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_GCM,
+                          sizeof(BCRYPT_CHAIN_MODE_GCM), 0);
+      }
+      return a;
+    }();
+    return h;
+  }
+  static BCRYPT_ALG_HANDLE k1Alg() {
+    static BCRYPT_ALG_HANDLE h = [] {
+      BCRYPT_ALG_HANDLE a = open(BCRYPT_ECDSA_ALGORITHM);
+      if (a && !BCRYPT_SUCCESS(BCryptSetProperty(a, BCRYPT_ECC_CURVE_NAME,
+                                                 (PUCHAR)BCRYPT_ECC_CURVE_SECP256K1,
+                                                 sizeof(BCRYPT_ECC_CURVE_SECP256K1), 0))) {
+        fprintf(stderr, "ck_sim: this Windows has no secp256k1 support\n");
+      }
+      return a;
+    }();
+    return h;
+  }
+  // Imports a 256-bit EC key from an uncompressed point (+ optional scalar).
+  static BCRYPT_KEY_HANDLE importEcc(BCRYPT_ALG_HANDLE alg, ULONG magic, const uint8_t pub[65],
+                                     const uint8_t* priv) {
+    uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + 96];
+    auto* hdr = reinterpret_cast<BCRYPT_ECCKEY_BLOB*>(blob);
+    hdr->dwMagic = magic;
+    hdr->cbKey = 32;
+    memcpy(blob + sizeof(BCRYPT_ECCKEY_BLOB), pub + 1, 64);
+    ULONG len = sizeof(BCRYPT_ECCKEY_BLOB) + 64;
+    if (priv) {
+      memcpy(blob + len, priv, 32);
+      len += 32;
+    }
+    BCRYPT_KEY_HANDLE k = nullptr;
+    NTSTATUS st = BCryptImportKeyPair(alg, nullptr, priv ? BCRYPT_ECCPRIVATE_BLOB : BCRYPT_ECCPUBLIC_BLOB,
+                                      &k, blob, len, 0);
+    ck::secureZero(blob, sizeof(blob));
+    return BCRYPT_SUCCESS(st) ? k : nullptr;
+  }
+
   void load() {
     if (statePath_.empty()) return;
     std::ifstream in(statePath_);
@@ -156,6 +301,8 @@ bool parseArgs(int argc, char** argv, Options& o) {
       o.config.challengeTtlMs = static_cast<uint32_t>(v);
     } else if (a == "--max-failures" && next(v)) {
       o.config.maxFailures = static_cast<uint32_t>(v);
+    } else if (a == "--fast-lockout") {
+      o.config.fastLockout = true;
     } else {
       fprintf(stderr, "unknown or incomplete argument: %s\n", a.c_str());
       return false;
@@ -207,7 +354,10 @@ int main(int argc, char** argv) {
       } else if (line == "!button") {
         device->onButtonPress();
       } else if (line == "!hold") {
+        // Like the ESP32: reset, then drop the link (ends the session).
         device->factoryReset();
+        device->onDisconnect();
+        device->onConnect();
         fprintf(stderr, "ck_sim: factory reset by button hold\n");
       } else if (line == "!disconnect") {
         device->onDisconnect();

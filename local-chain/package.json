@@ -5,12 +5,15 @@
   "type": "module",
   "scripts": {
     "chain": "ganache --wallet.deterministic --chain.chainId 1337 --server.host 0.0.0.0 --server.port 8545",
-    "fund": "node scripts/fund-address.js"
+    "fund": "node scripts/fund-address.js",
+    "compile-token": "node scripts/compile-token.js",
+    "token": "node scripts/deploy-token.js"
   },
   "dependencies": {
     "ethers": "^6.13.2"
   },
   "devDependencies": {
-    "ganache": "7.9.2"
+    "ganache": "7.9.2",
+    "solc": "^0.8.26"
   }
 }

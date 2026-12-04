@@ -1,6 +1,8 @@
 // First-run setup: connect the CheeseKeeper, create or restore the wallet,
-// back up the recovery phrase, choose a password and pair the device.
+// back up the recovery phrase, choose a password and move the key into the
+// device. Afterwards the phone keeps only public data.
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -18,6 +20,14 @@ enum _Step { intro, device, source, backup, confirm, password, pairing }
 
 enum _Source { create, restore, importKey }
 
+/// The wallet key while setup runs. Wiped when setup ends.
+class _Secret {
+  _Secret(this.privateKey, {required this.hasMnemonic});
+  final Uint8List privateKey;
+  final bool hasMnemonic;
+  void dispose() => wipe(privateKey);
+}
+
 class SetupFlow extends StatefulWidget {
   const SetupFlow({super.key});
 
@@ -29,12 +39,12 @@ class _SetupFlowState extends State<SetupFlow> {
   _Step _step = _Step.intro;
   _Source _source = _Source.create;
   String? _mnemonic;
-  WalletSecrets? _secrets;
+  _Secret? _secret;
   String? _password;
 
   @override
   void dispose() {
-    _secrets?.dispose();
+    _secret?.dispose();
     super.dispose();
   }
 
@@ -58,9 +68,9 @@ class _SetupFlowState extends State<SetupFlow> {
     }
   }
 
-  void _onSecrets(_Source source, WalletSecrets secrets, String? mnemonic) {
-    _secrets?.dispose();
-    _secrets = secrets;
+  void _onSecrets(_Source source, _Secret secret, String? mnemonic) {
+    _secret?.dispose();
+    _secret = secret;
     _source = source;
     _mnemonic = mnemonic;
     _go(source == _Source.create ? _Step.backup : _Step.password);
@@ -114,7 +124,7 @@ class _SetupFlowState extends State<SetupFlow> {
         });
       case _Step.pairing:
         return _PairingStep(
-          secrets: _secrets!,
+          secret: _secret!,
           password: _password!,
           onRetry: () => _go(_Step.password),
           onRestart: () => _go(_Step.device),
@@ -169,16 +179,19 @@ class _IntroStep extends StatelessWidget {
           subtitle: Text(body),
           contentPadding: EdgeInsets.zero,
         );
+    final loadError = context.watch<WalletSession>().loadError;
     return _StepScaffold(
-      title: 'Two keys to your wallet',
-      subtitle: 'CheeseKeeper splits access to your crypto between this phone and a '
-          'small ESP32 hardware key. Neither one can spend your funds alone.',
+      title: 'A hardware key for your crypto',
+      subtitle: 'Your private key lives inside a small ESP32 device, the CheeseKeeper. '
+          'It signs each payment only after your password and a press of its button. '
+          'This phone never stores the key.',
       actions: [ElevatedButton(onPressed: onNext, child: const Text('Get started'))],
       children: [
-        point(Icons.phone_android, 'Your phone', 'Stores the wallet, encrypted. Useless if stolen.'),
-        point(Icons.memory, 'Your CheeseKeeper', 'Holds a secret it only releases when you press its button.'),
-        point(Icons.password, 'Your password', 'Checked by the device; 10 wrong tries erase it.'),
-        point(Icons.list_alt, 'Recovery phrase', '12 words that restore everything if both are lost.'),
+        if (loadError != null) ...[MessageBanner(loadError), const SizedBox(height: 12)],
+        point(Icons.memory, 'Your CheeseKeeper', 'Keeps the key encrypted and signs on the device.'),
+        point(Icons.phone_android, 'Your phone', 'Builds payments and talks to the blockchain. Holds no key.'),
+        point(Icons.password, 'Your password', 'Needed for every payment. 10 wrong tries erase the device.'),
+        point(Icons.list_alt, 'Recovery phrase', '12 words that restore the wallet if the device is lost.'),
       ],
     );
   }
@@ -219,10 +232,15 @@ class _DeviceStepState extends State<_DeviceStep> {
     if (mounted) setState(() => _busy = false);
   }
 
+  /// After a factory reset the device has a new identity key, so the
+  /// encrypted session is opened again.
   Future<void> _recheck() async {
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     try {
-      await context.read<DeviceManager>().refreshInfo();
+      await context.read<DeviceManager>().rehandshake();
     } catch (e) {
       _error = e.toString();
     }
@@ -237,7 +255,7 @@ class _DeviceStepState extends State<_DeviceStep> {
     return _StepScaffold(
       title: 'Connect your CheeseKeeper',
       subtitle: 'Power the ESP32 (USB or battery). Its LED blinks briefly every 2 seconds '
-          'while it waits for the phone.',
+          'while it waits for the phone. The connection is end-to-end encrypted.',
       actions: [
         if (ready)
           ElevatedButton(onPressed: widget.onNext, child: const Text('Continue'))
@@ -255,11 +273,22 @@ class _DeviceStepState extends State<_DeviceStep> {
         if (dm.isConnected && info != null) ...[
           Card(
             child: ListTile(
-              leading: const Icon(Icons.check_circle, color: Colors.greenAccent),
+              leading: const Icon(Icons.verified_user, color: Colors.greenAccent),
               title: Text(dm.deviceName ?? 'CheeseKeeper'),
-              subtitle: Text('Firmware ${info.firmware} · ${info.provisioned ? 'already paired' : 'ready to pair'}'),
+              subtitle: Text('Firmware ${info.firmware} · ${info.provisioned ? 'already paired' : 'ready to pair'}'
+                  '${dm.hello != null ? '\nDevice fingerprint ${dm.hello!.fingerprint}' : ''}'),
+              isThreeLine: dm.hello != null,
             ),
           ),
+          if (dm.hello != null && !dm.isSimulator && !info.provisioned)
+            const Padding(
+              padding: EdgeInsets.only(top: 4, bottom: 4),
+              child: Text(
+                'Optional check: with the device on USB, its serial console (115200 baud) prints '
+                'the same fingerprint at start-up. A match proves you are talking to your own device.',
+                style: TextStyle(fontSize: 12),
+              ),
+            ),
           if (dm.isSimulator)
             const Padding(
               padding: EdgeInsets.only(top: 8),
@@ -277,10 +306,12 @@ class _DeviceStepState extends State<_DeviceStep> {
             OutlinedButton(onPressed: _busy ? null : _recheck, child: const Text('I reset it - check again')),
             if (dm.isSimulator)
               TextButton(
-                onPressed: () async {
-                  await dm.simulator!.factoryReset();
-                  await _recheck();
-                },
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        await dm.simulator!.factoryReset();
+                        await _recheck();
+                      },
                 child: const Text('Factory-reset the simulator'),
               ),
           ],
@@ -296,7 +327,7 @@ class _DeviceStepState extends State<_DeviceStep> {
 
 class _SourceStep extends StatefulWidget {
   const _SourceStep({required this.onDone});
-  final void Function(_Source, WalletSecrets, String?) onDone;
+  final void Function(_Source, _Secret, String?) onDone;
 
   @override
   State<_SourceStep> createState() => _SourceStepState();
@@ -319,17 +350,18 @@ class _SourceStepState extends State<_SourceStep> {
       switch (_choice) {
         case _Source.create:
           final m = HdWallet.generateMnemonic();
-          widget.onDone(_choice, WalletSecrets(privateKey: HdWallet.privateKeyFromMnemonic(m), mnemonic: m), m);
+          widget.onDone(_choice, _Secret(HdWallet.privateKeyFromMnemonic(m), hasMnemonic: true), m);
         case _Source.restore:
           final m = HdWallet.normalize(_input.text);
           if (!HdWallet.isValidMnemonic(m)) {
             setState(() => _error = 'That is not a valid 12/24-word recovery phrase. Check spelling and order.');
             return;
           }
-          widget.onDone(_choice, WalletSecrets(privateKey: HdWallet.privateKeyFromMnemonic(m), mnemonic: m), m);
+          widget.onDone(_choice, _Secret(HdWallet.privateKeyFromMnemonic(m), hasMnemonic: true), m);
         case _Source.importKey:
           final pk = HdWallet.privateKeyFromHex(_input.text);
-          widget.onDone(_choice, WalletSecrets(privateKey: pk), null);
+          _input.clear();
+          widget.onDone(_choice, _Secret(pk, hasMnemonic: false), null);
       }
     } on ArgumentError catch (e) {
       setState(() => _error = e.message.toString());
@@ -401,8 +433,8 @@ class _BackupStepState extends State<_BackupStep> {
     final words = widget.mnemonic.split(' ');
     return _StepScaffold(
       title: 'Write down your recovery phrase',
-      subtitle: 'On paper, in this order. Anyone with these words can take your funds; '
-          'without them a lost phone + lost device means lost funds.',
+      subtitle: 'On paper, in this order, kept offline. Anyone with these words can take '
+          'your funds. Without them, losing or resetting your CheeseKeeper means losing your funds.',
       actions: [
         CheckboxListTile(
           value: _confirmed,
@@ -525,10 +557,10 @@ class _PasswordStepState extends State<_PasswordStep> {
   @override
   Widget build(BuildContext context) => _StepScaffold(
         title: 'Choose a password',
-        subtitle: 'You will type it to log in and to approve each payment. It is checked by '
-            'the CheeseKeeper itself; it cannot be recovered, but your recovery phrase can '
-            'restore the wallet.',
-        actions: [ElevatedButton(onPressed: _submit, child: const Text('Pair device'))],
+        subtitle: 'You type it to unlock the app and to approve each payment. The '
+            'CheeseKeeper checks it and needs it to decrypt your key, so a stolen device is '
+            'useless without it. It cannot be recovered; your recovery phrase can restore the wallet.',
+        actions: [ElevatedButton(onPressed: _submit, child: const Text('Move key into device'))],
         children: [
           TextField(
             controller: _pw,
@@ -549,7 +581,8 @@ class _PasswordStepState extends State<_PasswordStep> {
             onSubmitted: (_) => _submit(),
           ),
           const SizedBox(height: 8),
-          const Text('At least 8 characters with letters and numbers.'),
+          const Text('At least 8 characters with letters and numbers. A long passphrase is best: '
+              'someone who copies the phone\'s data could try passwords offline.'),
           if (_error != null) ...[const SizedBox(height: 12), MessageBanner(_error!)],
         ],
       );
@@ -559,13 +592,13 @@ class _PasswordStepState extends State<_PasswordStep> {
 
 class _PairingStep extends StatefulWidget {
   const _PairingStep({
-    required this.secrets,
+    required this.secret,
     required this.password,
     required this.onRetry,
     required this.onRestart,
   });
 
-  final WalletSecrets secrets;
+  final _Secret secret;
   final String password;
   final VoidCallback onRetry;
   final VoidCallback onRestart;
@@ -588,13 +621,15 @@ class _PairingStepState extends State<_PairingStep> {
   Future<void> _pair() async {
     final dm = context.read<DeviceManager>();
     final session = context.read<WalletSession>();
-    final prompt = ButtonPrompt(context, action: 'pair it with this wallet', onCancel: () => dm.client.cancel());
+    final prompt = ButtonPrompt(context, action: 'store your wallet key', onCancel: () => dm.client.cancel());
     setState(() => _error = null);
     try {
-      final vault = await WalletService.createWallet(
+      final record = await WalletService.createWallet(
         client: dm.client,
         password: widget.password,
-        secrets: widget.secrets,
+        // createWallet wipes what it is given; keep the original for a retry.
+        privateKey: Uint8List.fromList(widget.secret.privateKey),
+        hasMnemonic: widget.secret.hasMnemonic,
         deviceId: dm.deviceId!,
         deviceName: dm.deviceName,
         onProgress: (p) {
@@ -606,7 +641,7 @@ class _PairingStepState extends State<_PairingStep> {
         },
       );
       prompt.close();
-      session.setWallet(vault);
+      session.setWallet(record);
       if (mounted) setState(() => _done = true);
     } on CkDeviceException catch (e) {
       prompt.close();
@@ -623,7 +658,7 @@ class _PairingStepState extends State<_PairingStep> {
     if (_done) {
       return _StepScaffold(
         title: 'You are all set',
-        subtitle: 'Your wallet is paired with your CheeseKeeper.',
+        subtitle: 'Your key is now inside your CheeseKeeper and was erased from this phone.',
         actions: [
           ElevatedButton(
             onPressed: () => Navigator.of(context).pushNamedAndRemoveUntil('/main', (_) => false),
@@ -638,9 +673,19 @@ class _PairingStepState extends State<_PairingStep> {
               subtitle: SelectableText(session.address ?? '', style: const TextStyle(fontFamily: 'monospace')),
             ),
           ),
+          if (session.record != null)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.fingerprint),
+                title: const Text('Device fingerprint'),
+                subtitle: Text(session.record!.deviceFingerprint, style: const TextStyle(fontFamily: 'monospace')),
+              ),
+            ),
+          const SizedBox(height: 8),
           const MessageBanner(
-              'From now on, sending funds needs this phone, your password and a press '
-              'of the button on your CheeseKeeper.',
+              'From now on every payment needs your password and a press of the button on '
+              'your CheeseKeeper. The app will only talk to this device (it checks the '
+              'fingerprint on every connection).',
               isError: false),
         ],
       );

@@ -7,8 +7,9 @@ import '../../core/services/wallet_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../../widgets/device_widgets.dart';
 
-/// Login needs the paired CheeseKeeper nearby: the device itself checks the
-/// password (challenge/response), so a stolen phone cannot even log in.
+/// Unlocking needs the paired CheeseKeeper nearby: the device checks the
+/// password (challenge/response inside the encrypted session), so a stolen
+/// phone cannot even open the wallet.
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
 
@@ -21,6 +22,7 @@ class _LoginPageState extends State<LoginPage> {
   String? _error;
   String? _status;
   bool _busy = false;
+  bool _obscure = true;
 
   @override
   void dispose() {
@@ -31,8 +33,8 @@ class _LoginPageState extends State<LoginPage> {
   Future<void> _login() async {
     final session = context.read<WalletSession>();
     final dm = context.read<DeviceManager>();
-    final vault = session.vault;
-    if (vault == null) return;
+    final record = session.record;
+    if (record == null) return;
     if (_password.text.isEmpty) {
       setState(() => _error = 'Enter your password.');
       return;
@@ -40,18 +42,14 @@ class _LoginPageState extends State<LoginPage> {
     setState(() {
       _busy = true;
       _error = null;
-      _status = 'Connecting to ${vault.deviceName ?? 'your CheeseKeeper'}…';
+      _status = 'Connecting to ${record.deviceName ?? 'your CheeseKeeper'}…';
     });
     try {
-      if (!dm.isConnected || dm.deviceId != vault.deviceId) {
-        await dm.connectSaved(vault.deviceId!);
-      }
-      final info = await dm.refreshInfo();
-      if (!info.provisioned) {
-        throw CkDeviceException('not_provisioned');
-      }
-      setState(() => _status = 'Checking password on the device…');
-      await WalletService.login(client: dm.client, vault: vault, password: _password.text);
+      final info = await dm.connectSaved(record.deviceId, record.deviceIdentity);
+      if (!info.provisioned) throw CkDeviceException('not_provisioned');
+      if (info.lockedMs > 0) throw CkDeviceException('locked', retryMs: info.lockedMs);
+      setState(() => _status = 'Checking your password on the device…');
+      await WalletService.login(client: dm.client, record: record, password: _password.text);
       _password.clear();
       session.markLoggedIn();
       if (!mounted) return;
@@ -78,9 +76,9 @@ class _LoginPageState extends State<LoginPage> {
       builder: (ctx) => AlertDialog(
         title: const Text('Set up again?'),
         content: const Text(
-            'This removes the wallet from this phone. You will need your recovery phrase '
-            'to restore it, and your CheeseKeeper must be factory-reset (hold BOOT for 10 s) '
-            'before pairing again.'),
+            'This removes the wallet from this phone. To use it again you need your recovery '
+            'phrase, and your CheeseKeeper must be factory-reset (hold BOOT for 10 s) before '
+            'it can be paired again. Your funds stay on the blockchain.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Remove wallet')),
@@ -96,11 +94,11 @@ class _LoginPageState extends State<LoginPage> {
   @override
   Widget build(BuildContext context) {
     final session = context.watch<WalletSession>();
-    final vault = session.vault;
+    final record = session.record;
     final theme = Theme.of(context);
-    final addr = vault?.address ?? '';
+    final addr = record?.address ?? '';
     return Scaffold(
-      appBar: AppBar(title: const Text('Unlock'), actions: const [
+      appBar: AppBar(title: const Text('CheeseKeeper'), actions: const [
         Padding(padding: EdgeInsets.only(right: 16), child: DeviceStatusChip()),
       ]),
       body: SafeArea(
@@ -110,24 +108,38 @@ class _LoginPageState extends State<LoginPage> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 420),
               child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                Icon(Icons.lock_outline, size: 64, color: theme.colorScheme.primary),
-                const SizedBox(height: 16),
+                Container(
+                  width: 88,
+                  height: 88,
+                  alignment: Alignment.center,
+                  margin: const EdgeInsets.only(bottom: 16),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: theme.colorScheme.primary.withValues(alpha: 0.12),
+                    border: Border.all(color: theme.colorScheme.primary.withValues(alpha: 0.4)),
+                  ),
+                  child: Icon(Icons.lock_outline, size: 40, color: theme.colorScheme.primary),
+                ),
                 Text('Welcome back', textAlign: TextAlign.center, style: theme.textTheme.displayMedium),
                 const SizedBox(height: 8),
-                Text(
-                  addr.length > 12 ? '${addr.substring(0, 8)}…${addr.substring(addr.length - 6)}' : addr,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontFamily: 'monospace'),
-                ),
-                const SizedBox(height: 8),
-                Text('Keep ${vault?.deviceName ?? 'your CheeseKeeper'} powered and nearby.',
+                Text(shortAddress(addr, head: 8, tail: 6),
+                    textAlign: TextAlign.center, style: const TextStyle(fontFamily: 'monospace')),
+                const SizedBox(height: 4),
+                Text('Keep ${record?.deviceName ?? 'your CheeseKeeper'} powered and nearby.',
                     textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
                 const SizedBox(height: 24),
                 TextField(
                   controller: _password,
-                  obscureText: true,
+                  obscureText: _obscure,
                   enabled: !_busy,
-                  decoration: const InputDecoration(labelText: 'Password'),
+                  autofocus: true,
+                  decoration: InputDecoration(
+                    labelText: 'Password',
+                    suffixIcon: IconButton(
+                      icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off),
+                      onPressed: () => setState(() => _obscure = !_obscure),
+                    ),
+                  ),
                   onSubmitted: (_) => _login(),
                 ),
                 const SizedBox(height: 16),
@@ -145,7 +157,7 @@ class _LoginPageState extends State<LoginPage> {
                 const SizedBox(height: 24),
                 TextButton(
                   onPressed: _busy ? null : _startOver,
-                  child: const Text('Lost your device or password? Restore with recovery phrase'),
+                  child: const Text('Lost your device or password? Set up again'),
                 ),
               ]),
             ),

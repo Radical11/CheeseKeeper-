@@ -5,20 +5,33 @@
 // (firmware/host/ck_sim.cpp), where it is exercised by the app's test-suite.
 //
 // Wire protocol: newline-delimited JSON objects. See docs/PROTOCOL.md.
+//
+// Protocol 2 in one paragraph: the phone opens an encrypted session with
+// `hello` (ephemeral ECDH P-256, authenticated by the device's long-term
+// identity key, which the phone pins at pairing). Inside the session the
+// phone provisions the wallet key once; from then on the key never leaves
+// the device. Each payment is a `sign` request carrying a password proof and
+// the transaction hash; the device signs (secp256k1) only after the BOOT
+// button is pressed.
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define CK_FW_VERSION "1.0.0"
-#define CK_PROTO_VERSION 1
+#define CK_FW_VERSION "2.0.0"
+#define CK_PROTO_VERSION 2
 
 namespace ck {
 
-constexpr size_t KEY_LEN = 32;     // authKey (A) and device secret (S)
-constexpr size_t NONCE_LEN = 16;   // challenge nonce
-constexpr size_t MAX_LINE = 512;   // longest accepted request line
-constexpr size_t MAX_OUT = 256;    // longest response line
+constexpr size_t KEY_LEN = 32;        // auth key A, unwrap key U, secret S, wallet key
+constexpr size_t NONCE_LEN = 16;      // challenge nonce
+constexpr size_t PUB_LEN = 65;        // uncompressed EC point 04||X||Y
+constexpr size_t GCM_NONCE_LEN = 12;
+constexpr size_t GCM_TAG_LEN = 16;
+constexpr size_t WRAPPED_LEN = GCM_NONCE_LEN + KEY_LEN + GCM_TAG_LEN;  // stored wallet key
+constexpr size_t MAX_LINE = 1536;     // longest accepted request line (sealed provision ~0.9 KB)
+constexpr size_t MAX_PLAIN = 640;     // longest decrypted request
+constexpr size_t MAX_OUT = 1024;      // longest response line (after sealing)
 
 // What the status LED should be showing. The platform turns this into a
 // blink pattern.
@@ -39,6 +52,28 @@ class Platform {
   // HMAC-SHA256. Returns false on internal error.
   virtual bool hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* msg,
                           size_t msgLen, uint8_t out[32]) = 0;
+
+  // ECDH on NIST P-256 (session key agreement). Keys are a 32-byte private
+  // scalar plus its uncompressed public point. p256Ecdh must reject a peer
+  // point that is not on the curve and returns the 32-byte x-coordinate.
+  virtual bool p256Generate(uint8_t priv[KEY_LEN], uint8_t pub[PUB_LEN]) = 0;
+  virtual bool p256Ecdh(const uint8_t priv[KEY_LEN], const uint8_t ownPub[PUB_LEN],
+                        const uint8_t peerPub[PUB_LEN], uint8_t out[KEY_LEN]) = 0;
+
+  // AES-256-GCM with a 12-byte nonce and 16-byte tag.
+  // encrypt: out = ciphertext || tag  (inLen + 16 bytes)
+  // decrypt: in  = ciphertext || tag, out = plaintext (inLen - 16 bytes);
+  //          returns false if the tag does not verify.
+  virtual bool aesGcm(bool encrypt, const uint8_t key[KEY_LEN], const uint8_t nonce[GCM_NONCE_LEN],
+                      const uint8_t* aad, size_t aadLen, const uint8_t* in, size_t inLen,
+                      uint8_t* out) = 0;
+
+  // secp256k1 (Ethereum). k1Check verifies that pub belongs to priv;
+  // k1Sign produces r||s (64 bytes, big-endian) over a 32-byte hash.
+  virtual bool k1Check(const uint8_t priv[KEY_LEN], const uint8_t pub[PUB_LEN]) = 0;
+  virtual bool k1Sign(const uint8_t priv[KEY_LEN], const uint8_t pub[PUB_LEN],
+                      const uint8_t hash[32], uint8_t sig[64]) = 0;
+
   // Monotonic milliseconds since boot (may wrap).
   virtual uint32_t nowMs() = 0;
   // Persistent storage of small fixed-size blobs. load() returns false when
@@ -51,25 +86,30 @@ class Platform {
 };
 
 struct Config {
-  bool requireButton = true;        // physical confirmation for secrets
+  bool requireButton = true;        // physical confirmation for sign/pair/wipe
   uint32_t buttonTimeoutMs = 30000; // how long to wait for the press
   uint32_t challengeTtlMs = 60000;  // a challenge nonce is valid this long
   uint32_t maxFailures = 10;        // wrong passwords before self-wipe
+  bool fastLockout = false;         // tests only: lockout delays divided by 10
 };
 
-// Lockout delay after `failures` consecutive wrong proofs.
-// 0,0,0 for the first three, then 1s, 2s, 4s ... capped at 5 minutes.
+// Lockout delay after `failures` consecutive wrong passwords:
+// none for the first two, then 5 s, 15 s, 30 s, 1 min, 5 min, 15 min, 1 h.
+// An attacker within radio range needs well over an hour to burn the ten
+// tries that erase the device; a user who mistypes twice never waits.
 uint32_t lockoutDelayMs(uint32_t failures);
 
-// Power-on self test of the crypto primitives (RFC 4231 HMAC vector and an
-// RNG sanity check). A device that fails it must not be used.
+// Power-on self test of the crypto primitives (RFC 4231 HMAC vector,
+// AES-GCM round trip + tamper check, ECDH agreement, RNG sanity). A device
+// that fails it must not be used.
 bool selfTest(Platform& p);
 
 class Device {
  public:
   Device(Platform& platform, const Config& config);
 
-  // Load persisted state and run the self-test. Returns false on fault.
+  // Load persisted state, create the identity key if needed and run the
+  // self-test. Returns false on fault.
   bool begin();
 
   // Feed one complete request line (without the trailing newline).
@@ -80,34 +120,53 @@ class Device {
   void onButtonPress();
   // Call regularly (every few ms) from the main loop.
   void tick();
-  // Erase all secrets. Used by the long-press reset and by `wipe`.
+  // Erase all secrets and rotate the identity key. Used by the long-press
+  // reset, by `wipe` and after too many wrong passwords.
   bool factoryReset();
 
   LedMode ledMode() const;
   bool provisioned() const { return provisioned_; }
   bool faulted() const { return faulted_; }
   bool connected() const { return connected_; }
+  bool sessionOpen() const { return session_; }
   uint32_t failures() const { return failures_; }
+  // Uncompressed P-256 identity public key (pinned by the phone).
+  const uint8_t* identityPub() const { return idPub_; }
 
  private:
-  enum class Pending : uint8_t { None, Provision, Unlock, Wipe };
+  enum class Pending : uint8_t { None, Provision, Sign, Wipe };
 
+  void dispatch(const char* line, size_t len, bool sealed);
+  void cmdHello(int32_t id, const char* epkHex);
   void cmdInfo(int32_t id);
-  void cmdProvision(int32_t id, const char* authHex);
+  void cmdProvision(int32_t id, const char* authHex, const char* unwrapHex, const char* keyHex,
+                    const char* pubHex);
   void cmdChallenge(int32_t id);
-  void cmdProof(int32_t id, const char* cmd, const char* proofHex);
+  void cmdVerify(int32_t id, const char* proofHex);
+  void cmdSign(int32_t id, const char* proofHex, const char* unwrapHex, const char* hashHex);
+  void cmdWipe(int32_t id, const char* proofHex);
   void cmdCancel(int32_t id);
+
+  // Common password-proof path. On success returns true (failure counter
+  // cleared); otherwise it has already replied.
+  bool checkProof(int32_t id, const char* label, const char* proofHex, const uint8_t* extra,
+                  size_t extraLen);
 
   void completePending();
   void clearPending();
   void clearChallenge();
+  void closeSession();
+  bool loadIdentity();
+  bool createIdentity();
 
   bool checkLockout(int32_t id);
   bool recordFailure();
   bool clearFailures();
-  bool computeProof(const char* label, const uint8_t nonce[NONCE_LEN], uint8_t out[32]);
-  bool secretMask(const uint8_t nonce[NONCE_LEN], uint8_t out[32]);
+  bool wrapKeyFor(const uint8_t unwrap[KEY_LEN], uint8_t out[KEY_LEN]);
+  bool unwrapWalletKey(const uint8_t unwrap[KEY_LEN], uint8_t key[KEY_LEN]);
 
+  // Replies. Once a session is open every reply is sealed.
+  void emit(const char* json);
   void sendOk(int32_t id);
   void sendPendingButton(int32_t id);
   void sendError(int32_t id, const char* code, uint32_t retryMs = 0);
@@ -120,9 +179,21 @@ class Device {
   bool provisioned_ = false;
   uint8_t authKey_[KEY_LEN] = {0};
   uint8_t secret_[KEY_LEN] = {0};
+  uint8_t wrapped_[WRAPPED_LEN] = {0};
+  uint8_t walletPub_[PUB_LEN] = {0};
   uint32_t failures_ = 0;
   uint32_t lockUntil_ = 0;
   bool locked_ = false;
+
+  uint8_t idPriv_[KEY_LEN] = {0};
+  uint8_t idPub_[PUB_LEN] = {0};
+
+  bool session_ = false;
+  bool replySealed_ = false;      // answer the current request inside the session
+  uint8_t keyPd_[KEY_LEN] = {0};  // phone -> device
+  uint8_t keyDp_[KEY_LEN] = {0};  // device -> phone
+  uint32_t rxSeq_ = 0;
+  uint32_t txSeq_ = 0;
 
   bool haveChallenge_ = false;
   uint8_t challenge_[NONCE_LEN] = {0};
@@ -131,8 +202,11 @@ class Device {
   Pending pending_ = Pending::None;
   int32_t pendingId_ = -1;
   uint32_t pendingSince_ = 0;
-  uint8_t pendingNonce_[NONCE_LEN] = {0};
   uint8_t pendingAuth_[KEY_LEN] = {0};
+  uint8_t pendingUnwrap_[KEY_LEN] = {0};
+  uint8_t pendingKey_[KEY_LEN] = {0};
+  uint8_t pendingPub_[PUB_LEN] = {0};
+  uint8_t pendingHash_[32] = {0};
 };
 
 // Helpers shared with the platforms / tests.
@@ -140,5 +214,8 @@ bool hexDecode(const char* hex, uint8_t* out, size_t outLen);
 void hexEncode(const uint8_t* in, size_t len, char* out);  // out: 2*len+1
 bool constantTimeEqual(const uint8_t* a, const uint8_t* b, size_t len);
 void secureZero(void* p, size_t len);
+// HKDF-SHA256 (RFC 5869) on top of Platform::hmacSha256; outLen <= 255*32.
+bool hkdf(Platform& p, const uint8_t* salt, size_t saltLen, const uint8_t* ikm, size_t ikmLen,
+          const char* info, uint8_t* out, size_t outLen);
 
 }  // namespace ck

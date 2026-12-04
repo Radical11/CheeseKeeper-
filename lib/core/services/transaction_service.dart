@@ -10,19 +10,21 @@ class TransactionService {
   TransactionService._();
 
   static const _key = 'tx_history_v2';
+  static const _maxEntries = 200;
 
-  static Future<List<WalletTransaction>> list() async {
+  static Future<List<WalletTransaction>> list({int? chainId}) async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_key);
     if (raw == null) return [];
     final arr = json.decode(raw) as List<dynamic>;
-    return arr.map((e) => WalletTransaction.fromMap(e as Map<String, dynamic>)).toList();
+    final all = arr.map((e) => WalletTransaction.fromMap(e as Map<String, dynamic>));
+    return (chainId == null ? all : all.where((t) => t.chainId == chainId)).toList();
   }
 
   static Future<void> add(WalletTransaction tx) async {
     final all = await list();
     all.insert(0, tx);
-    await _save(all);
+    await _save(all.take(_maxEntries).toList());
   }
 
   static Future<void> clear() async {
@@ -35,12 +37,14 @@ class TransactionService {
     await prefs.setString(_key, json.encode(txs.map((e) => e.toMap()).toList()));
   }
 
-  /// Updates pending transactions from their on-chain receipts.
+  /// Updates pending transactions of the current network from their
+  /// receipts and returns that network's history.
   static Future<List<WalletTransaction>> refreshStatuses() async {
+    final chainId = ChainService.network.chainId;
     final all = await list();
     var changed = false;
     for (var i = 0; i < all.length; i++) {
-      if (all[i].status != 'Pending') continue;
+      if (all[i].status != 'Pending' || all[i].chainId != chainId) continue;
       try {
         final ok = await ChainService.receiptStatus(all[i].hash);
         if (ok != null) {
@@ -52,6 +56,6 @@ class TransactionService {
       }
     }
     if (changed) await _save(all);
-    return all;
+    return all.where((t) => t.chainId == chainId).toList();
   }
 }

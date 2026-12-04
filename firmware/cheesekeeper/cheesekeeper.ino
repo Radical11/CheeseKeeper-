@@ -1,10 +1,11 @@
 // CheeseKeeper ESP32 firmware.
 //
-// The ESP32 is the second factor of the CheeseKeeper wallet. It holds a
-// random 32-byte device secret that the phone needs, together with the
-// user's password, to decrypt the wallet key. The secret is only released
-// after (1) a password-derived challenge/response proof and (2) a press of
-// the BOOT button on the device.
+// The ESP32 is the signer of the CheeseKeeper wallet. It keeps the wallet's
+// private key (encrypted under a key that also needs the user's password)
+// and signs Ethereum transactions only after (1) a password-derived
+// challenge/response proof and (2) a press of the BOOT button. The key never
+// leaves the device. The phone talks to it over an encrypted session
+// (ECDH P-256 + AES-256-GCM) authenticated by the device's identity key.
 //
 // Board:   any ESP32 with Bluetooth LE (ESP32-WROOM-32 DevKit recommended)
 // Core:    Arduino-ESP32 4.x  (Boards Manager: "esp32" by Espressif)
@@ -82,6 +83,91 @@ class Esp32Platform : public ck::Platform {
     return ok;
   }
 
+  // ---- PSA crypto (TF-PSA-Crypto in Arduino-ESP32 4.x) ----------------------
+
+  static bool importKey(psa_key_type_t type, size_t bits, psa_key_usage_t usage, psa_algorithm_t alg,
+                        const uint8_t* data, size_t len, mbedtls_svc_key_id_t* key) {
+    psa_key_attributes_t a = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&a, type);
+    psa_set_key_bits(&a, bits);
+    psa_set_key_usage_flags(&a, usage);
+    psa_set_key_algorithm(&a, alg);
+    psa_status_t st = psa_import_key(&a, data, len, key);
+    psa_reset_key_attributes(&a);
+    return st == PSA_SUCCESS;
+  }
+
+  static constexpr psa_key_type_t P256 = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1);
+  static constexpr psa_key_type_t K1 = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_K1);
+  static constexpr psa_algorithm_t K1_ALG = PSA_ALG_DETERMINISTIC_ECDSA(PSA_ALG_SHA_256);
+
+  bool p256Generate(uint8_t priv[32], uint8_t pub[65]) override {
+    psa_key_attributes_t a = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&a, P256);
+    psa_set_key_bits(&a, 256);
+    psa_set_key_usage_flags(&a, PSA_KEY_USAGE_DERIVE | PSA_KEY_USAGE_EXPORT);
+    psa_set_key_algorithm(&a, PSA_ALG_ECDH);
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    size_t privLen = 0, pubLen = 0;
+    bool ok = psa_generate_key(&a, &key) == PSA_SUCCESS &&
+              psa_export_key(key, priv, 32, &privLen) == PSA_SUCCESS && privLen == 32 &&
+              psa_export_public_key(key, pub, 65, &pubLen) == PSA_SUCCESS && pubLen == 65;
+    psa_destroy_key(key);
+    psa_reset_key_attributes(&a);
+    return ok;
+  }
+
+  bool p256Ecdh(const uint8_t priv[32], const uint8_t*, const uint8_t peerPub[65],
+                uint8_t out[32]) override {
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    if (!importKey(P256, 256, PSA_KEY_USAGE_DERIVE, PSA_ALG_ECDH, priv, 32, &key)) return false;
+    size_t len = 0;
+    // Rejects points that are not on the curve.
+    bool ok = psa_raw_key_agreement(PSA_ALG_ECDH, key, peerPub, 65, out, 32, &len) == PSA_SUCCESS &&
+              len == 32;
+    psa_destroy_key(key);
+    return ok;
+  }
+
+  bool aesGcm(bool encrypt, const uint8_t key[32], const uint8_t nonce[12], const uint8_t* aad,
+              size_t aadLen, const uint8_t* in, size_t inLen, uint8_t* out) override {
+    if (!encrypt && inLen < 16) return false;
+    mbedtls_svc_key_id_t k = MBEDTLS_SVC_KEY_ID_INIT;
+    if (!importKey(PSA_KEY_TYPE_AES, 256, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT, PSA_ALG_GCM,
+                   key, 32, &k)) {
+      return false;
+    }
+    size_t outLen = 0;
+    psa_status_t st;
+    if (encrypt) {
+      st = psa_aead_encrypt(k, PSA_ALG_GCM, nonce, 12, aad, aadLen, in, inLen, out, inLen + 16, &outLen);
+    } else {
+      st = psa_aead_decrypt(k, PSA_ALG_GCM, nonce, 12, aad, aadLen, in, inLen, out, inLen - 16, &outLen);
+    }
+    psa_destroy_key(k);
+    return st == PSA_SUCCESS && outLen == (encrypt ? inLen + 16 : inLen - 16);
+  }
+
+  bool k1Check(const uint8_t priv[32], const uint8_t pub[65]) override {
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    if (!importKey(K1, 256, PSA_KEY_USAGE_SIGN_HASH, K1_ALG, priv, 32, &key)) return false;
+    uint8_t derived[65];
+    size_t len = 0;
+    bool ok = psa_export_public_key(key, derived, sizeof(derived), &len) == PSA_SUCCESS && len == 65 &&
+              ck::constantTimeEqual(derived, pub, 65);
+    psa_destroy_key(key);
+    return ok;
+  }
+
+  bool k1Sign(const uint8_t priv[32], const uint8_t*, const uint8_t hash[32], uint8_t sig[64]) override {
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    if (!importKey(K1, 256, PSA_KEY_USAGE_SIGN_HASH, K1_ALG, priv, 32, &key)) return false;
+    size_t len = 0;
+    bool ok = psa_sign_hash(key, K1_ALG, hash, 32, sig, 64, &len) == PSA_SUCCESS && len == 64;
+    psa_destroy_key(key);
+    return ok;
+  }
+
   uint32_t nowMs() override { return millis(); }
 
   bool storeLoad(const char* key, uint8_t* out, size_t len) override {
@@ -113,7 +199,7 @@ class Esp32Platform : public ck::Platform {
       rspChar.notify(data + off, n);
       if (off + n < msg.length()) delay(8);
     }
-    // Never log replies: they may carry the masked device secret.
+    // Never log reply contents (they are encrypted anyway).
     Serial.printf("[ck] reply sent (%u bytes)\n", (unsigned)msg.length());
   }
 };
@@ -258,12 +344,27 @@ static bool pollButton(uint32_t now) {
   return false;
 }
 
+// The phone shows the same fingerprint (SHA-256 of the identity key, first
+// 8 bytes) during setup and in Settings: comparing them proves the phone is
+// paired with this very device.
+static void printFingerprint() {
+  uint8_t h[32];
+  size_t hl = 0;
+  if (psa_hash_compute(PSA_ALG_SHA_256, device.identityPub(), ck::PUB_LEN, h, sizeof(h), &hl) !=
+      PSA_SUCCESS) {
+    return;
+  }
+  Serial.printf("[ck] device fingerprint %02X%02X-%02X%02X-%02X%02X-%02X%02X\n", h[0], h[1],
+                h[2], h[3], h[4], h[5], h[6], h[7]);
+}
+
 static void checkFactoryReset(uint32_t now) {
   if (!button.stablePressed || button.consumed) return;
   if (now - button.pressedAt < CK_FACTORY_RESET_HOLD_MS) return;
   button.consumed = true;
   Serial.println("[ck] button held: FACTORY RESET");
   device.factoryReset();
+  printFingerprint();  // a reset device has a new identity
   flashLed(10, 60);
   if (bleServer) {
     for (const BLEConnInfo& c : bleServer.getConnections()) bleServer.disconnect(c.getHandle());
@@ -333,7 +434,9 @@ void setup() {
   ledWrite(false);
   pinMode(CK_BUTTON_PIN, INPUT_PULLUP);
 
-  psa_crypto_init();  // idempotent; mbedTLS hashing may be routed through PSA
+  if (psa_crypto_init() != PSA_SUCCESS) {  // must precede any crypto (self-test)
+    Serial.println("[ck] psa_crypto_init failed");
+  }
   events = xQueueCreate(6, sizeof(Event));
   prefs.begin("cheesekeeper", false);
 
@@ -352,6 +455,7 @@ void setup() {
   }
   Serial.printf("[ck] self-test ok; provisioned=%s failures=%u\n",
                 device.provisioned() ? "yes" : "no", (unsigned)device.failures());
+  printFingerprint();
 
   if (!bleOk) {
     Serial.println("[ck] Bluetooth unavailable - check the board has BLE");
@@ -379,7 +483,7 @@ void loop() {
         device.onDisconnect();
         break;
       case EV_LINE:
-        // Log only the command name, never proofs or keys.
+        // Log only the size, never the contents.
         Serial.printf("[ck] request (%u bytes)\n", (unsigned)ev.len);
         device.handleLine(ev.data, ev.len);
         break;

@@ -6,21 +6,53 @@ import 'features/login/login_page.dart';
 import 'features/navigation/main_nav_shell.dart';
 import 'features/setup/setup_flow.dart';
 
-class CheeseKeeperApp extends StatelessWidget {
+class CheeseKeeperApp extends StatefulWidget {
   const CheeseKeeperApp({super.key});
 
   @override
+  State<CheeseKeeperApp> createState() => _CheeseKeeperAppState();
+}
+
+class _CheeseKeeperAppState extends State<CheeseKeeperApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final session = context.read<WalletSession>();
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      session.onBackground();
+    } else if (state == AppLifecycleState.resumed) {
+      session.onForeground();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'CheeseKeeper',
-      theme: buildCheeseKeeperTheme(),
-      debugShowCheckedModeBanner: false,
-      home: const StartupGate(),
-      routes: {
-        '/login': (_) => const LoginPage(),
-        '/setup': (_) => const SetupFlow(),
-        '/main': (_) => const MainNavShell(),
-      },
+    // Any touch counts as activity for the auto-lock timer.
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => context.read<WalletSession>().touch(),
+      child: MaterialApp(
+        title: 'CheeseKeeper',
+        theme: buildCheeseKeeperTheme(),
+        debugShowCheckedModeBanner: false,
+        home: const StartupGate(),
+        routes: {
+          '/login': (_) => const LoginPage(),
+          '/setup': (_) => const SetupFlow(),
+          '/main': (_) => const MainNavShell(),
+        },
+      ),
     );
   }
 }

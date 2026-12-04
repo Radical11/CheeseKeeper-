@@ -18,8 +18,8 @@ if (-not $ajsonInclude) {
     $candidates = @()
     $acli = Get-Command arduino-cli -ErrorAction SilentlyContinue
     if ($acli) {
-        $userDir = (& arduino-cli config get directories.user 2>$null)
-        if ($userDir) { $candidates += (Join-Path $userDir 'libraries\ArduinoJson\src') }
+        $userDir = (& arduino-cli config get directories.user 2>$null) | Where-Object { $_ -and $_.Trim() } | Select-Object -First 1
+        if ($userDir) { $candidates += (Join-Path $userDir.Trim() 'libraries\ArduinoJson\src') }
     }
     $candidates += (Join-Path $env:USERPROFILE 'Documents\Arduino\libraries\ArduinoJson\src')
     $candidates += (Join-Path $env:USERPROFILE 'OneDrive\Documents\Arduino\libraries\ArduinoJson\src')

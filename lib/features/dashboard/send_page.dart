@@ -1,20 +1,35 @@
+// Sending: the phone builds the transaction (nonce, gas, EIP-1559 fees),
+// shows exactly what will be signed, then the CheeseKeeper signs it after
+// the password check and a button press. The phone never holds the key.
 import 'package:barcode_scan2/barcode_scan2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:web3dart/web3dart.dart' show EthereumAddress;
 
+import '../../core/chain/payment_request.dart';
+import '../../core/chain/units.dart';
 import '../../core/device/ck_protocol.dart';
 import '../../core/device/device_manager.dart';
 import '../../core/models/transaction.dart';
 import '../../core/services/chain_service.dart';
-import '../../core/services/transaction_service.dart';
-import '../../core/services/wallet_service.dart';
+import '../../core/services/payment_service.dart';
+import '../../core/services/portfolio.dart';
 import '../../core/state/wallet_session.dart';
 import '../../core/utils/validators.dart';
 import '../../widgets/device_widgets.dart';
 
-/// Sending = password + CheeseKeeper (button press) -> key decrypted in
-/// memory -> transaction signed on the phone -> key wiped -> broadcast.
+/// Lets other screens open Send with an asset, recipient or amount filled in.
+class SendIntent {
+  const SendIntent({this.tokenAddress, this.to, this.amount});
+  final String? tokenAddress; // null = the network's coin
+  final String? to;
+  final BigInt? amount;
+}
+
+final sendIntent = ValueNotifier<SendIntent?>(null);
+
 class SendPage extends StatefulWidget {
   const SendPage({super.key});
 
@@ -25,36 +40,154 @@ class SendPage extends StatefulWidget {
 class _SendPageState extends State<SendPage> {
   final _to = TextEditingController();
   final _amount = TextEditingController();
-  final _password = TextEditingController();
+  List<AssetBalance> _assets = [];
+  String _assetKey = 'native';
+  List<FeeOption>? _fees;
+  FeeSpeed _speed = FeeSpeed.normal;
   String? _error;
   String? _status;
   bool _busy = false;
+  bool _loading = true;
+  bool _maxMode = false; // "send everything": recomputed with fresh fees at review
+
+  AssetBalance? get _asset {
+    for (final a in _assets) {
+      if (a.key == _assetKey) return a;
+    }
+    return _assets.isEmpty ? null : _assets.first;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    sendIntent.addListener(_applyIntent);
+    _load().then((_) => _applyIntent());
+  }
 
   @override
   void dispose() {
+    sendIntent.removeListener(_applyIntent);
     _to.dispose();
     _amount.dispose();
-    _password.dispose();
     super.dispose();
   }
 
-  bool get _canScan => !kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
+  void _applyIntent() {
+    final i = sendIntent.value;
+    if (i == null || !mounted) return;
+    sendIntent.value = null;
+    setState(() {
+      _assetKey = i.tokenAddress?.toLowerCase() ?? 'native';
+      if (i.to != null) _to.text = i.to!;
+      if (i.amount != null) _amount.text = Units.plain(i.amount!, _asset?.decimals ?? 18);
+      _error = null;
+    });
+  }
+
+  Future<void> _load() async {
+    final address = context.read<WalletSession>().address;
+    if (address == null) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final assets = await Portfolio.load(address);
+      final fees = await ChainService.feeOptions();
+      if (!mounted) return;
+      setState(() {
+        _assets = assets;
+        _fees = fees;
+        if (!_assets.any((a) => a.key == _assetKey)) _assetKey = 'native';
+      });
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  bool get _canScan =>
+      !kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
 
   Future<void> _scan() async {
     try {
       final result = await BarcodeScanner.scan();
-      var text = result.rawContent.trim();
-      // Accept EIP-681 style "ethereum:0xabc...@1?value=..." QR codes.
-      final m = RegExp(r'0x[0-9a-fA-F]{40}').firstMatch(text);
-      if (m != null) text = m.group(0)!;
-      if (text.isNotEmpty) setState(() => _to.text = text);
+      final text = result.rawContent.trim();
+      if (text.isEmpty) return;
+      _applyRequest(PaymentRequest.parse(text));
+    } on FormatException catch (e) {
+      setState(() => _error = e.message);
     } catch (e) {
       setState(() => _error = 'Camera unavailable: $e');
     }
   }
 
+  Future<void> _paste() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim() ?? '';
+    if (text.isEmpty) return;
+    try {
+      _applyRequest(PaymentRequest.parse(text));
+    } on FormatException {
+      setState(() => _to.text = text);
+    }
+  }
+
+  void _applyRequest(PaymentRequest r) {
+    final net = ChainService.network;
+    if (r.chainId != null && r.chainId != net.chainId) {
+      setState(() => _error = 'This payment request is for chain ${r.chainId}, but the wallet is on '
+          '${net.name} (${net.chainId}). Switch network in Settings first.');
+      return;
+    }
+    String key = 'native';
+    if (r.token != null) {
+      key = r.token!.toLowerCase();
+      if (!_assets.any((a) => a.key == key)) {
+        setState(() => _error = 'This request is for a token you have not added '
+            '(${shortAddress(r.token!)}). Add it on the Wallet tab first.');
+        return;
+      }
+    }
+    setState(() {
+      _error = null;
+      _assetKey = key;
+      _to.text = r.to;
+      if (r.amount != null) _amount.text = Units.plain(r.amount!, _asset?.decimals ?? 18);
+    });
+  }
+
+  FeeOption? get _fee => _fees?.firstWhere((f) => f.speed == _speed);
+
+  int get _gasGuess => (_asset?.isNative ?? true) ? 21000 : 65000;
+
+  Future<void> _max() async {
+    final asset = _asset;
+    final fee = _fee;
+    final from = context.read<WalletSession>().address!;
+    if (asset == null || asset.balance == null) return;
+    if (!asset.isNative) {
+      setState(() => _amount.text = Units.plain(asset.balance!, asset.decimals));
+      return;
+    }
+    if (fee == null) return;
+    final to = Validators.addressProblem(_to.text) == null ? _to.text.trim() : from;
+    try {
+      final max = await ChainService.maxSendable(from, to, fee);
+      setState(() {
+        _amount.text = Units.plain(max, 18);
+        _maxMode = true;
+      });
+    } catch (e) {
+      setState(() => _error = e.toString());
+    }
+  }
+
   Future<void> _review() async {
     final session = context.read<WalletSession>();
+    final asset = _asset;
+    if (asset == null) return;
     setState(() => _error = null);
     final to = _to.text.trim();
     final addrProblem = Validators.addressProblem(to);
@@ -62,33 +195,53 @@ class _SendPageState extends State<SendPage> {
     if (to.toLowerCase() == session.address!.toLowerCase()) {
       return setState(() => _error = 'That is your own address.');
     }
-    BigInt value;
+    if (asset.token != null && to.toLowerCase() == asset.token!.address.toLowerCase()) {
+      return setState(() => _error = 'That is the token contract itself: tokens sent there are lost.');
+    }
+    BigInt amount;
     try {
-      value = EthUnits.parseEther(_amount.text);
+      amount = Units.parse(_amount.text, asset.decimals);
     } on FormatException catch (e) {
       return setState(() => _error = e.message);
     }
-    if (value <= BigInt.zero) return setState(() => _error = 'Enter an amount above 0.');
-    if (_password.text.isEmpty) return setState(() => _error = 'Enter your password to approve.');
+    if (amount <= BigInt.zero) return setState(() => _error = 'Enter an amount above 0.');
 
     setState(() {
       _busy = true;
-      _status = 'Checking balance and fees…';
+      _status = 'Preparing the transaction…';
     });
     try {
-      final chain = await ChainService.status();
-      final fee = await ChainService.quote();
-      final balance = await ChainService.balanceWei(session.address!);
-      if (balance < value + fee.maxFee) {
-        throw ChainException('Not enough ETH: you have ${EthUnits.formatEther(balance)} ETH, '
-            'this needs ${EthUnits.formatEther(value + fee.maxFee)} ETH including the network fee.');
+      final fees = await ChainService.feeOptions();
+      if (_maxMode && asset.isNative) {
+        // Fees move between blocks: recompute "everything" with the fresh ones.
+        amount = await ChainService.maxSendable(
+            session.address!, to, fees.firstWhere((f) => f.speed == _speed));
+        if (amount <= BigInt.zero) throw ChainException('Not enough ETH to pay the network fee.');
+        _amount.text = Units.plain(amount, 18);
       }
+      final tx = await ChainService.prepare(
+        from: session.address!,
+        to: EthereumAddress.fromHex(to).hexEip55,
+        amount: amount,
+        token: asset.token,
+        speed: _speed,
+        fees: fees,
+      );
       if (!mounted) return;
-      final confirmed = await _confirmDialog(to, value, fee, chain);
-      if (confirmed != true) return;
-      await _sign(to, value, fee, chain);
+      setState(() {
+        _fees = fees;
+        _status = null;
+      });
+      final password = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (_) => _ReviewSheet(tx: tx),
+      );
+      if (password == null || !mounted) return;
+      await _sign(tx, password);
     } catch (e) {
-      setState(() => _error = e is CkDeviceException ? e.message : e.toString());
+      if (mounted) setState(() => _error = e is CkDeviceException ? e.message : e.toString());
     } finally {
       if (mounted) {
         setState(() {
@@ -99,120 +252,257 @@ class _SendPageState extends State<SendPage> {
     }
   }
 
-  Future<bool?> _confirmDialog(String to, BigInt value, FeeQuote fee, ChainStatus chain) {
-    Widget row(String k, String v) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            SizedBox(width: 90, child: Text(k)),
-            Expanded(child: SelectableText(v, style: const TextStyle(fontFamily: 'monospace'))),
-          ]),
-        );
-    return showDialog<bool>(
+  Future<void> _sign(PreparedTx tx, String password) async {
+    final session = context.read<WalletSession>();
+    final dm = context.read<DeviceManager>();
+    final record = session.record!;
+    setState(() => _status = 'Connecting to your CheeseKeeper…');
+    await dm.connectSaved(record.deviceId, record.deviceIdentity);
+    if (!mounted) return;
+    final prompt = ButtonPrompt(context, action: 'sign this payment', onCancel: () => dm.client.cancel());
+    final sent = await PaymentService.signAndSend(
+      client: dm.client,
+      record: record,
+      password: password,
+      tx: tx,
+      onStage: (s) {
+        if (!mounted) return;
+        setState(() => _status = switch (s) {
+              PaymentStage.checkingNetwork => 'Checking the network…',
+              PaymentStage.waitingForDevice => 'Checking your password on the device…',
+              PaymentStage.broadcasting => 'Broadcasting…',
+            });
+      },
+      onButton: (ms) {
+        if (mounted) setState(() => _status = 'Press the button on your CheeseKeeper…');
+        prompt.show(ms);
+      },
+    ).whenComplete(prompt.close);
+    _amount.clear();
+    _maxMode = false;
+    if (!mounted) return;
+    await _showSent(sent);
+    _load();
+  }
+
+  Future<void> _showSent(WalletTransaction tx) {
+    final net = ChainService.network;
+    final url = net.txUrl(tx.hash);
+    return showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Review payment'),
+        icon: const Icon(Icons.check_circle, color: Colors.greenAccent, size: 48),
+        title: const Text('Payment sent'),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
-          row('To', to),
-          row('Amount', '${EthUnits.formatEther(value, decimals: 18)} ETH'),
-          row('Max fee', '${EthUnits.formatEther(fee.maxFee, decimals: 8)} ETH'),
-          row('Total', '${EthUnits.formatEther(value + fee.maxFee, decimals: 8)} ETH'),
-          row('Network', '${chain.networkName} (id ${chain.chainId})'),
+          Text('${Units.format(tx.amount, tx.decimals)} ${tx.symbol} to ${shortAddress(tx.to)}',
+              textAlign: TextAlign.center),
           const SizedBox(height: 12),
-          const Text('Next, press the button on your CheeseKeeper to sign.'),
+          Text('It is confirmed once the network includes it in a block, usually within a minute. '
+              'History shows its status.',
+              textAlign: TextAlign.center, style: Theme.of(ctx).textTheme.bodyMedium),
+          const SizedBox(height: 12),
+          SelectableText(tx.hash, style: const TextStyle(fontFamily: 'monospace', fontSize: 11)),
         ]),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Approve')),
+          if (url != null) TextButton(onPressed: () => openExternal(ctx, url), child: const Text('View on explorer')),
+          TextButton(onPressed: () => copyText(ctx, tx.hash, what: 'Transaction hash'), child: const Text('Copy hash')),
+          ElevatedButton(onPressed: () => Navigator.pop(ctx), child: const Text('Done')),
         ],
       ),
     );
   }
 
-  Future<void> _sign(String to, BigInt value, FeeQuote fee, ChainStatus chain) async {
-    final session = context.read<WalletSession>();
-    final dm = context.read<DeviceManager>();
-    final vault = session.vault!;
-    final messenger = ScaffoldMessenger.of(context);
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final net = ChainService.network;
+    final asset = _asset;
+    final fee = _fee;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Send'),
+        actions: const [Padding(padding: EdgeInsets.only(right: 16), child: DeviceStatusChip())],
+      ),
+      body: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(padding: const EdgeInsets.all(16), children: [
+          Row(children: [NetworkChip(net), const Spacer(), if (_loading) const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))]),
+          const SizedBox(height: 16),
+          if (_assets.isNotEmpty)
+            DropdownButtonFormField<String>(
+              key: ValueKey('asset-${asset?.key}-${_assets.length}'),
+              initialValue: asset?.key,
+              decoration: const InputDecoration(labelText: 'Asset'),
+              items: [
+                for (final a in _assets)
+                  DropdownMenuItem(
+                    value: a.key,
+                    child: Text('${a.symbol(net)}   ${a.balance == null ? '' : Units.format(a.balance!, a.decimals)}'),
+                  ),
+              ],
+              onChanged: _busy
+                  ? null
+                  : (k) => setState(() {
+                        _assetKey = k ?? 'native';
+                        _amount.clear();
+                        _maxMode = false;
+                      }),
+            ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _to,
+            enabled: !_busy,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: InputDecoration(
+              labelText: 'Recipient address',
+              hintText: '0x…',
+              suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+                IconButton(
+                    tooltip: 'Paste', icon: const Icon(Icons.content_paste), onPressed: _busy ? null : _paste),
+                if (_canScan)
+                  IconButton(
+                      tooltip: 'Scan QR', icon: const Icon(Icons.qr_code_scanner), onPressed: _busy ? null : _scan),
+              ]),
+            ),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _amount,
+            enabled: !_busy,
+            onChanged: (_) => _maxMode = false,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: InputDecoration(
+              labelText: 'Amount${asset == null ? '' : ' (${asset.symbol(net)})'}',
+              hintText: '0.0',
+              helperText: asset?.balance == null
+                  ? null
+                  : 'Available: ${Units.format(asset!.balance!, asset.decimals)} ${asset.symbol(net)}',
+              suffixIcon: TextButton(onPressed: _busy || _loading ? null : _max, child: const Text('MAX')),
+            ),
+          ),
+          const SizedBox(height: 20),
+          Text('Network fee', style: theme.textTheme.bodyMedium),
+          const SizedBox(height: 8),
+          SegmentedButton<FeeSpeed>(
+            segments: const [
+              ButtonSegment(value: FeeSpeed.slow, label: Text('Slow')),
+              ButtonSegment(value: FeeSpeed.normal, label: Text('Normal')),
+              ButtonSegment(value: FeeSpeed.fast, label: Text('Fast')),
+            ],
+            selected: {_speed},
+            onSelectionChanged: _busy ? null : (s) => setState(() => _speed = s.first),
+          ),
+          if (fee != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              '≈ ${Units.format(fee.expectedPerGas * BigInt.from(_gasGuess), 18, maxFraction: 8)} ${net.symbol}'
+              '  ·  ${Units.formatGwei(fee.expectedPerGas)} gwei'
+              '${fee.isEip1559 ? '' : ' (legacy)'}',
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
+          ],
+          const SizedBox(height: 24),
+          ElevatedButton.icon(
+            onPressed: _busy || _loading || asset == null ? null : _review,
+            icon: _busy
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.fact_check_outlined),
+            label: Text(_busy ? 'Working…' : 'Review'),
+          ),
+          if (_status != null) ...[const SizedBox(height: 12), Text(_status!, textAlign: TextAlign.center)],
+          if (_error != null) ...[const SizedBox(height: 16), MessageBanner(_error!)],
+          if (net.realFunds) ...[
+            const SizedBox(height: 16),
+            const MessageBanner(
+                'Ethereum mainnet: this moves real money. Transactions cannot be reversed. '
+                'Check the address on the review screen.'),
+          ],
+        ]),
+      ),
+    );
+  }
+}
 
-    setState(() => _status = 'Connecting to your CheeseKeeper…');
-    if (!dm.isConnected) await dm.connectSaved(vault.deviceId!);
-    if (!mounted) return;
-    setState(() => _status = 'Waiting for the device…');
-    final prompt = ButtonPrompt(context, action: 'sign this payment', onCancel: () => dm.client.cancel());
-    final secrets = await WalletService.unlock(
-      client: dm.client,
-      vault: vault,
-      password: _password.text,
-      onButton: prompt.show,
-    ).whenComplete(prompt.close);
+/// Shows exactly what will be signed and asks for the password.
+class _ReviewSheet extends StatefulWidget {
+  const _ReviewSheet({required this.tx});
+  final PreparedTx tx;
 
-    String hash;
-    try {
-      setState(() => _status = 'Signing and broadcasting…');
-      hash = await ChainService.sendEth(privateKey: secrets.privateKey, to: to, valueWei: value, fee: fee);
-    } finally {
-      secrets.dispose();
-    }
-    _password.clear();
-    await TransactionService.add(WalletTransaction(
-      hash: hash,
-      from: vault.address,
-      to: to,
-      valueWei: value,
-      timestamp: DateTime.now(),
-      status: 'Pending',
-      chainId: chain.chainId,
-    ));
-    _amount.clear();
-    messenger.showSnackBar(SnackBar(content: Text('Sent! Transaction ${hash.substring(0, 12)}…')));
+  @override
+  State<_ReviewSheet> createState() => _ReviewSheetState();
+}
+
+class _ReviewSheetState extends State<_ReviewSheet> {
+  final _password = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _password.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (_password.text.isEmpty) return setState(() => _error = 'Enter your password.');
+    Navigator.pop(context, _password.text);
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Send ETH'),
-        actions: const [Padding(padding: EdgeInsets.only(right: 16), child: DeviceStatusChip())],
-      ),
-      body: ListView(padding: const EdgeInsets.all(16), children: [
-        TextField(
-          controller: _to,
-          enabled: !_busy,
-          autocorrect: false,
-          decoration: InputDecoration(
-            labelText: 'Recipient address',
-            hintText: '0x…',
-            suffixIcon: _canScan
-                ? IconButton(icon: const Icon(Icons.qr_code_scanner), onPressed: _busy ? null : _scan)
-                : null,
+    final tx = widget.tx;
+    final theme = Theme.of(context);
+    final net = tx.network;
+    final total = tx.token == null ? tx.amount + tx.maxFeeWei : null;
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            Text('Review payment', style: theme.textTheme.titleLarge),
+            const Spacer(),
+            NetworkChip(net),
+          ]),
+          const SizedBox(height: 16),
+          Center(
+            child: Text('${Units.format(tx.amount, tx.decimals, maxFraction: tx.decimals)} ${tx.symbol}',
+                style: theme.textTheme.displayLarge?.copyWith(fontSize: 30)),
           ),
-        ),
-        const SizedBox(height: 16),
-        TextField(
-          controller: _amount,
-          enabled: !_busy,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(labelText: 'Amount (ETH)', hintText: '0.1'),
-        ),
-        const SizedBox(height: 16),
-        TextField(
-          controller: _password,
-          enabled: !_busy,
-          obscureText: true,
-          decoration: const InputDecoration(labelText: 'Password'),
-          onSubmitted: (_) => _review(),
-        ),
-        const SizedBox(height: 20),
-        ElevatedButton.icon(
-          onPressed: _busy ? null : _review,
-          icon: _busy
-              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-              : const Icon(Icons.verified_user_outlined),
-          label: Text(_busy ? 'Working…' : 'Review & sign with CheeseKeeper'),
-        ),
-        if (_status != null) ...[const SizedBox(height: 12), Text(_status!, textAlign: TextAlign.center)],
-        if (_error != null) ...[const SizedBox(height: 16), MessageBanner(_error!)],
-      ]),
+          const SizedBox(height: 16),
+          DetailRow('To', tx.to, mono: true),
+          if (tx.token != null) DetailRow('Token contract', tx.token!.address, mono: true, sub: tx.token!.name),
+          DetailRow('Network', '${net.name} (chain ${net.chainId})'),
+          DetailRow('Network fee', '≈ ${Units.format(tx.expectedFeeWei, 18, maxFraction: 8)} ${net.symbol}',
+              sub: 'at most ${Units.format(tx.maxFeeWei, 18, maxFraction: 8)} ${net.symbol} · gas ${tx.gasLimit}'),
+          if (total != null)
+            DetailRow('Total at most', '${Units.format(total, 18, maxFraction: 8)} ${net.symbol}', emphasis: true),
+          DetailRow('Nonce', '${tx.nonce}'),
+          const SizedBox(height: 12),
+          MessageBanner(
+            'Your CheeseKeeper has no screen, so this phone is where you check the payment. '
+            'Make sure the recipient is right${tx.token != null ? ', and that the token contract is the one you expect' : ''}. '
+            'After your password, press the button on the device to sign.',
+            isError: false,
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _password,
+            obscureText: true,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: 'Password'),
+            onSubmitted: (_) => _submit(),
+          ),
+          if (_error != null) ...[const SizedBox(height: 8), Text(_error!, style: TextStyle(color: theme.colorScheme.error))],
+          const SizedBox(height: 16),
+          ElevatedButton.icon(
+            onPressed: _submit,
+            icon: const Icon(Icons.verified_user_outlined),
+            label: const Text('Sign with CheeseKeeper'),
+          ),
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        ]),
+      ),
     );
   }
 }

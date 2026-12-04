@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../app.dart';
+import '../../core/chain/networks.dart';
 import '../../core/device/device_manager.dart';
+import '../../core/services/chain_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../dashboard/dashboard_page.dart';
 import '../dashboard/history_page.dart';
@@ -44,15 +46,22 @@ class _MainNavShellState extends State<MainNavShell> {
   Widget build(BuildContext context) {
     final session = context.watch<WalletSession>();
     if (!session.loggedIn) return const StartupGate();
-    final pages = [
-      DashboardPage(key: ValueKey('dash$_refresh')),
-      const SendPage(),
-      const ReceivePage(),
-      HistoryPage(key: ValueKey('hist$_refresh')),
-      const SettingsPage(),
-    ];
     return Scaffold(
-      body: IndexedStack(index: _index, children: pages),
+      // Every page that shows chain data starts afresh when the network
+      // changes (Settings stays, it made the change).
+      body: ValueListenableBuilder<EvmNetwork>(
+        valueListenable: ChainService.current,
+        builder: (context, net, _) {
+          final n = '${net.key}-${net.chainId}-${net.rpcUrl}';
+          return IndexedStack(index: _index, children: [
+            DashboardPage(key: ValueKey('dash$_refresh-$n')),
+            SendPage(key: ValueKey('send-$n')),
+            ReceivePage(key: ValueKey('recv-$n')),
+            HistoryPage(key: ValueKey('hist$_refresh-$n')),
+            const SettingsPage(),
+          ]);
+        },
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
         onDestinationSelected: _select,

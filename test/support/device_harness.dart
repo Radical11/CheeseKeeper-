@@ -6,6 +6,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:cheese_keeper/core/device/ck_protocol.dart';
 import 'package:cheese_keeper/core/device/simulated_device.dart';
@@ -16,11 +17,15 @@ class DeviceOptions {
     this.buttonTimeoutMs = 30000,
     this.maxFailures = 10,
     this.requireButton = true,
+    this.fastLockout = true,
   });
   final bool autoButton;
   final int buttonTimeoutMs;
   final int maxFailures;
   final bool requireButton;
+
+  /// Lockout delays in milliseconds instead of seconds.
+  final bool fastLockout;
 }
 
 abstract class DeviceHarness {
@@ -30,6 +35,9 @@ abstract class DeviceHarness {
   Future<void> holdButtonForReset();
   Future<void> reboot();
   Future<void> close();
+
+  /// Opens the encrypted session (done automatically by start/reboot).
+  Future<HelloInfo> hello({Uint8List? expectIdentity}) => client.hello(expectIdentity: expectIdentity);
 
   /// Sends a raw line and returns the next response line.
   Future<Map<String, dynamic>> raw(String line) async {
@@ -115,8 +123,11 @@ class FirmwareSimHarness extends DeviceHarness {
       '--max-failures', '${o.maxFailures}',
       if (o.autoButton) ...['--auto-button', '100'],
       if (!o.requireButton) '--no-button',
+      if (o.fastLockout) '--fast-lockout',
     ]);
-    return FirmwareSimHarness._(t, CkClient(t));
+    final h = FirmwareSimHarness._(t, CkClient(t));
+    await h.client.hello();
+    return h;
   }
 
   final ProcessTransport _t;
@@ -136,6 +147,7 @@ class FirmwareSimHarness extends DeviceHarness {
   Future<void> reboot() async {
     await _t.control('!reboot');
     await Future<void>.delayed(const Duration(milliseconds: 50));
+    await client.hello();
   }
 
   @override
@@ -156,6 +168,7 @@ class DartSimHarness extends DeviceHarness {
     final h = DartSimHarness._(o);
     await h._device.connect();
     h._client = CkClient(h._device);
+    await h._client.hello();
     return h;
   }
 
@@ -171,6 +184,7 @@ class DartSimHarness extends DeviceHarness {
         buttonTimeout: Duration(milliseconds: _options.buttonTimeoutMs),
         maxFailures: _options.maxFailures,
         requireButton: _options.requireButton,
+        fastLockout: _options.fastLockout,
       );
 
   @override
@@ -189,6 +203,7 @@ class DartSimHarness extends DeviceHarness {
     _device = _make();
     await _device.connect();
     _client = CkClient(_device);
+    await _client.hello();
   }
 
   @override
