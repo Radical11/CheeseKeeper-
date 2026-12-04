@@ -2,14 +2,26 @@
 // Adjust the pins here if your board differs from a standard ESP32 DevKit.
 #pragma once
 
-// Status LED. Most "ESP32 DevKit V1" boards have a blue LED on GPIO 2.
-// ESP32-DevKitC has no user LED: wire LED + 330 ohm resistor from GPIO 2 to GND.
+// Status LED. Boards whose Arduino variant defines LED_BUILTIN (e.g. the
+// RGB LED on ESP32-S3/C3 DevKits) use it. Classic "ESP32 DevKit V1" boards
+// have a blue LED on GPIO 2; ESP32-DevKitC has none: wire an LED + 330 ohm
+// resistor from GPIO 2 to GND.
+#if defined(LED_BUILTIN)
+#define CK_LED_PIN LED_BUILTIN
+#else
 #define CK_LED_PIN 2
+#endif
 #define CK_LED_ACTIVE_HIGH 1
 
-// Confirmation button. GPIO 0 is the "BOOT" button found on every DevKit,
-// so no extra hardware is needed. Active LOW with the internal pull-up.
+// Confirmation button: the "BOOT" button found on every DevKit, so no extra
+// hardware is needed. Active LOW with the internal pull-up. It is GPIO 0 on
+// ESP32/ESP32-S3 and GPIO 9 on the RISC-V chips (C2/C3/C5/C6/H2).
+#if defined(CONFIG_IDF_TARGET_ESP32C2) || defined(CONFIG_IDF_TARGET_ESP32C3) || \
+    defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32H2)
+#define CK_BUTTON_PIN 9
+#else
 #define CK_BUTTON_PIN 0
+#endif
 
 // Require a physical button press before the device releases its secret,
 // accepts a new owner, or wipes itself. Leave this on: it is what makes a

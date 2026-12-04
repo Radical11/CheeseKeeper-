@@ -7,40 +7,79 @@
 // the BOOT button on the device.
 //
 // Board:   any ESP32 with Bluetooth LE (ESP32-WROOM-32 DevKit recommended)
-// Core:    Arduino-ESP32 3.x  (Boards Manager: "esp32" by Espressif)
+// Core:    Arduino-ESP32 4.x  (Boards Manager: "esp32" by Espressif)
 // Library: ArduinoJson 7.x
 // See firmware/README.md for wiring, flashing and the LED codes.
 
 #include <Arduino.h>
-#include <BLE2902.h>
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
+#include <BLE.h>
 #include <Preferences.h>
 #include <esp_mac.h>
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <mbedtls/md.h>
+#include <psa/crypto.h>
 
 #include "ck_config.h"
 #include "ck_core.h"
 
+// Declared before any function so the Arduino builder's auto-generated
+// prototypes can refer to it.
+enum EventType : uint8_t { EV_LINE, EV_CONNECT, EV_DISCONNECT };
+struct Event {
+  uint8_t type;
+  uint16_t len;
+  char data[ck::MAX_LINE + 1];
+};
+
 // ------------------------------------------------------------- platform --
 
 static Preferences prefs;
-static BLEServer* bleServer = nullptr;
-static BLECharacteristic* rspChar = nullptr;
+static BLEServer bleServer;
+static BLECharacteristic rspChar;
+static BLECharacteristic cmdChar;
 static volatile uint16_t peerMtu = 23;
 
 class Esp32Platform : public ck::Platform {
  public:
   void randomBytes(uint8_t* out, size_t len) override { esp_fill_random(out, len); }
 
+  // HMAC (RFC 2104) built on the public SHA-256 API: the one-shot
+  // mbedtls_md_hmac() is no longer public in mbedTLS 4 / TF-PSA-Crypto.
+  // Verified at boot by the RFC 4231 self-test in ck::Device::begin().
   bool hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* msg, size_t msgLen,
                   uint8_t out[32]) override {
+    uint8_t k[64] = {0};
+    uint8_t pad[64];
+    uint8_t inner[32];
+    bool ok = true;
+    if (keyLen > sizeof(k)) {
+      ok = sha256(key, keyLen, nullptr, 0, k);
+    } else {
+      memcpy(k, key, keyLen);
+    }
+    for (size_t i = 0; i < sizeof(pad); i++) pad[i] = k[i] ^ 0x36;
+    ok = ok && sha256(pad, sizeof(pad), msg, msgLen, inner);
+    for (size_t i = 0; i < sizeof(pad); i++) pad[i] = k[i] ^ 0x5c;
+    ok = ok && sha256(pad, sizeof(pad), inner, sizeof(inner), out);
+    ck::secureZero(k, sizeof(k));
+    ck::secureZero(pad, sizeof(pad));
+    ck::secureZero(inner, sizeof(inner));
+    return ok;
+  }
+
+  // SHA-256 of a || b.
+  static bool sha256(const uint8_t* a, size_t aLen, const uint8_t* b, size_t bLen, uint8_t out[32]) {
     const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    return info != nullptr && mbedtls_md_hmac(info, key, keyLen, msg, msgLen, out) == 0;
+    if (info == nullptr) return false;
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    bool ok = mbedtls_md_setup(&ctx, info, 0) == 0 && mbedtls_md_starts(&ctx) == 0 &&
+              (aLen == 0 || mbedtls_md_update(&ctx, a, aLen) == 0) &&
+              (bLen == 0 || mbedtls_md_update(&ctx, b, bLen) == 0) && mbedtls_md_finish(&ctx, out) == 0;
+    mbedtls_md_free(&ctx);
+    return ok;
   }
 
   uint32_t nowMs() override { return millis(); }
@@ -58,7 +97,7 @@ class Esp32Platform : public ck::Platform {
   bool storeErase() override { return prefs.clear(); }
 
   void sendLine(const char* line) override {
-    if (rspChar == nullptr || bleServer == nullptr || bleServer->getConnectedCount() == 0) {
+    if (!rspChar || !bleServer || bleServer.getConnectedCount() == 0) {
       Serial.println("[ck] drop reply: not connected");
       return;
     }
@@ -71,8 +110,7 @@ class Esp32Platform : public ck::Platform {
     for (size_t off = 0; off < msg.length(); off += chunk) {
       size_t n = msg.length() - off;
       if (n > chunk) n = chunk;
-      rspChar->setValue(const_cast<uint8_t*>(data + off), n);
-      rspChar->notify();
+      rspChar.notify(data + off, n);
       if (off + n < msg.length()) delay(8);
     }
     // Never log replies: they may carry the masked device secret.
@@ -94,14 +132,6 @@ static ck::Device device(platform, makeConfig());
 // BLE callbacks run on the Bluetooth task. They only copy data into a queue;
 // all protocol work happens on the Arduino loop task, so the core is never
 // entered concurrently.
-
-enum EventType : uint8_t { EV_LINE, EV_CONNECT, EV_DISCONNECT };
-
-struct Event {
-  uint8_t type;
-  uint16_t len;
-  char data[ck::MAX_LINE + 1];
-};
 
 static QueueHandle_t events = nullptr;
 static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
@@ -138,37 +168,24 @@ static void flushRxLine(Event& ev) {
   if (overflow || len > 0) xQueueSend(events, &ev, pdMS_TO_TICKS(50));
 }
 
-class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer* server, esp_ble_gatts_cb_param_t* param) override {
-    peerMtu = 23;
-    postEvent(bleScratch, EV_CONNECT);
-  }
-  void onDisconnect(BLEServer* server) override { postEvent(bleScratch, EV_DISCONNECT); }
-  void onMtuChanged(BLEServer* server, esp_ble_gatts_cb_param_t* param) override {
-    peerMtu = param->mtu.mtu;
-  }
-};
-
-class CommandCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* ch) override {
-    String value = ch->getValue();
-    for (size_t i = 0; i < value.length(); i++) {
-      char c = value[i];
-      if (c == '\n' || c == '\r') {
-        flushRxLine(bleScratch);
-        continue;
-      }
-      portENTER_CRITICAL(&rxMux);
-      if (rxLen < ck::MAX_LINE) {
-        rxBuf[rxLen++] = c;
-      } else {
-        rxOverflow = true;
-      }
-      portEXIT_CRITICAL(&rxMux);
+// Runs on the BLE stack task: only copies bytes into the line buffer.
+static void onCommandBytes(const uint8_t* data, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    char c = (char)data[i];
+    if (c == '\n' || c == '\r') {
+      flushRxLine(bleScratch);
+      continue;
     }
-    rxLastMs = millis();
+    portENTER_CRITICAL(&rxMux);
+    if (rxLen < ck::MAX_LINE) {
+      rxBuf[rxLen++] = c;
+    } else {
+      rxOverflow = true;
+    }
+    portEXIT_CRITICAL(&rxMux);
   }
-};
+  rxLastMs = millis();
+}
 
 // ------------------------------------------------------- LED and button --
 
@@ -248,32 +265,62 @@ static void checkFactoryReset(uint32_t now) {
   Serial.println("[ck] button held: FACTORY RESET");
   device.factoryReset();
   flashLed(10, 60);
-  if (bleServer != nullptr && bleServer->getConnectedCount() > 0) {
-    bleServer->disconnect(bleServer->getConnId());
+  if (bleServer) {
+    for (const BLEConnInfo& c : bleServer.getConnections()) bleServer.disconnect(c.getHandle());
   }
 }
 
 // ----------------------------------------------------------------- setup --
 
-static void startBle(const char* name) {
-  BLEDevice::init(name);
-  BLEDevice::setMTU(247);
-  bleServer = BLEDevice::createServer();
-  bleServer->setCallbacks(new ServerCallbacks());
+static bool startBle(const char* name) {
+  BLE.setMTU(247);  // must be set before begin()
+  BTStatus st = BLE.begin(name);
+  if (!st) {
+    Serial.printf("[ck] BLE.begin failed: %s\n", st.toString());
+    return false;
+  }
+  bleServer = BLE.createServer();
+  if (!bleServer) {
+    Serial.println("[ck] BLE createServer failed");
+    return false;
+  }
+  bleServer.onConnect([](BLEServer&, const BLEConnInfo& conn) {
+    uint16_t mtu = conn.getMTU();
+    peerMtu = mtu >= 23 ? mtu : 23;
+    postEvent(bleScratch, EV_CONNECT);
+  });
+  bleServer.onDisconnect([](BLEServer&, const BLEConnInfo&, uint8_t) { postEvent(bleScratch, EV_DISCONNECT); });
+  bleServer.onMtuChanged([](BLEServer&, const BLEConnInfo&, uint16_t mtu) { peerMtu = mtu; });
+  // Advertising restarts by itself when the phone disconnects.
+  bleServer.advertiseOnDisconnect(true);
 
-  BLEService* service = bleServer->createService(CK_SERVICE_UUID);
-  rspChar = service->createCharacteristic(CK_RSP_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
-  rspChar->addDescriptor(new BLE2902());
-  BLECharacteristic* cmdChar = service->createCharacteristic(
-      CK_CMD_CHAR_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
-  cmdChar->setCallbacks(new CommandCallbacks());
-  service->start();
+  BLEService service = bleServer.createService(BLEUUID(CK_SERVICE_UUID));
+  // Notify characteristics get their CCCD (0x2902) descriptor automatically.
+  rspChar = service.createCharacteristic(BLEUUID(CK_RSP_CHAR_UUID), BLEProperty::Notify, BLEPermission::ReadOpen);
+  cmdChar = service.createCharacteristic(BLEUUID(CK_CMD_CHAR_UUID), BLEProperty::Write | BLEProperty::WriteNR,
+                                         BLEPermission::WriteOpen);
+  if (!rspChar || !cmdChar) {
+    Serial.println("[ck] BLE characteristic setup failed");
+    return false;
+  }
+  cmdChar.onWrite([](BLECharacteristic& chr, const BLEConnInfo&) {
+    size_t len = 0;
+    const uint8_t* data = chr.getValue(&len);
+    if (data != nullptr) onCommandBytes(data, len);
+  });
+  st = bleServer.start();
+  if (!st) {
+    Serial.printf("[ck] BLE server start failed: %s\n", st.toString());
+    return false;
+  }
 
-  BLEAdvertising* adv = BLEDevice::getAdvertising();
-  adv->addServiceUUID(CK_SERVICE_UUID);
-  adv->setScanResponse(true);
-  adv->setMinPreferred(0x06);
-  adv->setMaxPreferred(0x12);
+  BLEAdvertising adv = BLE.getAdvertising();
+  adv.addServiceUUID(BLEUUID(CK_SERVICE_UUID));
+  adv.setName(name);
+  adv.setScanResponse(true);
+  adv.setMinPreferred(0x06);
+  adv.setMaxPreferred(0x12);
+  return true;
 }
 
 void setup() {
@@ -286,6 +333,7 @@ void setup() {
   ledWrite(false);
   pinMode(CK_BUTTON_PIN, INPUT_PULLUP);
 
+  psa_crypto_init();  // idempotent; mbedTLS hashing may be routed through PSA
   events = xQueueCreate(6, sizeof(Event));
   prefs.begin("cheesekeeper", false);
 
@@ -296,7 +344,7 @@ void setup() {
 
   // Bring the radio up first: the hardware RNG is only a true RNG while
   // Bluetooth or Wi-Fi is running.
-  startBle(name);
+  bool bleOk = startBle(name);
 
   if (!device.begin()) {
     Serial.println("[ck] SELF-TEST FAILED - refusing to operate");
@@ -305,8 +353,12 @@ void setup() {
   Serial.printf("[ck] self-test ok; provisioned=%s failures=%u\n",
                 device.provisioned() ? "yes" : "no", (unsigned)device.failures());
 
-  BLEDevice::startAdvertising();
-  Serial.printf("[ck] advertising as %s\n", name);
+  if (!bleOk) {
+    Serial.println("[ck] Bluetooth unavailable - check the board has BLE");
+    return;
+  }
+  BTStatus adv = BLE.startAdvertising();
+  Serial.printf("[ck] advertising as %s (%s)\n", name, adv ? "ok" : adv.toString());
   flashLed(3, 120);
 }
 
@@ -325,7 +377,6 @@ void loop() {
       case EV_DISCONNECT:
         Serial.println("[ck] phone disconnected");
         device.onDisconnect();
-        if (!device.faulted()) BLEDevice::startAdvertising();
         break;
       case EV_LINE:
         // Log only the command name, never proofs or keys.

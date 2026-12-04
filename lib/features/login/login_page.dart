@@ -100,7 +100,7 @@ class _LoginPageState extends State<LoginPage> {
     final theme = Theme.of(context);
     final addr = vault?.address ?? '';
     return Scaffold(
-      appBar: AppBar(title: const Text('CheeseKeeper'), actions: const [
+      appBar: AppBar(title: const Text('Unlock'), actions: const [
         Padding(padding: EdgeInsets.only(right: 16), child: DeviceStatusChip()),
       ]),
       body: SafeArea(

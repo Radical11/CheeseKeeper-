@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../app.dart';
+import '../../core/device/device_manager.dart';
 import '../../core/state/wallet_session.dart';
 import '../dashboard/dashboard_page.dart';
 import '../dashboard/history_page.dart';
@@ -27,10 +28,17 @@ class _MainNavShellState extends State<MainNavShell> {
   // Bumped to make the dashboard/history reload after a send.
   int _refresh = 0;
 
-  void _select(int i) => setState(() {
-        _index = i;
-        _refresh++;
-      });
+  void _select(int i) {
+    setState(() {
+      _index = i;
+      _refresh++;
+    });
+    // Keep the device status (e.g. wrong-password counter) current.
+    final dm = context.read<DeviceManager>();
+    if (i == MainNavShell.settings && dm.isConnected) {
+      dm.refreshInfo().then((_) {}, onError: (Object _) {}); // best effort
+    }
+  }
 
   @override
   Widget build(BuildContext context) {

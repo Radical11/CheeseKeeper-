@@ -1,4 +1,4 @@
-package com.example.cheese_keeper
+package io.cheesekeeper.app
 
 import io.flutter.embedding.android.FlutterActivity
 

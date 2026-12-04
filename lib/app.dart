@@ -26,8 +26,18 @@ class CheeseKeeperApp extends StatelessWidget {
 }
 
 /// Sends the user to setup (no wallet on this phone yet) or to login.
-class StartupGate extends StatelessWidget {
+class StartupGate extends StatefulWidget {
   const StartupGate({super.key});
+
+  @override
+  State<StartupGate> createState() => _StartupGateState();
+}
+
+class _StartupGateState extends State<StartupGate> {
+  // Once setup has started it stays on screen until it finishes, even
+  // though pairing creates the wallet (which would otherwise switch this
+  // gate to the login page before the "done" step is shown).
+  bool _inSetup = false;
 
   @override
   Widget build(BuildContext context) {
@@ -35,7 +45,11 @@ class StartupGate extends StatelessWidget {
     if (!session.loaded) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
-    return session.hasWallet ? const LoginPage() : const SetupFlow();
+    if (_inSetup || !session.hasWallet) {
+      _inSetup = true;
+      return const SetupFlow();
+    }
+    return const LoginPage();
   }
 }
 

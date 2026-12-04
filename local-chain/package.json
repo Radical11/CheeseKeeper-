@@ -4,9 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "chain": "ganache --wallet.deterministic --chain.chainId 1337 --server.host 0.0.0.0 --server.port 8545",
     "fund": "node scripts/fund-address.js"
   },
   "dependencies": {
     "ethers": "^6.13.2"
+  },
+  "devDependencies": {
+    "ganache": "7.9.2"
   }
 }

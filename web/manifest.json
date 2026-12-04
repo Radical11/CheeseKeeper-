@@ -1,11 +1,11 @@
 {
-    "name": "cheese_keeper",
-    "short_name": "cheese_keeper",
+    "name": "CheeseKeeper",
+    "short_name": "CheeseKeeper",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#0F1419",
+    "theme_color": "#0F1419",
+    "description": "CheeseKeeper: a dual-key crypto wallet with an ESP32 hardware key.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

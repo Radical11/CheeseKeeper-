@@ -1,7 +1,6 @@
 // Runs the app's protocol client against the real firmware core (compiled for
 // the PC) and against the in-app Dart simulator, with identical expectations.
 // Build the firmware simulator first:  firmware\host\build.ps1
-import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:cheese_keeper/core/crypto/ck_crypto.dart';
