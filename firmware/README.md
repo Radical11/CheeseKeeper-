@@ -1,6 +1,6 @@
 # CheeseKeeper firmware
 
-Arduino firmware for the ESP32 hardware signer (protocol 3). The wallet's
+Arduino firmware for the ESP32 hardware signer (firmware 4.0.0, protocol 4). The wallet's
 private key is stored on the device, encrypted under a key that needs the
 user's password and a random secret that never leaves the device. The phone
 talks to it over an encrypted Bluetooth LE session that, once paired, only
@@ -10,9 +10,16 @@ to sign (on an optional OLED screen, and on the serial console), and signs
 (secp256k1) only after a password proof and a press of the BOOT button. See
 [../docs/PROTOCOL.md](../docs/PROTOCOL.md).
 
-**Upgrading from 2.x:** protocol 3 is not compatible with 2.x. After
-flashing, the device counts as empty: set the wallet up again in the app
-from your recovery phrase.
+Firmware 4 also remembers whom it paid (encrypted list of 64 payees) and
+marks each payment KNOWN, NEW PAYEE or LOOKALIKE (a lookalike needs BOOT
+held for 5 s), can make first payments to new payees wait (cooling-off), and
+keeps a hash-chained log of every signature that the app checks.
+
+**Upgrading from 3.x:** flash 4.x over it; the wallet stays (no new setup).
+The payee list starts empty, the signing log starts at #0 and cooling-off is
+off. The app needs firmware 4.x. Wallets set up with 4.x also use the phone
+key share. **From 2.x:** the device counts as empty: set the wallet up again
+in the app from your recovery phrase.
 
 | File | Purpose |
 |---|---|
@@ -58,7 +65,7 @@ arduino-cli monitor -p COM5 -c baudrate=115200
 Serial output at boot:
 
 ```
-=== CheeseKeeper firmware 3.1.0 ===
+=== CheeseKeeper firmware 4.0.0 ===
 [ck] screen found (SDA 21, SCL 22)
 [ck] self-test ok; provisioned=no failures=0
 [ck] device fingerprint E375-4D60-BD32-5038
@@ -75,8 +82,8 @@ the transaction before waiting for the button:
 
 ```
 [ck] ================ SIGN REQUEST ================
-[ck] Send 0.5 ETH to 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed on Sepolia testnet (chain 11155111). Max fee 0.000063 ETH, nonce 4.
-[ck] Press BOOT to sign, or wait 30 s to refuse.
+[ck] Send 0.5 ETH to 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed on Sepolia testnet (chain 11155111). Max fee 0.000063 ETH, nonce 4. [NEW PAYEE: never paid from this device]
+[ck] Press BOOT to sign (hold it for a LOOKALIKE), or wait 30 s to refuse.
 ```
 
 With the board plugged into a computer you trust, this is an independent
@@ -130,9 +137,13 @@ What appears when:
 |---|---|
 | `READY` / `NOT SET UP`, device ID, Bluetooth name | Idle. The ID is the fingerprint the app shows |
 | `PAIR WITH PHONE?` + device ID | The app asks to store a wallet key. Press BOOT only if the app shows the same ID |
-| `SIGN? <network>`: amount, full address, then fee and nonce | A payment waits for BOOT; countdown top right |
+| `SIGN? <network>`: amount, full address, then fee and nonce | A payment to a payee this device paid before waits for BOOT; countdown top right |
+| `NEW PAYEE <network>`: amount and address, `NEW PAYEE` page, then fee and nonce | First payment to this address from this device: check every group |
+| `LOOKALIKE!`: warning, new and old address one above the other, amount, details; `HOLD 3s` while held | The address starts and ends like one you paid but is different (address poisoning). Signs only if BOOT is **held** 5 s |
+| `CHANGE RULE?` `OFF → 1h` | The app asks to change the cooling-off delay |
 | `ERASE WALLET?` | The app asks for an erase (password checked already) |
-| `SIGNED`, `PAIRED`, `ERASED`, `REFUSED`, `DENIED`, `TIMED OUT`, `CANCELLED` | Outcome of the last request, for 5 s. `REFUSED` = not a plain transfer; `DENIED` = wrong password, with the tries left |
+| `SIGNED` (with `Signature #N` and the log head), `PAIRED`, `ERASED`, `REFUSED`, `DENIED`, `TIMED OUT`, `CANCELLED`, `WAIT`, `CHANGED` | Outcome of the last request, for 5 s. `REFUSED` = not a plain transfer; `DENIED` = wrong password, with the tries left; `WAIT` = cooling-off, send it again later |
+| Idle: `#N log XXXXXXXX`, `Cooling off: N min` | Signatures so far and the log head (the app shows the same); a payment waiting out cooling-off |
 | `LOCKED` | Lockout after wrong passwords, with the time left |
 | `ERASE 7s` | You are holding BOOT towards a factory reset; let go to cancel |
 | `FAULT` | Self-test failed; do not use the device |
@@ -155,9 +166,12 @@ mainnet and USDC on Sepolia are shown with their real symbol and decimals.
 ## Button
 
 - **Short press while the LED blinks fast:** approves the pending request:
-  pairing (storing the wallet key), signing one payment, or erasing. A press
-  at any other time does nothing. If the LED blinks fast and you did not just
-  start one of those in the app, do not press.
+  pairing (storing the wallet key), signing one payment, changing the
+  cooling-off rule, or erasing. A press at any other time does nothing. If
+  the LED blinks fast and you did not just start one of those in the app, do
+  not press.
+- **Hold for 5 s while the screen says `LOOKALIKE!`:** signs a payment to an
+  address that imitates one you paid. Letting go early does not sign.
 - **Hold for 10 s:** factory reset: erases the wallet key, the device secret,
   the password check value and the failure counter, and creates a new
   identity key. LED stays on while held, then flashes 10 times. The wallet
@@ -182,7 +196,14 @@ mainnet and USDC on Sepolia are shown with their real symbol and decimals.
   device. A correct password resets the counter.
 - Every proof uses a fresh single-use challenge that expires after 60 s and
   is bound to its action (and, for signing, to the transaction).
-- A button request times out after 30 s.
+- A button request times out after 30 s (not while BOOT is held for a
+  lookalike).
+- Recipients are compared with the device's own encrypted payee list (new /
+  known / lookalike); the list is extended only after a signature.
+- Cooling-off (off by default): the first payment to a new payee waits the
+  chosen delay; shortening the delay waits too. Pending waits live in RAM.
+- Signing log: `head = keccak256("ck-log-v4" ‖ head ‖ n ‖ hash)` is written
+  to flash before each signature is released.
 - At boot the device checks HMAC-SHA256 (RFC 4231), keccak-256, the hardware
   RNG, AES-GCM and ECDH; on failure it never advertises.
 - Hardening for real funds (flash encryption, secure boot):
@@ -207,12 +228,15 @@ mainnet and USDC on Sepolia are shown with their real symbol and decimals.
 
 `host/build.ps1` compiles `ck_core.cpp` with MSVC into `host/build/ck_sim.exe`
 (HMAC, RNG, P-256, AES-GCM and secp256k1 from Windows CNG; secp256k1 needs
-Windows 10 or later). Sign requests are printed on stderr. With
+Windows 10 or later). Sign requests are printed on stderr. `--hold-ms MS`
+sets the lookalike hold time and `--cool-unit MS` the length of one
+cooling-off "minute" (both for tests). With
 `--screen-dir DIR` it acts as if a screen is fitted and writes every frame
 it would draw to `DIR` (images plus their text in `screens.txt`);
 `--render-samples DIR` draws one example of each screen. It speaks the same newline-delimited JSON on
-stdin/stdout; lines starting with `!` simulate hardware (`!button`, `!hold`
-(factory reset), `!reboot`, `!disconnect`, `!quit`). The Flutter tests run the
+stdin/stdout; lines starting with `!` simulate hardware (`!button` press and
+release, `!press` / `!release` to hold it, `!hold` (factory reset),
+`!reboot`, `!disconnect`, `!quit`). The Flutter tests run the
 full protocol suite against it.
 
 ```powershell

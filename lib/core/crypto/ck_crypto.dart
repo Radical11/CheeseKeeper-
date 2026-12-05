@@ -1,9 +1,15 @@
-// Cryptography shared by the app and the CheeseKeeper device (protocol 3).
+// Cryptography shared by the app and the CheeseKeeper device (protocol 4).
 //
 // Password keys (phone):
 //   P = PBKDF2-HMAC-SHA256(password, salt16, iterations)
+//   with a phone key share (protocol 4, see PhoneShare):
+//     Q = HMAC_phone(HMAC(P, "ck-share-in-v4"))   computed inside the phone's
+//                                                secure hardware, key never leaves it
+//     P = HMAC(P, "ck-share-v4" || Q)
 //   A = HMAC(P, "ck-auth-v3")     proves the password to the device
 //   U = HMAC(P, "ck-unwrap-v3")   lets the device decrypt the wallet key
+// So with a share, someone who copies the device's flash cannot test password
+// guesses offline: every guess needs this phone's secure hardware.
 //
 // Device (ESP32), at pairing:
 //   S = 32 random bytes
@@ -37,6 +43,11 @@ const String labelHello = 'ck-hello-v3';
 const String labelSession = 'ck-session-v3';
 const String labelConfirm = 'ck-confirm-v3';
 const String labelMessageAad = 'ck-msg-v3';
+const String labelPolicy = 'ck-policy-v4';
+const String labelPayees = 'ck-payees-v4';
+const String labelLog = 'ck-log-v4';
+const String labelShareIn = 'ck-share-in-v4';
+const String labelShare = 'ck-share-v4';
 
 /// PBKDF2 iterations for new wallets (OWASP 2023 guidance for
 /// PBKDF2-HMAC-SHA256). Stored with each wallet, so it can change later.
@@ -196,25 +207,56 @@ class PasswordKeys {
   /// the device can open the wallet key.
   final Uint8List unwrapKey;
 
-  static PasswordKeys deriveSync(String password, Uint8List salt, int iterations) {
+  static Uint8List _pbkdf2(String password, Uint8List salt, int iterations) {
     final kdf = PBKDF2KeyDerivator(HMac(SHA256Digest(), 64))
       ..init(Pbkdf2Parameters(salt, iterations, 32));
-    final p = kdf.process(Uint8List.fromList(utf8.encode(password)));
-    final keys = PasswordKeys._(labelledMac(p, labelAuth), labelledMac(p, labelUnwrap));
-    wipe(p);
-    return keys;
+    return kdf.process(Uint8List.fromList(utf8.encode(password)));
   }
 
-  /// Runs PBKDF2 on a background isolate so the UI stays responsive.
-  static Future<PasswordKeys> derive(String password, Uint8List salt, int iterations) async {
-    final result = await compute(_deriveIsolate, [password, salt, iterations]);
-    return PasswordKeys._(result[0], result[1]);
+  static PasswordKeys _fromP(Uint8List p) =>
+      PasswordKeys._(labelledMac(p, labelAuth), labelledMac(p, labelUnwrap));
+
+  /// [share], if given, is the phone's secret function (see PhoneShare.mac).
+  static PasswordKeys deriveSync(String password, Uint8List salt, int iterations,
+      {Uint8List Function(Uint8List input)? share}) {
+    final p = _pbkdf2(password, salt, iterations);
+    try {
+      if (share == null) return _fromP(p);
+      final input = labelledMac(p, labelShareIn);
+      final q = share(input);
+      final p2 = labelledMac(p, labelShare, q);
+      wipe(q);
+      final keys = _fromP(p2);
+      wipe(p2);
+      return keys;
+    } finally {
+      wipe(p);
+    }
   }
 
-  static List<Uint8List> _deriveIsolate(List<Object> args) {
-    final k = deriveSync(args[0] as String, args[1] as Uint8List, args[2] as int);
-    return [k.authKey, k.unwrapKey];
+  /// Runs PBKDF2 on a background isolate so the UI stays responsive, then
+  /// (with a phone key share) has the phone's secure hardware mix in its
+  /// secret.
+  static Future<PasswordKeys> derive(String password, Uint8List salt, int iterations,
+      {Future<Uint8List> Function(Uint8List input)? share}) async {
+    final p = await compute(_pbkdf2Isolate, [password, salt, iterations]);
+    try {
+      if (share == null) return _fromP(p);
+      final input = labelledMac(p, labelShareIn);
+      final q = await share(input);
+      wipe(input);
+      final p2 = labelledMac(p, labelShare, q);
+      wipe(q);
+      final keys = _fromP(p2);
+      wipe(p2);
+      return keys;
+    } finally {
+      wipe(p);
+    }
   }
+
+  static Uint8List _pbkdf2Isolate(List<Object> args) =>
+      _pbkdf2(args[0] as String, args[1] as Uint8List, args[2] as int);
 
   void dispose() {
     wipe(authKey);
@@ -355,6 +397,53 @@ class SecureSession {
   }
 }
 
+/// Proof for a cooling-off policy change: bound to the new delay (minutes,
+/// big-endian 32-bit), like the device checks it.
+Uint8List policyProof(Uint8List authKey, Uint8List nonce, int minutes) =>
+    challengeProof(authKey, labelPolicy, nonce,
+        [(minutes >> 24) & 0xff, (minutes >> 16) & 0xff, (minutes >> 8) & 0xff, minutes & 0xff]);
+
+// ----------------------------------------------------------- signing log --
+
+/// Start of a wallet's signing log: keccak256("ck-log-v4" || wallet key).
+Uint8List logGenesis(Uint8List walletPublicKey) =>
+    eth.keccak256(Uint8List.fromList([...utf8.encode(labelLog), ...walletPublicKey]));
+
+/// Log head after signature number [n] (1, 2, ...) over [signedHash]:
+/// keccak256("ck-log-v4" || previous head || n (big-endian 32-bit) || hash).
+Uint8List logNext(Uint8List head, int n, Uint8List signedHash) => eth.keccak256(Uint8List.fromList([
+      ...utf8.encode(labelLog),
+      ...head,
+      (n >> 24) & 0xff,
+      (n >> 16) & 0xff,
+      (n >> 8) & 0xff,
+      n & 0xff,
+      ...signedHash,
+    ]));
+
+/// The log head as the device screen shows it: first 4 bytes, "9F2C1A3B".
+String logShort(Uint8List head) => toHex(head.sublist(0, 4)).toUpperCase();
+
+// ------------------------------------------------------------- lookalikes --
+
+/// The device's lookalike rule (firmware ck_core.cpp lookalikeScore): [a]
+/// shares at least 3 leading and 3 trailing hex digits with [known], or 8 at
+/// the two ends together, without being the same address. Returns the number
+/// of matching end digits, 0 if it is not a lookalike.
+int lookalikeScore(Uint8List a, Uint8List known) {
+  int nib(Uint8List x, int i) => i.isOdd ? x[i >> 1] & 0x0f : x[i >> 1] >> 4;
+  var lead = 0, trail = 0;
+  while (lead < 40 && nib(a, lead) == nib(known, lead)) {
+    lead++;
+  }
+  if (lead == 40) return 0;
+  while (trail < 40 && nib(a, 39 - trail) == nib(known, 39 - trail)) {
+    trail++;
+  }
+  final like = (lead >= 3 && trail >= 3) || lead + trail >= 8;
+  return like ? lead + trail : 0;
+}
+
 /// Short, human-comparable fingerprint of a device identity key.
 String identityFingerprint(Uint8List identity) {
   final h = SHA256Digest().process(identity);
@@ -387,9 +476,11 @@ class WalletRecord {
     required this.pairingKey,
     this.deviceName,
     this.hasMnemonic = true,
+    this.share,
+    this.shareAlias,
   });
 
-  static const int version = 3;
+  static const int version = 4;
 
   final String address; // EIP-55 checksummed
   final Uint8List publicKey; // 65-byte secp256k1 public key
@@ -400,6 +491,12 @@ class WalletRecord {
   final P256KeyPair pairingKey; // this phone's key, known to the device
   final String? deviceName;
   final bool hasMnemonic; // false when imported from a raw private key
+
+  /// Phone key share (protocol 4): where the phone's secret lives -
+  /// 'strongbox' or 'tee' (Android Keystore hardware), 'software' (app
+  /// storage) - or null for a wallet set up without one.
+  final String? share;
+  final String? shareAlias; // name of the share key on this phone
 
   String get deviceFingerprint => identityFingerprint(deviceIdentity);
 
@@ -413,6 +510,8 @@ class WalletRecord {
         pairingKey: pairingKey,
         deviceName: deviceName ?? this.deviceName,
         hasMnemonic: hasMnemonic,
+        share: share,
+        shareAlias: shareAlias,
       );
 
   Map<String, dynamic> toJson() => {
@@ -427,12 +526,15 @@ class WalletRecord {
         'pairing': toHex(pairingKey.privateKey),
         if (deviceName != null) 'deviceName': deviceName,
         'mnemonic': hasMnemonic,
+        if (share != null) 'share': share,
+        if (shareAlias != null) 'shareAlias': shareAlias,
       };
 
   factory WalletRecord.fromJson(Map<String, dynamic> json) {
-    if (json['v'] != version) {
+    // Version 3 records (no phone share) still work with firmware 4.
+    if (json['v'] != version && json['v'] != 3) {
       throw WalletRecordException(
-          'This wallet was set up with an older CheeseKeeper version. Flash firmware 3.x, '
+          'This wallet was set up with an older CheeseKeeper version. Flash firmware 4.x, '
           'then set the wallet up again and restore it from your recovery phrase.');
     }
     return WalletRecord(
@@ -445,6 +547,8 @@ class WalletRecord {
       pairingKey: P256KeyPair.fromPrivate(fromHex(json['pairing'] as String)),
       deviceName: json['deviceName'] as String?,
       hasMnemonic: json['mnemonic'] as bool? ?? true,
+      share: json['share'] as String?,
+      shareAlias: json['shareAlias'] as String?,
     );
   }
 }

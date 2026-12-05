@@ -1,12 +1,17 @@
 # Where CheeseKeeper could be new
 
-CheeseKeeper today is a sound but conventional design: the same building
-blocks as Blockstream Jade or a Ledger (key in the device, encrypted link,
-on-device decoding and display, button confirmation). That is the right
+> **Status: all four ideas below are implemented in firmware 4.0.0 /
+> protocol 4** (device core, PC simulator, in-app simulator, app, tests).
+> Wire details are in [PROTOCOL.md](PROTOCOL.md), the security reasoning in
+> [SECURITY.md](SECURITY.md). Each section ends with what was built.
+
+Up to firmware 3.x CheeseKeeper was a sound but conventional design: the same
+building blocks as Blockstream Jade or a Ledger (key in the device, encrypted
+link, on-device decoding and display, button confirmation). That is the right
 base, but nothing in it is new. This note lists small changes ("nudges") that
-would give it something no mainstream hardware wallet ships, checked against
-what we could find (December 2026). "Not found" means a few searches turned
-up nothing, not a patent search: do one before claiming novelty in public.
+give it something no mainstream hardware wallet ships, checked against what
+we could find (December 2026). "Not found" means a few searches turned up
+nothing, not a patent search: do one before claiming novelty in public.
 
 The common thread: the big hardware wallets defend the **key**. Most money is
 now lost to **scams the owner approves** - poisoned addresses, fake urgency,
@@ -45,6 +50,17 @@ where a compromised phone cannot switch the check off.
 two new screens, tests in ck_sim. The screen added in this round is what makes
 it usable.
 
+**Built (4.0.0).** The device keeps the last 64 recipients, encrypted under a
+key that needs the password and the device secret, and adds a recipient only
+after signing for it. Each `sign` is classified `known`, `new` or
+`lookalike` (at least 3 leading and 3 trailing hex digits shared with a
+known payee, or 8 at the two ends together). Screens: "SIGN?" (known),
+"NEW PAYEE" with a page asking to check every group, and "LOOKALIKE!" with a
+warning page and both addresses one above the other; a lookalike signs only
+after BOOT is held for 5 s ("HOLD 3s" countdown), a short press does nothing.
+The app shows the same verdict in its confirmation dialog. Code:
+`Device::classify`, `lookalikeScore` (firmware) and their Dart mirrors.
+
 ## 2. Cooling-off for new payees
 
 **Idea.** Above a limit chosen at setup, a first payment to a new recipient
@@ -68,6 +84,16 @@ non-custodial signer, was not found.
 **Caveat.** The ESP32 has no clock that survives power-off, so the delay is
 measured while the device stays on; that is enough against urgency, not
 against someone who can wait.
+
+**Built (4.0.0).** Settings → Protections → "Cooling-off for new payees"
+(Off, 10 min, 1 h, 24 h; the device accepts up to 24 h) needs the password and
+a button press ("CHANGE RULE? OFF → 1h"). With it on, the first request to a
+new or lookalike recipient starts the clock and is answered `cooling_off`
+("WAIT - send it again in 60:00"); the same recipient sent again after the
+delay, within the next hour, goes to the button. Known payees are never
+delayed. Lengthening the delay applies at once; shortening or switching it
+off waits out the current delay first. Simpler than the amount limit sketched
+above: every first payment waits, whatever the amount.
 
 ## 3. Borrow the phone's secure element ("pocket blind oracle")
 
@@ -93,6 +119,16 @@ channel, a protocol 4, and testing on real phones. It also makes the phone
 necessary for every payment (it already is in practice: only the paired phone
 can talk to the device).
 
+**Built (4.0.0).** New wallets get an HMAC-SHA256 key generated in the
+Android Keystore (StrongBox if the phone has one, else the TEE, usable only
+while the phone is unlocked; `android/.../KeyShare.kt`). The PBKDF2 output
+passes through it before `A` and `U` are derived, so the device needs the
+password *and* this phone. Where no keystore exists (web, desktop, tests)
+the app falls back to a random key in its storage and says so in Settings.
+The device stores which kind is in use (`share` in `info`). Not done yet: iOS
+Secure Enclave (no iOS build exists), and rate limiting by the phone's
+hardware beyond the screen lock.
+
 ## 4. A signing log the device cannot hide
 
 **Idea.** The device keeps a counter of signatures and a hash chain over
@@ -110,6 +146,14 @@ and shows a hash-chained log of its own signatures.
 **Cost.** Small: one counter and 32 bytes in NVS, one screen line, one check
 in the app.
 
+**Built (4.0.0).** Before releasing a signature the device writes
+`head = keccak256("ck-log-v4" ‖ head ‖ n ‖ keccak256(tx))` to flash (no
+signature if that write fails), returns `{n, head}` with the signature and in
+`info`, and shows "Signature #37 / log 9F2C1A3B" after signing and on the
+idle screen. The app keeps its own chain, recognises its own requests even if
+a reply was lost, and shows a red "signing log alert" on the dashboard and in
+Settings when the device signed something it did not ask for.
+
 ## What would not be new
 
 Device-generated seeds shown on the screen, duress PINs, multisig, Shamir
@@ -118,9 +162,10 @@ exist in shipping products. They may still be worth doing (device-side seed
 generation would remove the "setup happens on the phone" weakness in
 [SECURITY.md](SECURITY.md)), but not as a novelty claim.
 
-## Suggested order
+## Together
 
-1 (lookalike guard), then 4 (signing log): both small, both visible on the new
-screen, and together they make a clear story - *a cold wallet that defends
-your decisions, not only your key*. Then 3, which removes the biggest
-remaining hardware weakness. Treat 2 as an option users switch on.
+The four make one story - *a cold wallet that defends your decisions, not
+only your key*: the device knows whom you pay (1), slows down the payments
+scammers need (2), cannot be used without your phone (3), and cannot hide
+what it signed (4). Cooling-off is off by default; the other three are always
+on for wallets set up with firmware 4.

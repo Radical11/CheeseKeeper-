@@ -87,25 +87,81 @@ void screenSuite({String? skip}) {
       expect(s, contains('PAIRED'));
     }, skip: skip);
 
-    test('ETH payment: network, amount, full address, then fee and nonce', () async {
+    Uint8List sepoliaTx(int nonce) => ethTx(
+        chainId: 11155111, value: BigInt.from(5) * BigInt.from(10).pow(16), to: payee, nonce: nonce);
+
+    test('first payment to a payee: amount, full address, then a NEW PAYEE page', () async {
       final h = await start(autoButton: false);
       await wallet.provision(h, onButton: (_) => h.pressButton());
-      final tx = ethTx(
-          chainId: 11155111, value: BigInt.from(5) * BigInt.from(10).pow(16), to: payee, nonce: 7);
-      final signed = wallet.sign(h.client, tx, onButton: (_) {});
+      final signed = wallet.sign(h.client, sepoliaTx(7), onButton: (_) {});
       // Stay on the prompt long enough for its second page.
       await Future<void>.delayed(const Duration(milliseconds: 4600));
       await h.pressButton();
       await signed;
-      final s = await screens('SIGNED');
-      expect(s, contains('SIGN? SEPOLIA'));
+      final s = await screens('Signature #1');
+      expect(s, contains('NEW PAYEE SEPOLIA'));
+      expect(s, isNot(contains('SIGN? SEPOLIA')));
       expect(s, contains('0.05 ETH'));
       for (final line in addressLines(payee.hexEip55)) {
         expect(s, contains(line));
       }
+      expect(s, contains('Never paid from'));
+      expect(s, contains('1/3'));
+      expect(s, contains('2/3'));
+      expect(s, contains('SIGNED'));
+    }, skip: skip);
+
+    test('known payee: amount and address, then fee and nonce; the log advances', () async {
+      final h = await start(autoButton: false);
+      await wallet.provision(h, onButton: (_) => h.pressButton());
+      await wallet.sign(h.client, sepoliaTx(7), onButton: (_) => h.pressButton());
+      final signed = wallet.sign(h.client, sepoliaTx(8), onButton: (_) {});
+      await Future<void>.delayed(const Duration(milliseconds: 4600));
+      await h.pressButton();
+      final sig = await signed;
+      final s = await screens('Signature #2');
+      expect(s, contains('SIGN? SEPOLIA'));
       expect(s, contains('max fee 0.000063 ETH')); // 21000 gas x 3 gwei
-      expect(s, contains('nonce 7'));
+      expect(s, contains('nonce 8'));
       expect(s, contains('Plain transfer: no'));
+      expect(s, contains('2/2'));
+      // The idle screen shows the same log head as the app.
+      expect(s, contains('log ${sig.log!.short}'));
+    }, skip: skip);
+
+    test('lookalike payee: warning, both addresses, and a long hold to sign', () async {
+      final h = await start(autoButton: false);
+      await wallet.provision(h, onButton: (_) => h.pressButton());
+      await wallet.sign(h.client, sepoliaTx(7), onButton: (_) => h.pressButton());
+      // Same first and last characters as the payee, different in between.
+      final look = EthereumAddress.fromHex('0x5aae0c51d4f6a4e8b3a7c9e1f2d3b4a5c61beaed');
+      final signed = wallet.sign(
+          h.client, ethTx(chainId: 11155111, to: look, nonce: 8), onButton: (_) {});
+      await Future<void>.delayed(const Duration(milliseconds: 4600));
+      await h.buttonDown();
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      await h.buttonUp();
+      expect((await signed).payee, 'lookalike');
+      final s = await screens('Signature #2');
+      expect(s, contains('LOOKALIKE!'));
+      expect(s, contains('NOT the same'));
+      expect(s, contains('HOLD 1s'));
+      expect(s, contains('new'));
+      expect(s, contains('old'));
+    }, skip: skip);
+
+    test('cooling-off: the rule change and the wait are shown on the device', () async {
+      final h = await FirmwareSimHarness.start(
+          DeviceOptions(autoButton: true, screenDir: dir.path, coolUnitMs: 60000));
+      harnesses.add(h);
+      await wallet.provision(h);
+      expect(await h.client.setPolicy(wallet.keys.authKey, 60), 60);
+      var s = await screens('CHANGED');
+      expect(s, contains('CHANGE RULE?'));
+      expect(s, contains('Wait before paying'));
+      await expectLater(wallet.sign(h.client, sepoliaTx(7)), deviceError('cooling_off'));
+      s = await screens('WAIT');
+      expect(s, contains('Cooling-off'));
     }, skip: skip);
 
     test('known token: symbol and decimals come from the device', () async {
@@ -153,13 +209,15 @@ class TestWallet {
   final P256KeyPair pairing;
   late final Uint8List publicKey;
 
-  Future<Uint8List> provision(DeviceHarness h, {void Function(int)? onButton}) async {
+  Future<Uint8List> provision(DeviceHarness h,
+      {void Function(int)? onButton, String? share}) async {
     final pub = await h.client.provision(
       authKey: keys.authKey,
       unwrapKey: keys.unwrapKey,
       privateKey: Uint8List.fromList(privateKey),
       publicKey: publicKey,
       phonePairingKey: pairing.publicKey,
+      share: share,
       onButton: onButton,
     );
     h.pairing = pairing;
@@ -231,13 +289,13 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
     final tx = ethTx();
     final hash = eth.keccak256(tx);
 
-    test('fresh device: encrypted session, unprovisioned, protocol 3', () async {
+    test('fresh device: encrypted session, unprovisioned, protocol 4', () async {
       final h = await start();
       expect(h.client.hasSession, isTrue);
       final info = await h.client.info();
       expect(info.provisioned, isFalse);
       expect(info.paired, isFalse);
-      expect(info.protocol, 3);
+      expect(info.protocol, 4);
       expect(info.session, isTrue);
       expect(info.failures, 0);
       expect(info.requiresButton, isTrue);
@@ -566,6 +624,172 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
       await expectLater(h2.client.request({'cmd': 'provision', 'auth': 'abcd'}), deviceError('bad_param'));
     });
 
+    group('protocol 4', () {
+      // Same first 3 and last 3 hex digits as bob (0x000...0b0b00).
+      final bobLookalike = EthereumAddress.fromHex('0x000123456789abcdef0123456789abcdef011b00');
+      final carol = EthereumAddress.fromHex('0x7e5f4552091a69125d5dfcb7b8c2659029395bdf');
+
+      test('the lookalike rule matches the firmware', () {
+        expect(lookalikeScore(bobLookalike.addressBytes, bob.addressBytes), 6);
+        expect(lookalikeScore(bob.addressBytes, bob.addressBytes), 0);
+        expect(lookalikeScore(carol.addressBytes, bob.addressBytes), 0);
+      });
+
+      test('payee memory: the first payment is new, later ones are known', () async {
+        final h = await start();
+        await wallet.provision(h);
+        final first = await wallet.sign(h.client, tx);
+        expect(first.payee, 'new');
+        expect(h.client.lastButtonRequest!.payee, 'new');
+        final again = await wallet.sign(h.client, ethTx(nonce: 1));
+        expect(again.payee, 'known');
+        expect(h.client.lastButtonRequest!.payee, 'known');
+        // A token transfer to bob pays bob too.
+        expect((await wallet.sign(h.client, tokenTx(BigInt.one))).payee, 'known');
+        // The list survives a reboot (stored encrypted under the password).
+        await h.reboot();
+        expect((await wallet.sign(h.client, ethTx(nonce: 2))).payee, 'known');
+        expect((await wallet.sign(h.client, ethTx(to: carol))).payee, 'new');
+      });
+
+      test('a lookalike payee needs the button held; a short press does nothing', () async {
+        final h = await start(const DeviceOptions(holdMs: 600));
+        await wallet.provision(h, onButton: (_) => h.pressButton());
+        await wallet.sign(h.client, tx, onButton: (_) => h.pressButton());
+        final asked = Completer<void>();
+        var done = false;
+        final signed = wallet.sign(h.client, ethTx(to: bobLookalike, nonce: 1),
+            onButton: (_) => asked.complete());
+        unawaited(signed.then((_) => done = true, onError: (_) => done = true));
+        await asked.future.timeout(const Duration(seconds: 5));
+        final req = h.client.lastButtonRequest!;
+        expect(req.payee, 'lookalike');
+        expect(req.like, bob.hex);
+        expect(req.holdMs, 600);
+        await h.pressButton();
+        await Future<void>.delayed(const Duration(milliseconds: 900));
+        expect(done, isFalse, reason: 'a short press must not sign a lookalike');
+        await h.buttonDown();
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        await h.buttonUp();
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+        expect(done, isFalse, reason: 'letting go early must not sign');
+        await h.buttonDown();
+        await Future<void>.delayed(const Duration(milliseconds: 900));
+        await h.buttonUp();
+        final sig = await signed.timeout(const Duration(seconds: 5));
+        expect(sig.payee, 'lookalike');
+        DeviceSigner.recoverable(
+            eth.keccak256(ethTx(to: bobLookalike, nonce: 1)), sig.signature, wallet.publicKey);
+      });
+
+      test('signing log: a hash chain over every signature, kept across reboots', () async {
+        final h = await start();
+        await wallet.provision(h);
+        var info = await h.client.info();
+        var head = logGenesis(wallet.publicKey);
+        expect(info.log!.count, 0);
+        expect(info.log!.head, head);
+        final txs = [tx, ethTx(nonce: 1), tokenTx(BigInt.from(5))];
+        for (var i = 0; i < txs.length; i++) {
+          final sig = await wallet.sign(h.client, txs[i]);
+          head = logNext(head, i + 1, eth.keccak256(txs[i]));
+          expect(sig.log!.count, i + 1);
+          expect(sig.log!.head, head);
+        }
+        // Refusals and wrong passwords do not touch the log.
+        await expectLater(wallet.sign(h.client, ethTx(data: fromHex('d0e30db0'))),
+            deviceError('unsupported_tx'));
+        await expectLater(other.sign(h.client, tx), deviceError('bad_proof'));
+        await h.reboot();
+        info = await h.client.info();
+        expect(info.log!.sameAs(SigningLogState(3, head)), isTrue);
+      });
+
+      test('the device records whether the password keys include a phone share', () async {
+        final h = await start();
+        await wallet.provision(h, share: 'hardware');
+        final info = await h.client.info();
+        expect(info.share, 'hardware');
+        expect(info.coolMinutes, 0);
+        expect(info.cooling, isEmpty);
+        final h2 = await start();
+        await wallet.provision(h2);
+        expect((await h2.client.info()).share, 'none');
+        final h3 = await start();
+        await expectLater(
+            wallet.provision(h3, share: 'cloud'), deviceError('bad_param'));
+      });
+
+      test('cooling-off: a new payee waits; known payees do not', () async {
+        final h = await start(const DeviceOptions(autoButton: true, coolUnitMs: 100));
+        await wallet.provision(h);
+        await wallet.sign(h.client, tx); // bob is known before the rule
+        var prompts = 0;
+        expect(await h.client.setPolicy(wallet.keys.authKey, 2, onButton: (_) => prompts++), 2);
+        expect(prompts, 1, reason: 'changing the rule needs the button');
+        expect((await h.client.info()).coolMinutes, 2);
+        // Known payee: straight to the button.
+        expect((await wallet.sign(h.client, ethTx(nonce: 1))).payee, 'known');
+        // New payee: the first request starts the clock.
+        final carolTx = ethTx(to: carol, nonce: 2);
+        try {
+          await wallet.sign(h.client, carolTx);
+          fail('a new payee must wait');
+        } on CkDeviceException catch (e) {
+          expect(e.code, 'cooling_off');
+          expect(e.retryMs, inInclusiveRange(1, 200));
+          expect(e.payee, 'new');
+          expect(e.coolMinutes, 2);
+        }
+        final waiting = (await h.client.info()).cooling;
+        expect(waiting, hasLength(1));
+        expect(waiting.single.to, carol.hex);
+        // Asking again early does not restart the clock.
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await expectLater(wallet.sign(h.client, carolTx), deviceError('cooling_off'));
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        final sig = await wallet.sign(h.client, carolTx);
+        expect(sig.payee, 'new');
+        expect((await h.client.info()).cooling, isEmpty);
+        expect((await wallet.sign(h.client, ethTx(to: carol, nonce: 3))).payee, 'known');
+        // A lookalike counts as new.
+        await expectLater(
+            wallet.sign(h.client, ethTx(to: bobLookalike, nonce: 4)), deviceError('cooling_off'));
+        expect((await h.client.info()).failures, 0, reason: 'waiting is not a wrong password');
+      });
+
+      test('cooling-off: stricter at once, weaker only after the current delay', () async {
+        final h = await start(const DeviceOptions(autoButton: true, coolUnitMs: 100));
+        await wallet.provision(h);
+        expect(await h.client.setPolicy(wallet.keys.authKey, 2), 2);
+        expect(await h.client.setPolicy(wallet.keys.authKey, 3), 3, reason: 'stricter: at once');
+        try {
+          await h.client.setPolicy(wallet.keys.authKey, 0);
+          fail('switching it off must wait');
+        } on CkDeviceException catch (e) {
+          expect(e.code, 'cooling_off');
+          expect(e.retryMs, inInclusiveRange(1, 300));
+          expect(e.coolMinutes, 3);
+        }
+        final waiting = (await h.client.info()).cooling;
+        expect(waiting.single.coolMinutes, 0);
+        expect((await h.client.info()).coolMinutes, 3, reason: 'still in force while waiting');
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        expect(await h.client.setPolicy(wallet.keys.authKey, 0), 0);
+        expect((await h.client.info()).coolMinutes, 0);
+        // Off: a new payee goes straight to the button.
+        expect((await wallet.sign(h.client, ethTx(to: carol))).payee, 'new');
+        // The proof is bound to the number of minutes.
+        final c = await h.client.request({'cmd': 'challenge'});
+        final proof = policyProof(wallet.keys.authKey, fromHex(c['nonce'] as String), 60);
+        await expectLater(
+            h.client.request({'cmd': 'policy', 'proof': toHex(proof), 'coolMin': 1}),
+            deviceError('bad_proof'));
+        await expectLater(h.client.setPolicy(wallet.keys.authKey, 100000), deviceError('bad_param'));
+      });
+    });
+
     group('session', () {
       // Drives the handshake by hand so the test controls every byte.
       Future<SecureSession> manualHello(DeviceHarness h) async {
@@ -587,7 +811,7 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
         final s = await manualHello(h);
         final r = await h.raw(s.seal('{"id":2,"cmd":"info"}'));
         expect(r.containsKey('c'), isTrue, reason: 'reply must be encrypted');
-        expect(openReply(s, r)['proto'], 3);
+        expect(openReply(s, r)['proto'], 4);
       });
 
       test('a tampered message closes the session', () async {

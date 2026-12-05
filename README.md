@@ -19,21 +19,37 @@ signature.
 - A 12-word recovery phrase (BIP39, MetaMask/Ledger compatible) restores
   everything if you lose both.
 
+Firmware 4 adds four protections no mainstream hardware wallet ships
+([docs/NOVELTY.md](docs/NOVELTY.md)):
+
+- **The device remembers whom you paid.** A first payment shows **NEW
+  PAYEE**; an address that only *looks like* one you paid (address
+  poisoning) shows **LOOKALIKE!** and needs the button held for 5 s.
+- **Cooling-off.** Optionally, a first payment to a new address waits
+  (10 min to 24 h) before the device signs it; switching that off waits too.
+- **Your phone is a second key.** The password keys mix in a secret from
+  the phone's secure hardware (StrongBox / TEE): password + device is not
+  enough, and copied app data cannot be used to guess the password.
+- **A signing log the device cannot hide.** Every signature extends a hash
+  chain the phone checks; if the device signed something your phone did not
+  ask for, the app shows an alert.
+
 ```
- password ─PBKDF2 600k─► P ─┬─► A = HMAC(P,"ck-auth-v3")    password proofs (device checks them)
-                            └─► U = HMAC(P,"ck-unwrap-v3")  sent only with a sign request
+ password ─PBKDF2 600k─► P ─(phone keystore HMAC)─► P' ─┬─► A = HMAC(P',"ck-auth-v3")    password proofs
+                                                         └─► U = HMAC(P',"ck-unwrap-v3")  sent only with a sign request
  ESP32:  S = random secret (never leaves)
          wallet key stored as AES-256-GCM( K = HMAC(U, "ck-wrap-v3" ‖ S) )
  phone ⇄ device: encrypted session, P-256 ECDH with the pinned device identity
                  and (once paired) the phone's pairing key, AES-GCM
  payment: phone → unsigned tx + proof + U ─► device decodes it, refuses non-transfers,
-          shows "Send X to Y" ─(BOOT pressed)─► signature + its reading ─► phone checks, broadcasts
+          shows "Send X to Y" + KNOWN / NEW PAYEE / LOOKALIKE ─(BOOT pressed)─►
+          log head extended ─► signature + its reading + log ─► phone checks, broadcasts
 ```
 
 Details: [docs/SECURITY.md](docs/SECURITY.md) (threat model, limits),
-[docs/PROTOCOL.md](docs/PROTOCOL.md) (wire protocol) and
-[docs/NOVELTY.md](docs/NOVELTY.md) (what is standard here, and four directions
-that would make it new).
+[docs/PROTOCOL.md](docs/PROTOCOL.md) (wire protocol, version 4) and
+[docs/NOVELTY.md](docs/NOVELTY.md) (what is standard here, and the four
+protections that are new).
 
 ## Wallet features
 
@@ -52,6 +68,9 @@ that would make it new).
   specific amount or token. *Send* scans or pastes the same format.
 - **History:** per network, with status from the chain and links to the
   block explorer.
+- **Protections:** payee memory with a lookalike guard, optional
+  cooling-off for new payees, phone key share, signing-log check (all in
+  *Settings → Protections*).
 - **Security:** auto-lock after 1–60 minutes idle or one minute in the
   background, recovery-phrase check, screenshots blocked and Android backups
   disabled in release builds.
@@ -184,16 +203,23 @@ flutter test                                                       # all tests
   factory reset, malformed input.
 - `test/wallet_logic_test.dart`: amounts, EIP-681 requests, ERC-20 encoding,
   network URL policy, transaction building, history format.
+- `test/wallet_v4_test.dart`: protocol 4 through the app's wallet service:
+  the phone key share (the password alone no longer works), the phone's
+  copy of the signing log (spots signatures it did not ask for, recognises
+  its own lost replies), cooling-off, and cleanup on erase.
 - `test/chain_integration_test.dart`: on a local chain, creates a wallet in
   the device, funds it, sends ETH (EIP-1559) and an ERC-20 token signed by
   the device, and checks balances, history and the wrong-chain guard
   (skipped when no chain is running).
 
-The protocol suite also covers protocol 3: only the paired phone gets a
-session, the device decodes what it signs (ETH, ERC-20, legacy, a 256-bit
-two-block transaction) and refuses contract calls, approvals, creation,
-pre-EIP-155 and malformed encodings, with the app's parser agreeing on every
-case.
+The protocol suite also covers protocols 3 and 4: only the paired phone
+gets a session, the device decodes what it signs (ETH, ERC-20, legacy, a
+256-bit two-block transaction) and refuses contract calls, approvals,
+creation, pre-EIP-155 and malformed encodings, with the app's parser agreeing
+on every case; payees are classified new / known / lookalike (a short press
+does not sign a lookalike, a 5 s hold does), cooling-off delays new payees
+and weaker rules, and the signing log follows its hash chain across reboots.
+The screen suite checks the OLED text the firmware draws for each of these.
 
 ## Status and limits
 

@@ -3,12 +3,43 @@ import 'package:provider/provider.dart';
 
 import '../../core/chain/networks.dart';
 import '../../core/crypto/ck_crypto.dart' show defaultKdfIterations;
+import '../../core/crypto/phone_share.dart';
 import '../../core/device/ck_protocol.dart';
 import '../../core/device/device_manager.dart';
 import '../../core/services/chain_service.dart';
 import '../../core/services/wallet_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/signing_log_alert.dart';
+
+/// Cooling-off choices offered in settings (minutes; the device accepts
+/// anything up to 24 h).
+const coolingChoices = [0, 10, 60, 1440];
+
+/// "Off", "10 min", "1 h", "1 h 30 min".
+String coolingText(int m) => m == 0
+    ? 'Off'
+    : m < 60
+        ? '$m min'
+        : m % 60 == 0
+            ? '${m ~/ 60} h'
+            : '${m ~/ 60} h ${m % 60} min';
+
+/// The device screen's short form: "OFF", "10m", "1h", "1h30".
+String coolingDeviceText(int m) => m == 0
+    ? 'OFF'
+    : m < 60
+        ? '${m}m'
+        : m % 60 == 0
+            ? '${m ~/ 60}h'
+            : '${m ~/ 60}h${(m % 60).toString().padLeft(2, '0')}';
+
+String _wait(int ms) {
+  final s = (ms / 1000).ceil();
+  if (s < 60) return '$s s';
+  final m = (s / 60).ceil();
+  return m < 60 ? '$m min' : '${m ~/ 60} h ${m % 60} min';
+}
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
@@ -180,6 +211,126 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Future<void> _setCooling(int minutes) async {
+    final dm = context.read<DeviceManager>();
+    final current = dm.info?.coolMinutes ?? 0;
+    if (minutes == current) return;
+    final weaker = minutes < current;
+    final password = await askPassword(
+      context,
+      title: weaker ? 'Shorten cooling-off' : 'Lengthen cooling-off',
+      action: 'Continue',
+      message: weaker
+          ? 'Shortening or switching off the delay itself waits out the current delay '
+              '(${coolingText(current)}): the device accepts it only when you ask again after that.'
+          : 'A longer delay applies at once.',
+    );
+    if (password == null || password.isEmpty || !mounted) return;
+    final session = context.read<WalletSession>();
+    setState(() => _busy = true);
+    try {
+      final client = await _client();
+      if (!mounted) return;
+      final prompt = ButtonPrompt(context,
+          action: 'change the rule',
+          check: 'CHANGE RULE?\n${coolingDeviceText(current)} → ${coolingDeviceText(minutes)}',
+          onCancel: client.cancel);
+      final now = await WalletService.setCoolingOff(
+        client: client,
+        record: session.record!,
+        password: password,
+        minutes: minutes,
+        onButton: prompt.show,
+      ).whenComplete(prompt.close);
+      await dm.refreshInfo();
+      _snack(now == 0
+          ? 'Cooling-off is off: new payees can be paid at once.'
+          : 'First payments to new payees now wait ${coolingText(now)}.');
+    } on CkDeviceException catch (e) {
+      if (e.code == 'cooling_off') {
+        try {
+          await dm.refreshInfo();
+        } catch (_) {}
+      }
+      _snack(e.message);
+    } catch (e) {
+      _snack(e.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  List<Widget> _protections(DeviceManager dm, WalletSession session, ThemeData theme) {
+    final info = dm.info;
+    final record = session.record;
+    final cool = info?.coolMinutes;
+    final share = record == null ? null : PhoneShare.of(record);
+    return [
+      // Cooling-off for new payees.
+      Row(children: [
+        const Expanded(child: Text('Cooling-off for new payees')),
+        if (cool == null)
+          Text('connect to see', style: theme.textTheme.bodySmall)
+        else
+          DropdownButton<int>(
+            value: cool,
+            items: [
+              for (final m in {...coolingChoices, cool}.toList()..sort())
+                DropdownMenuItem(value: m, child: Text(coolingText(m))),
+            ],
+            onChanged: _busy ? null : (m) => _setCooling(m!),
+          ),
+      ]),
+      Text(
+        'The first payment to an address this device never paid waits this long: the device '
+        'starts the clock and signs when you send it again later. Payees you paid before are '
+        'not delayed.',
+        style: theme.textTheme.bodySmall,
+      ),
+      for (final c in info?.cooling ?? const <CoolingRequest>[])
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: MessageBanner(
+            c.to != null
+                ? 'Waiting: first payment to ${shortAddress(c.to!)}${c.readyMs > 0 ? ', ready in ${_wait(c.readyMs)}' : ': ready, send it again now'}.'
+                : 'Waiting: cooling-off ${coolingText(c.coolMinutes ?? 0)}${c.readyMs > 0 ? ', ready in ${_wait(c.readyMs)}' : ': ready, confirm it again now'}.',
+            isError: false,
+          ),
+        ),
+      const Divider(height: 28),
+      // Signing log.
+      DetailRow(
+        'Signing log',
+        info?.log == null
+            ? (dm.isConnected ? 'not reported (firmware 3)' : 'connect to see')
+            : '${info!.log!.count} signature${info.log!.count == 1 ? '' : 's'} · log ${info.log!.short}',
+        mono: true,
+        sub: 'The device chains every signature it makes. This phone keeps its own copy and '
+            'warns you if the device ever signed something it did not ask for.',
+      ),
+      const SigningLogAlert(),
+      const Divider(height: 28),
+      // Phone key share.
+      if (share == null)
+        const DetailRow('Phone key share', 'none',
+            sub: 'This wallet was set up before phone key shares: the password alone unlocks the '
+                'device. Set it up again from your recovery phrase to add one.')
+      else
+        FutureBuilder<String>(
+          future: share.describe(),
+          builder: (context, snap) => DetailRow(
+            'Phone key share',
+            snap.data == null || snap.data == share.kind ? share.kind : '${share.kind} (${snap.data})',
+            sub: share.kind == 'hardware'
+                ? 'A key in this phone\'s secure hardware is mixed into your password: the device '
+                    'needs this phone too, and copied app data is useless for guessing the password.'
+                : 'A random key kept with this app\'s data is mixed into your password (this phone '
+                    'has no secure keystore the app can use).',
+          ),
+        ),
+    ];
+  }
+
   void _snack(String msg) {
     if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
@@ -268,6 +419,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: const Text('Connect'),
               ),
           ]),
+          SectionCard(
+              title: 'PROTECTIONS', icon: Icons.policy_outlined, children: _protections(dm, session, theme)),
           SectionCard(title: 'SECURITY', icon: Icons.shield_outlined, children: [
             OutlinedButton.icon(
               onPressed: _checkPhrase,

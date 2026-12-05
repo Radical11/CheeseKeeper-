@@ -1,4 +1,4 @@
-# CheeseKeeper security model (protocol 3)
+# CheeseKeeper security model (protocol 4)
 
 CheeseKeeper is a hobby/educational hardware wallet. It has **not been
 audited**. This page explains what it protects against, what it does not, and
@@ -12,8 +12,12 @@ how to harden it. Wire-level details are in [PROTOCOL.md](PROTOCOL.md).
 | Device secret `S` | ESP32 flash | 32 random bytes mixed into the key that encrypts the wallet key. Never leaves the device |
 | Password verifier `A` | ESP32 flash | Lets the device check password proofs |
 | Phone pairing public key | ESP32 flash | The one phone allowed to open a session |
-| Password | your head | Turned into `A` and the unwrap key `U` with PBKDF2-SHA256, 600 000 iterations |
-| Wallet record | phone (app-private storage, backups off) | Address, public key, salt, iteration count, pinned device identity, the phone's pairing private key. **No wallet secret** |
+| Payee list | ESP32 flash, AES-256-GCM encrypted under a key from `U` and `S` | The last 64 addresses the device paid. Readable only with the password |
+| Signing log head | ESP32 flash | Count and hash chain over every signature. Copy on the phone |
+| Cooling-off policy | ESP32 flash | Minutes a first payment to a new address waits (0 = off) |
+| Password | your head | Turned into `A` and the unwrap key `U` with PBKDF2-SHA256, 600 000 iterations, mixed with the phone key share |
+| Phone key share `K` | Android Keystore (StrongBox or TEE) | HMAC key that never leaves the phone's secure hardware; works only while the phone is unlocked. Software fallback where there is no keystore |
+| Wallet record | phone (app-private storage, backups off) | Address, public key, salt, iteration count, pinned device identity, the phone's pairing private key, the name of the share key. **No wallet secret** |
 | Recovery phrase | paper, offline | BIP39, path `m/44'/60'/0'/0/0`. Restores everything |
 
 The phone handles the wallet private key only during setup (generated or
@@ -25,11 +29,14 @@ compares, and wipes).
 
 | Attacker has | Result |
 |---|---|
-| Your phone (unlocked or not) | The record holds no wallet key. With the pairing key the thief can talk to your device, but still needs the password and a physical BOOT press, and gets 10 tries |
-| Your phone's storage, copied | Salt, iteration count and the pairing key, but no verifier: a password guess cannot be checked offline without the device |
-| The device alone | Needs the password, and from someone in radio range it cannot even be asked: only the paired phone can open a session. Holding BOOT 10 s erases it rather than unlocking it |
-| Device + flash readout (USB, no flash encryption) | Gets `A`, `S` and the wrapped key: **offline password guessing becomes possible** (each guess costs 600 000 PBKDF2 rounds). A strong password is the defence; enable flash and NVS encryption (below) |
-| Malware on the phone, device nearby | Can capture the password as you type it and ask the device to sign. The device still needs a **physical BOOT press**, and since protocol 3 it signs only a plain ETH or ERC-20 transfer it decodes itself: no bare hashes, token approvals, permits or other contract calls, which is how most wallet drainers work. What remains possible: a transfer to the attacker's address presented as yours. **With the OLED fitted** the device shows the real network, amount and full recipient address from its own decoding before you press: check it against the address you meant to pay. Without a screen it only prints them on its serial console, and an unexpected "press the button" prompt is an attack |
+| Your phone (unlocked or not) | The record holds no wallet key. With the pairing key and the unlocked phone the thief can talk to your device, but still needs the password and a physical BOOT press, and gets 10 tries |
+| Your phone's storage, copied | Salt, iteration count and the pairing key, but no verifier and no share key (it stays in the keystore): a password guess cannot be checked offline |
+| Your password (watched, phished) and the device, but not your phone | Not enough with a phone key share: `A` and `U` also need `K`, which only your phone's secure hardware can use |
+| The device alone | Needs the password and the phone share, and from someone in radio range it cannot even be asked: only the paired phone can open a session. Holding BOOT 10 s erases it rather than unlocking it |
+| Device + flash readout (USB, no flash encryption) | Gets `A`, `S` and the wrapped key. Without a phone share **offline password guessing becomes possible** (each guess costs 600 000 PBKDF2 rounds); with a hardware share each guess also needs your phone's keystore, which the attacker does not have. Enable flash and NVS encryption anyway (below) |
+| Malware on the phone, device nearby | Can capture the password as you type it and use the phone's key share and ask the device to sign. The device still needs a **physical BOOT press**, and it signs only a plain ETH or ERC-20 transfer it decodes itself: no bare hashes, token approvals, permits or other contract calls, which is how most wallet drainers work. What remains possible: a transfer to the attacker's address presented as yours. The attacker's address is one the device never paid, so it shows **NEW PAYEE** (or **LOOKALIKE!** with a 5 s hold if it imitates one you paid), and with cooling-off on, the device will not sign it before the delay. **With the OLED fitted** the device shows the real network, amount and full recipient address from its own decoding before you press: check it against the address you meant to pay. Without a screen it only prints them on its serial console, and an unexpected "press the button" prompt is an attack |
+| Someone who can make you hurry ("pay now or lose it") | Cooling-off: a first payment to a new address waits (10 min to 24 h, your choice), and switching the rule off waits too |
+| Someone who used the device behind your back (password + share + button) | The signing log on the device moved without your phone: the app shows a **signing log alert** the next time it connects |
 | Radio eavesdropper | Sees only the `hello` handshake and AES-GCM ciphertext. Session keys need the device's identity key (and, once paired, the phone's pairing key); proofs are single-use and bound to the action and the transaction |
 | Active radio attacker (impostor device) | Before pairing: could pose as your device. Compare the fingerprint the app shows with the ID on the device's screen (the pairing prompt shows it) or serial console. After pairing: refused (`wrong_device`) because its identity key differs |
 | Active radio attacker (fake phone) | Before pairing: could pair first (you would notice: your own pairing then fails with `already_provisioned`). After pairing: cannot open a session, so cannot guess passwords or trigger the self-wipe |
@@ -68,9 +75,25 @@ compares, and wipes).
   The device shows the same fingerprint on its screen (idle and on the
   pairing prompt) and prints it on the USB serial console at boot. Check
   they match when you pair.
-- **Physical confirmation.** Pairing, signing and wiping all need BOOT
-  pressed within 30 s while the LED blinks fast. Holding BOOT for 10 s
-  factory-resets the device (new identity key, paired phone forgotten).
+- **Physical confirmation.** Pairing, signing, changing the cooling-off
+  rule and wiping all need BOOT pressed within 30 s while the LED blinks
+  fast. A payment to a lookalike address needs BOOT *held* for 5 s. Holding
+  BOOT for 10 s factory-resets the device (new identity key, paired phone
+  forgotten).
+- **The device remembers whom you paid.** Its encrypted payee list lets it
+  mark a recipient as known, new, or a lookalike of one you paid (same first
+  and last characters: address poisoning). That judgement is made on the
+  device, from its own decoding, so a compromised phone cannot fake it.
+- **Cooling-off.** An optional delay for first payments to new addresses,
+  enforced by the device. Lengthening it applies at once; shortening it waits
+  out the current delay.
+- **A log the device cannot hide.** Every signature extends a keccak hash
+  chain in flash before it is released; the phone keeps its own copy and
+  notices signatures it did not ask for.
+- **Phone key share.** The password keys mix in an HMAC key held in the
+  phone's StrongBox or TEE (a "blind oracle" in your pocket, without a
+  server): password + device is not enough, and copied app data cannot be
+  used to guess the password.
 - **Self-test.** At boot the device checks HMAC-SHA256 (RFC 4231),
   keccak-256, the RNG, AES-GCM (round trip and tamper rejection) and ECDH. It
   refuses to run on failure. The radio starts before key generation because
@@ -94,13 +117,18 @@ compares, and wipes).
 |---|---|---|---|---|
 | Key isolated from the phone/PC | yes | yes | yes | yes |
 | Shows the transaction on the device | yes with the optional OLED (full address, amount, fee); else serial console only | yes, own screen | yes, own screen | no (phone shows it) |
-| Stored secrets survive a chip readout | only with flash + NVS encryption, and not against fault injection | yes, secure element | yes, with a remote PIN server ("blind oracle") | yes, secure element |
+| Stored secrets survive a chip readout | the password does with a hardware phone share (the phone's keystore is the oracle); the device alone only with flash + NVS encryption | yes, secure element | yes, with a remote PIN server ("blind oracle") | yes, secure element |
 | Signs arbitrary contract calls | never | yes, after showing what it can decode | n/a (Bitcoin only) | yes |
+| Flags new and lookalike recipients on the device | yes, from its own payee list | no | no | no |
+| Cooling-off for new recipients | yes, enforced by the device | no | no | no |
+| Tamper-evident signing log | yes, hash chain checked by the phone | no | no | no |
 | Hardware | any ESP32 board + its BOOT button (+ a 3 USD OLED) | custom | ESP32 + screen + camera | NFC smart card |
 
 CheeseKeeper is closest to Jade (ESP32, BLE, companion app). With the OLED
-it matches Jade's on-device display; it lacks Jade's PIN server, and in
-exchange it refuses every transaction it cannot fully read.
+it matches Jade's on-device display; instead of Jade's PIN server it uses the
+phone's secure hardware as the oracle, and it refuses every transaction it
+cannot fully read. See [NOVELTY.md](NOVELTY.md) for the ideas that set it
+apart.
 
 ## Known limits (read before using real funds)
 
@@ -109,10 +137,11 @@ exchange it refuses every transaction it cannot fully read.
    a compromised phone can no longer show you one recipient while the device
    pays another - provided you read the device's screen before pressing BOOT.
    Without it the device can only print them on its serial console. The
-   screen does not help if you yourself pasted the wrong address (address
-   poisoning): compare the whole address, not its first and last characters.
-   The device has one button, so it cannot scroll or let you reject
-   explicitly: letting the 30 s run out refuses.
+   lookalike guard catches addresses that imitate one *this device* paid
+   (64 most recent); it cannot know addresses you paid from elsewhere, and
+   an attacker's address with no likeness shows simply as NEW PAYEE. The
+   device has one button, so it cannot scroll or let you reject explicitly:
+   letting the 30 s run out refuses.
 2. **ESP32 flash is not encrypted by default.** Someone with the device and a
    USB cable can read flash and then guess the password offline. Enable
    *flash encryption*, *NVS encryption* (the secrets live in NVS, which flash
@@ -126,16 +155,24 @@ exchange it refuses every transaction it cannot fully read.
 3. **Pairing is trust on first use.** If you skip the fingerprint check, an
    impostor present at pairing time could receive your key.
 4. **The pairing key is in app storage, not the Android Keystore.** It only
-   decides which phone may talk to the device; the password and the button
-   are still required.
-5. **The simulator is not secure.** Debug builds (and web demo builds made
+   decides which phone may talk to the device; the password, the phone key
+   share and the button are still required. The share is in the keystore;
+   on platforms without one (web, desktop) it falls back to app storage and
+   the settings page says so.
+5. **Losing the phone means a fresh setup.** The share key cannot be copied
+   to a new phone. Restore from the recovery phrase onto a new phone and a
+   factory-reset (or new) device.
+6. **Cooling-off state is in RAM.** A reboot forgets which payments were
+   waiting; that only makes them start waiting again. The policy itself is
+   in flash.
+7. **The simulator is not secure.** Debug builds (and web demo builds made
    with `--dart-define=CK_ALLOW_SIMULATOR=true`) offer a "Simulated
    CheeseKeeper" that runs inside the app. Release phone builds do not.
-6. **RPC privacy.** The node you use (a public node by default) sees your
+8. **RPC privacy.** The node you use (a public node by default) sees your
    address and IP. Plain `http://` is allowed only for this machine and
    private LAN addresses (for a local dev chain); everything else must use
    `https://`. Android permits cleartext traffic for that reason.
-7. **No audit, no warranty.** Start on Sepolia or a local chain. The app warns
+9. **No audit, no warranty.** Start on Sepolia or a local chain. The app warns
    before switching to Ethereum mainnet.
 
 ## Reporting

@@ -1,4 +1,4 @@
-# CheeseKeeper device protocol (version 3)
+# CheeseKeeper device protocol (version 4)
 
 The app and the ESP32 exchange newline-terminated JSON objects over one
 Bluetooth LE GATT service. The same protocol runs over stdin/stdout in the
@@ -16,6 +16,26 @@ password proof and the full unsigned transaction: the device hashes and
 decodes it itself, refuses anything but a plain ETH or ERC-20 transfer,
 prints what it is about to sign, and signs (secp256k1) only after its BOOT
 button is pressed.
+
+Version 4 adds four protections on top: the device remembers whom it paid
+and flags new and lookalike recipients itself; it can hold back first
+payments to new recipients (cooling-off); it keeps a hash-chained log of
+everything it signed; and the password keys can include a secret held in the
+phone's secure hardware.
+
+## What changed from version 3
+
+| | Version 3 | Version 4 |
+|---|---|---|
+| Recipients | every payment looks the same | the device keeps an encrypted list of addresses it paid and marks each payment `known`, `new` or `lookalike`; a lookalike needs the button **held** (5 s) |
+| Cooling-off | – | `policy` sets a delay (0 to 24 h) for first payments to new recipients; weakening it waits out the current delay |
+| Signing log | – | each signature extends a keccak hash chain before it is released; `info` and `sign` report `{n, head}` |
+| Password keys | from the password | from the password and, optionally, a key in the phone's secure hardware (`share`) |
+| Firmware | 3.x | 4.x (keeps a 3.x device's wallet: no new setup needed) |
+
+A 4.x device works with a version 3 wallet record: there is no phone share,
+the payee list starts empty and the log starts from the wallet key. The app
+refuses firmware 3.x (`old_firmware`).
 
 ## What changed from version 2
 
@@ -127,6 +147,24 @@ A = HMAC(P, "ck-auth-v3")       proves the password to the device
 U = HMAC(P, "ck-unwrap-v3")     lets the device open the wallet key
 ```
 
+With a phone key share (version 4, the default for new wallets) `P` is first
+mixed with a key `K` that the phone keeps in its secure hardware (Android
+Keystore: StrongBox, else TEE; `lib/core/crypto/phone_share.dart`):
+
+```
+q  = HMAC-SHA256(K, HMAC(P, "ck-share-in-v4"))   computed inside the keystore
+P' = HMAC(P, "ck-share-v4" ‖ q)
+A  = HMAC(P', "ck-auth-v3"),  U = HMAC(P', "ck-unwrap-v3")
+```
+
+`K` cannot be exported, so the password is useless without this phone, and
+copied app data cannot be used to test passwords offline. The device cannot
+tell the difference; `provision` tells it whether a share is in use
+(`share`: `hardware`, `software` or `none`) and `info` reports it back. Where
+no keystore is available (web, desktop) the app uses a random key kept with
+its data (`software`). The recovery phrase does not depend on `K`: a lost
+phone means restoring onto a new phone and device.
+
 `A` and `U` are wiped from memory after each request.
 
 ## Commands
@@ -137,18 +175,26 @@ Every request has a `cmd` and an integer `id`, echoed in the response.
 |---|---|---|---|
 | `info` | – | no | status (below); plaintext or sealed |
 | `hello` | `epk` | no | handshake (above); plaintext |
-| `provision` | `auth` = A, `unwrap` = U, `key` = wallet private key (32 bytes), `pub` = its secp256k1 public key (65 bytes), `phone` = the phone's P-256 pairing public key (65 bytes) | yes | `pub` |
+| `provision` | `auth` = A, `unwrap` = U, `key` = wallet private key (32 bytes), `pub` = its secp256k1 public key (65 bytes), `phone` = the phone's P-256 pairing public key (65 bytes), `share` = `hardware` / `software` / `none` (optional) | yes | `pub` |
 | `challenge` | – | no | `nonce`: hex(16) |
 | `verify` | `proof` | no | `{"ok":true}` (login) |
-| `sign` | `proof`, `unwrap` = U, `tx` = the unsigned transaction (hex, ≤ 400 bytes) | yes | `sig`: hex(64) = r ‖ s, `tx`: the device's reading (below) |
+| `sign` | `proof`, `unwrap` = U, `tx` = the unsigned transaction (hex, ≤ 400 bytes) | yes (held for a lookalike) | `sig`: hex(64) = r ‖ s, `tx`: the device's reading (below), `payee`, `log` |
+| `policy` | `proof`, `coolMin` (0 to 1440) | yes | `coolMin` now in force |
 | `wipe` | `proof` | yes | `wiped: true` |
 | `cancel` | – | no | `{"ok":true}`; the pending request gets `cancelled` |
 
 ```json
 → {"id":7,"cmd":"info"}
-← {"id":7,"ok":true,"fw":"3.1.0","proto":3,"provisioned":true,"paired":true,"failures":0,
-   "maxFailures":10,"lockedMs":0,"button":true,"pending":false,"session":true,"display":true}
+← {"id":7,"ok":true,"fw":"4.0.0","proto":4,"provisioned":true,"paired":true,"failures":0,
+   "maxFailures":10,"lockedMs":0,"button":true,"pending":false,"session":true,"display":true,
+   "coolMin":60,"share":"hardware","log":{"n":37,"head":"9f2c1a3b…"},
+   "cooling":[{"to":"0x5aae…beaed","readyMs":2460000}]}
 ```
+
+`coolMin`, `share`, `log` and `cooling` are only sent inside the session, by
+a provisioned device. `cooling` lists recipients waiting out the cooling-off
+delay (`readyMs` 0: send again now) and a pending weaker policy (`coolMin`
+instead of `to`).
 
 ### provision
 
@@ -159,7 +205,8 @@ Only on an empty device. The device checks that `key` really belongs to
 S       = 32 random bytes                           (device secret)
 K       = HMAC(U, "ck-wrap-v3" ‖ S)
 wrapped = iv(12 random) ‖ AES-256-GCM(K, iv, aad "ck-wkey-v3" ‖ pub, key)
-stores  A, S, wrapped, pub, phone;  forgets U and key
+stores  A, S, wrapped, pub, phone, share;  forgets U and key
+log     = (0, keccak256("ck-log-v4" ‖ pub));  cooling-off off;  payee list empty
 ```
 
 The phone then wipes its copy of the private key. It keeps only the
@@ -178,6 +225,7 @@ proof = HMAC(A, label ‖ nonce ‖ extra)
   verify: label "ck-verify-v3", extra empty
   sign:   label "ck-sign-v3",   extra = keccak256(tx), computed by each side itself
   wipe:   label "ck-wipe-v3",   extra empty
+  policy: label "ck-policy-v4", extra = coolMin as 32-bit big-endian
 ```
 
 so a proof cannot be reused for another action or another transaction.
@@ -241,6 +289,61 @@ PSA; the PC build uses Windows CNG), wipes the key and returns `r ‖ s` and
 
 It never broadcasts a signature that does not recover to the wallet address.
 
+### Payees and lookalikes
+
+The device keeps the last 64 addresses it paid, encrypted (AES-256-GCM) under
+`HMAC(U, "ck-payees-v4" ‖ S)`: only a request with the right password can
+read or extend the list, and a stolen device does not reveal whom you pay.
+Each `sign` compares `recipient` (the token receiver for ERC-20) with it:
+
+| `payee` | When | Device |
+|---|---|---|
+| `known` | paid before from this device | "SIGN? <network>", two pages |
+| `new` | never paid | "NEW PAYEE <network>", plus a page asking to check every group |
+| `lookalike` | not paid before, but its first and last hex digits match one that was: at least 3 + 3, or 8 together (`lookalikeScore`) | "LOOKALIKE!", a warning, both addresses one above the other; the button must be **held** for 5 s, a short press does nothing |
+
+Lookalikes are how address poisoning works: the attacker sends dust from an
+address that starts and ends like one you use, hoping you copy it from your
+history. The recipient joins the list only after it was signed.
+
+### Cooling-off (`policy`)
+
+With `coolMin` > 0, the first payment to a `new` or `lookalike` recipient is
+not signed at once:
+
+```json
+← {"id":14,"ok":false,"err":"cooling_off","retryMs":3600000,"coolMin":60,"payee":"new"}
+```
+
+The first such request starts the clock (up to 4 recipients at a time, in
+RAM: a reboot forgets them, which only restarts the wait). The same recipient
+sent again after the delay, within the following hour, goes to the button as
+usual. Known payees are never delayed. `cooling_off` is not a password
+failure.
+
+`policy` changes the delay with the password and a button press. A longer
+delay takes effect at once. A shorter one (or 0) is itself held back by the
+current delay: the first request answers `cooling_off` (no `payee`) and the
+same request after the delay goes to the button. So nobody can talk the user
+into switching the rule off and paying at once.
+
+### Signing log
+
+Before it releases a signature the device extends a hash chain and stores
+it in flash:
+
+```
+head(0) = keccak256("ck-log-v4" ‖ pub)
+head(n) = keccak256("ck-log-v4" ‖ head(n-1) ‖ n as 32-bit big-endian ‖ keccak256(tx))
+```
+
+`sign` returns `log: {n, head}`, `info` reports it, and the idle screen and
+the "SIGNED" notice show `#n` and the first 4 bytes of the head. The app
+keeps its own copy (`lib/core/services/signing_log.dart`), advanced only for
+signatures it asked for. If the device's log moved without the phone, the app
+shows an alert: someone made the device sign while it was out of sight. If
+the flash write fails, nothing is signed (`storage_error`).
+
 ### Button flow
 
 A command that needs the button first gets
@@ -249,7 +352,8 @@ A command that needs the button first gets
 ← {"id":12,"ok":true,"pending":"button","timeoutMs":30000}
 ```
 
-(plus `tx` for `sign`) while the LED blinks fast. The final response (same
+(plus `tx`, `payee` and, for a lookalike, `like` = the address it imitates
+and `holdMs` for `sign`; `coolMin` for `policy`) while the LED blinks fast. The final response (same
 `id`) follows the press, or `button_timeout` after 30 s. While a request is
 pending, other commands except `info` and `cancel` get `busy`.
 
@@ -280,19 +384,20 @@ forgets the paired phone.
 | `locked` | waiting out a lockout; `retryMs` says how long |
 | `wiped` | that failure was the tenth: the device erased itself |
 | `bad_tx`, `unsupported_tx` | the transaction was refused (see the table above) |
+| `cooling_off` | the request waits out the cooling-off delay; `retryMs`, `coolMin`, `payee` |
 | `busy`, `button_timeout`, `cancelled` | button flow |
 | `storage_error`, `crypto_error`, `fault` | device problem (flash, crypto, failed self-test) |
 
 The app adds `wrong_device` (identity key differs from the pinned one),
 `not_paired` (the device is paired with another phone key),
 `handshake_failed` (bad `conf` on an unpaired device), `device_mismatch` (the
-device read the transaction differently) and `old_firmware` (`proto` is not 3).
+device read the transaction differently) and `old_firmware` (`proto` is not 4).
 
 ## Example: pairing, login, payment
 
 ```
 → {"id":1,"cmd":"hello","epk":"04…"}
-← {"id":1,"ok":true,"proto":3,"paired":false,…,"idk":"04…","conf":"…"}   phone checks conf, pins idk
+← {"id":1,"ok":true,"proto":4,"paired":false,…,"idk":"04…","conf":"…"}   phone checks conf, pins idk
 → {"s":0,"c":"…"}    {"id":2,"cmd":"provision","auth":A,"unwrap":U,"key":…,"pub":…,"phone":…}
 ← {"s":0,"c":"…"}    {"id":2,"ok":true,"pending":"button","timeoutMs":30000}
                                                               user presses BOOT
@@ -301,7 +406,8 @@ device read the transaction differently) and `old_firmware` (`proto` is not 3).
 → {"id":1,"cmd":"hello",…}      ← "paired":true; both sides mix in z3; phone checks idk and conf
 → challenge → nonce n1;  verify proof=HMAC(A,"ck-verify-v3"‖n1)   (login)
 → challenge → nonce n2;  sign proof=HMAC(A,"ck-sign-v3"‖n2‖keccak256(tx)), unwrap=U, tx=…
-← pending button + device's reading … user presses BOOT … ← {"ok":true,"sig":"r‖s","tx":{…}}
+← pending button + device's reading + "payee":"new" … user presses BOOT …
+← {"ok":true,"sig":"r‖s","tx":{…},"payee":"new","log":{"n":1,"head":"…"}}
 ```
 
 ## Earlier versions

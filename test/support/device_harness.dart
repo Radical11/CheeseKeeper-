@@ -20,6 +20,8 @@ class DeviceOptions {
     this.requireButton = true,
     this.fastLockout = true,
     this.screenDir,
+    this.holdMs = 600,
+    this.coolUnitMs = 60000,
   });
   final bool autoButton;
   final int buttonTimeoutMs;
@@ -32,12 +34,22 @@ class DeviceOptions {
   /// Firmware core only: act as if an OLED is fitted and record each frame's
   /// text in <screenDir>/screens.txt.
   final String? screenDir;
+
+  /// Button hold that signs for a lookalike address (5000 on the device).
+  final int holdMs;
+
+  /// One cooling-off "minute" in milliseconds (tests make it short).
+  final int coolUnitMs;
 }
 
 abstract class DeviceHarness {
   CkTransport get transport;
   CkClient get client;
   Future<void> pressButton();
+
+  /// Puts the button down and keeps it there / lets it go.
+  Future<void> buttonDown();
+  Future<void> buttonUp();
   Future<void> holdButtonForReset();
   Future<void> reboot();
   Future<void> close();
@@ -136,6 +148,8 @@ class FirmwareSimHarness extends DeviceHarness {
       if (!o.requireButton) '--no-button',
       if (o.fastLockout) '--fast-lockout',
       if (o.screenDir != null) ...['--screen-dir', o.screenDir!],
+      '--hold-ms', '${o.holdMs}',
+      '--cool-unit', '${o.coolUnitMs}',
     ]);
     final h = FirmwareSimHarness._(t, CkClient(t));
     await h.client.hello();
@@ -149,6 +163,10 @@ class FirmwareSimHarness extends DeviceHarness {
   CkTransport get transport => _t;
   @override
   Future<void> pressButton() => _t.control('!button');
+  @override
+  Future<void> buttonDown() => _t.control('!press');
+  @override
+  Future<void> buttonUp() => _t.control('!release');
   @override
   Future<void> holdButtonForReset() async {
     await _t.control('!hold');
@@ -197,6 +215,8 @@ class DartSimHarness extends DeviceHarness {
         maxFailures: _options.maxFailures,
         requireButton: _options.requireButton,
         fastLockout: _options.fastLockout,
+        holdTime: Duration(milliseconds: _options.holdMs),
+        coolUnit: Duration(milliseconds: _options.coolUnitMs),
       );
 
   @override
@@ -205,6 +225,10 @@ class DartSimHarness extends DeviceHarness {
   CkTransport get transport => _device;
   @override
   Future<void> pressButton() async => _device.pressButton();
+  @override
+  Future<void> buttonDown() async => _device.buttonDown();
+  @override
+  Future<void> buttonUp() async => _device.buttonUp();
   @override
   Future<void> holdButtonForReset() => _device.factoryReset();
 

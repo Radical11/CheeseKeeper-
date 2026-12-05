@@ -195,7 +195,7 @@ class Esp32Platform : public ck::Platform {
   void showTransaction(const char* text) override {
     Serial.println("[ck] ================ SIGN REQUEST ================");
     Serial.printf("[ck] %s\n", text);
-    Serial.println("[ck] Press BOOT to sign, or wait 30 s to refuse.");
+    Serial.println("[ck] Press BOOT to sign (hold it for a LOOKALIKE), or wait 30 s to refuse.");
   }
 
   void sendLine(const char* line) override {
@@ -388,10 +388,16 @@ static bool pollButton(uint32_t now) {
     button.consumed = false;
     wakeScreen(now);
     if (device.ledMode() == ck::LedMode::AwaitingButton) {
-      Serial.println("[ck] button: confirmed");
       device.onButtonPress();
+      // A payment to a lookalike address needs the button held (the core
+      // completes it); either way this press is not a factory-reset hold.
+      Serial.println(device.holding() ? "[ck] button: holding (lookalike payee)"
+                                      : "[ck] button: confirmed");
       button.consumed = true;
     }
+  } else {  // released
+    if (device.holding()) Serial.println("[ck] button: released early, not signed");
+    device.onButtonRelease();
   }
   return false;
 }

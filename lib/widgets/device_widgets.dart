@@ -5,9 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:web3dart/web3dart.dart' show EthereumAddress;
 
 import '../core/chain/networks.dart';
 import '../core/device/ble_transport.dart';
+import '../core/device/ck_protocol.dart';
 import '../core/device/device_manager.dart';
 
 /// An address the way the CheeseKeeper screen prints it: groups of four
@@ -44,6 +46,13 @@ class ButtonPrompt {
     final dm = context.read<DeviceManager>();
     final sim = dm.simulator;
     final screen = dm.hello?.display ?? dm.info?.display ?? false;
+    ButtonRequest? request;
+    try {
+      request = dm.client.lastButtonRequest;
+    } on CkDeviceException {
+      request = null;
+    }
+    final hold = request?.payee == 'lookalike';
     showDialog<void>(
       context: context,
       useRootNavigator: true,
@@ -53,8 +62,11 @@ class ButtonPrompt {
         action: action,
         check: check,
         screen: screen,
+        payee: request?.payee,
+        like: request?.like,
+        holdMs: request?.holdMs ?? 0,
         isSimulator: sim != null,
-        onSimPress: sim?.pressButton,
+        onSimPress: sim == null ? null : (hold ? sim.holdButton : sim.pressButton),
         onCancel: onCancel == null
             ? null
             : () async {
@@ -80,6 +92,9 @@ class _ButtonPromptDialog extends StatefulWidget {
     required this.isSimulator,
     this.check,
     this.screen = false,
+    this.payee,
+    this.like,
+    this.holdMs = 0,
     this.onCancel,
     this.onSimPress,
   });
@@ -88,6 +103,13 @@ class _ButtonPromptDialog extends StatefulWidget {
   final String action;
   final String? check;
   final bool screen;
+
+  /// For a payment: 'known', 'new' or 'lookalike' (the device's payee list).
+  final String? payee;
+
+  /// For a lookalike: the address paid before that it imitates.
+  final String? like;
+  final int holdMs;
   final bool isSimulator;
   final VoidCallback? onCancel;
   final VoidCallback? onSimPress;
@@ -114,25 +136,80 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
     super.dispose();
   }
 
+  Widget _payeeBanner(BuildContext context) {
+    final theme = Theme.of(context);
+    final (IconData icon, Color color, String title, String body) = switch (widget.payee) {
+      'known' => (
+          Icons.verified_outlined,
+          Colors.greenAccent,
+          'Known payee',
+          'This device has paid this address before.'
+        ),
+      'lookalike' => (
+          Icons.gpp_bad_outlined,
+          theme.colorScheme.error,
+          'LOOKALIKE ADDRESS',
+          'It starts and ends like ${widget.like == null ? 'an address' : screenAddress(EthereumAddress.fromHex(widget.like!).hexEip55)}, '
+              'which you paid before, but it is a DIFFERENT address. This is how address-poisoning '
+              'scams work: check where you copied it from. To sign anyway, HOLD the BOOT button '
+              'for ${(widget.holdMs / 1000).ceil()} seconds.'
+        ),
+      _ => (
+          Icons.new_releases_outlined,
+          Colors.amberAccent,
+          'New payee',
+          'This device has never paid this address. Check every group of characters.'
+        ),
+    };
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        border: Border.all(color: color.withValues(alpha: 0.6)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Icon(icon, color: color, size: 22),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(title, style: TextStyle(color: color, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 2),
+            Text(body, style: theme.textTheme.bodySmall),
+          ]),
+        ),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final gold = Theme.of(context).colorScheme.primary;
+    final lookalike = widget.payee == 'lookalike';
+    final press = lookalike ? 'hold its BOOT button for ${(widget.holdMs / 1000).ceil()} s' : 'press its BOOT button';
     return PopScope(
       canPop: false,
       child: AlertDialog(
-        icon: Icon(Icons.touch_app, size: 48, color: gold),
+        icon: Icon(lookalike ? Icons.gpp_bad_outlined : Icons.touch_app,
+            size: 48, color: lookalike ? Theme.of(context).colorScheme.error : gold),
         title: const Text('Confirm on your CheeseKeeper'),
+        scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (widget.payee != null) _payeeBanner(context),
             Text(
               widget.isSimulator
-                  ? 'The simulated device will "press" its button automatically.'
+                  ? (lookalike
+                      ? 'The simulated device needs a hold for this one: use "Hold (simulator)".'
+                      : 'The simulated device will "press" its button automatically.')
                   : widget.screen
-                      ? 'Check the CheeseKeeper\'s own screen, then press its BOOT button to '
-                          '${widget.action}. Do not press it if the screen shows anything else.'
-                      : 'Press the BOOT button on the device to ${widget.action}.\n'
-                          'Its LED blinks fast while it waits. Do not press it if you '
+                      ? 'Check the CheeseKeeper\'s own screen, then $press to '
+                          '${widget.action}. Do not confirm if the screen shows anything else.'
+                      : 'On the device, $press to ${widget.action}.\n'
+                          'Its LED blinks fast while it waits. Do not confirm if you '
                           'did not start this.',
               textAlign: TextAlign.center,
             ),
@@ -159,7 +236,9 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
         ),
         actions: [
           if (widget.onSimPress != null)
-            TextButton(onPressed: widget.onSimPress, child: const Text('Press now (simulator)')),
+            TextButton(
+                onPressed: widget.onSimPress,
+                child: Text(lookalike ? 'Hold (simulator)' : 'Press now (simulator)')),
           if (widget.onCancel != null)
             TextButton(onPressed: widget.onCancel, child: const Text('Cancel')),
         ],

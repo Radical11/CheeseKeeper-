@@ -4,20 +4,33 @@
 // The phone never stores the private key. During setup it exists in memory
 // just long enough to hand it to the CheeseKeeper (inside the encrypted
 // session); afterwards every signature is made by the device.
+//
+// Protocol 4: the password keys also include this phone's key share (see
+// phone_share.dart), and the phone keeps its own copy of the device's
+// signing log (signing_log.dart).
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:web3dart/crypto.dart' show keccak256;
 
 import '../crypto/ck_crypto.dart';
+import '../crypto/phone_share.dart';
 import '../device/ck_protocol.dart';
 import '../wallet/hd_wallet.dart';
+import 'signing_log.dart';
 
 class WalletService {
   WalletService._();
 
-  static const _recordKey = 'ck_wallet_v3';
+  static const _recordKey = 'ck_wallet_v3'; // holds v3 and v4 records
   static const _legacyKeys = ['ck_vault_v1', 'ck_wallet_v2'];
+
+  /// The password keys of an existing wallet (with its phone share, if any).
+  static Future<PasswordKeys> _keys(WalletRecord record, String password) {
+    final share = PhoneShare.of(record);
+    return PasswordKeys.derive(password, record.salt, record.iterations, share: share?.mac);
+  }
 
   static Future<WalletRecord?> loadRecord() async {
     final prefs = await SharedPreferences.getInstance();
@@ -26,9 +39,9 @@ class WalletService {
       for (final k in _legacyKeys) {
         if (prefs.containsKey(k)) {
           throw WalletRecordException(
-              'This wallet was set up with an older CheeseKeeper version. Version 3 pairs the '
-              'device with this phone and has the device read every transaction itself. Flash '
-              'firmware 3.x, then set up again and restore from your recovery phrase.');
+              'This wallet was set up with an older CheeseKeeper version. Since version 3 the '
+              'device is paired with this phone and reads every transaction itself. Flash '
+              'firmware 4.x, then set up again and restore from your recovery phrase.');
         }
       }
       return null;
@@ -66,11 +79,23 @@ class WalletService {
     if (hello == null || !client.hasSession) throw CkDeviceException('need_session');
     final publicKey = ethPublicKey(privateKey);
     final address = HdWallet.addressOf(privateKey);
+    onProgress?.call('Creating this phone\'s key share…');
+    // A secret in this phone's secure hardware, mixed into the password
+    // keys: the device then needs this phone as well as the password.
+    final share = await PhoneShare.create();
     onProgress?.call('Deriving keys from your password…');
     final salt = randomBytes(16);
-    final keys = await PasswordKeys.derive(password, salt, iterations);
+    final PasswordKeys keys;
+    try {
+      keys = await PasswordKeys.derive(password, salt, iterations, share: share.mac);
+    } catch (_) {
+      await share.delete();
+      wipe(privateKey);
+      rethrow;
+    }
     // This phone's pairing key: from now on the device talks only to it.
     final pairing = p256Generate();
+    var done = false;
     try {
       onProgress?.call('Moving your key into the CheeseKeeper…');
       final devicePub = await client.provision(
@@ -79,6 +104,7 @@ class WalletService {
         privateKey: privateKey,
         publicKey: publicKey,
         phonePairingKey: pairing.publicKey,
+        share: share.kind,
         onButton: onButton,
       );
       wipe(privateKey);
@@ -97,12 +123,17 @@ class WalletService {
         pairingKey: pairing,
         deviceName: deviceName,
         hasMnemonic: hasMnemonic,
+        share: share.kind,
+        shareAlias: share.ref,
       );
       await saveRecord(record);
+      await SigningLog.start(address, publicKey);
+      done = true;
       return record;
     } finally {
       wipe(privateKey);
       keys.dispose();
+      if (!done) await share.delete();
     }
   }
 
@@ -112,7 +143,7 @@ class WalletService {
     required WalletRecord record,
     required String password,
   }) async {
-    final keys = await PasswordKeys.derive(password, record.salt, record.iterations);
+    final keys = await _keys(record, password);
     try {
       await client.verify(keys.authKey);
     } finally {
@@ -129,14 +160,38 @@ class WalletService {
     required Uint8List transaction,
     void Function(int timeoutMs)? onButton,
   }) async {
-    final keys = await PasswordKeys.derive(password, record.salt, record.iterations);
+    final keys = await _keys(record, password);
+    final hash = keccak256(transaction);
     try {
-      return await client.sign(
+      await SigningLog.beforeSign(record.address, hash);
+      final signed = await client.sign(
         authKey: keys.authKey,
         unwrapKey: keys.unwrapKey,
         transaction: transaction,
         onButton: onButton,
       );
+      // The payment goes ahead either way (it is the one the user asked
+      // for); a log problem is about other signatures and is shown apart.
+      await SigningLog.afterSign(record.address, hash, signed.log);
+      return signed;
+    } finally {
+      keys.dispose();
+    }
+  }
+
+  /// Sets the device's cooling-off delay for first payments to new payees
+  /// (minutes, 0 = off; password + button). Turning it down or off first
+  /// waits out the current delay (`cooling_off`: ask again later).
+  static Future<int> setCoolingOff({
+    required CkClient client,
+    required WalletRecord record,
+    required String password,
+    required int minutes,
+    void Function(int timeoutMs)? onButton,
+  }) async {
+    final keys = await _keys(record, password);
+    try {
+      return await client.setPolicy(keys.authKey, minutes, onButton: onButton);
     } finally {
       keys.dispose();
     }
@@ -149,12 +204,20 @@ class WalletService {
     required String password,
     void Function(int timeoutMs)? onButton,
   }) async {
-    final keys = await PasswordKeys.derive(password, record.salt, record.iterations);
+    final keys = await _keys(record, password);
     try {
       await client.wipe(keys.authKey, onButton: onButton);
     } finally {
       keys.dispose();
     }
+    await forgetLocal(record);
+  }
+
+  /// Removes everything this phone keeps for the wallet: the record, the
+  /// key share and the signing log copy.
+  static Future<void> forgetLocal(WalletRecord record) async {
+    await PhoneShare.of(record)?.delete();
+    await SigningLog.forget(record.address);
     await deleteRecord();
   }
 

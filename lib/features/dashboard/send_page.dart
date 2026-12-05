@@ -240,8 +240,15 @@ class _SendPageState extends State<SendPage> {
       );
       if (password == null || !mounted) return;
       await _sign(tx, password);
+    } on CkDeviceException catch (e) {
+      if (!mounted) return;
+      if (e.code == 'cooling_off') {
+        await _showCooling(e);
+      } else {
+        setState(() => _error = e.message);
+      }
     } catch (e) {
-      if (mounted) setState(() => _error = e is CkDeviceException ? e.message : e.toString());
+      if (mounted) setState(() => _error = e.toString());
     } finally {
       if (mounted) {
         setState(() {
@@ -295,6 +302,18 @@ class _SendPageState extends State<SendPage> {
     await _showSent(sent);
     _load();
   }
+
+  // The device holds back a first payment to a new address (cooling-off).
+  Future<void> _showCooling(CkDeviceException e) => showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          icon: const Icon(Icons.hourglass_top, size: 44, color: Colors.amberAccent),
+          title: const Text('Cooling-off'),
+          content: Text('${e.message}\n\nThe delay protects you if someone talks you into paying '
+              'a new address in a hurry. You can change it in Settings.'),
+          actions: [ElevatedButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+        ),
+      );
 
   Future<void> _showSent(WalletTransaction tx) {
     final net = ChainService.network;

@@ -96,7 +96,12 @@ class WalletSession extends ChangeNotifier {
 
   /// Removes the wallet from this phone (the device is wiped separately).
   Future<void> forgetWallet() async {
-    await WalletService.deleteRecord();
+    final record = _record;
+    if (record != null) {
+      await WalletService.forgetLocal(record);
+    } else {
+      await WalletService.deleteRecord();
+    }
     await TransactionService.clear();
     _idleTimer?.cancel();
     _record = null;

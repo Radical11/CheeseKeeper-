@@ -17,6 +17,10 @@ const char* const KEY_PHONE = "phone3";   // pairing key of the paired phone (P-
 const char* const KEY_FAILURES = "fails";
 const char* const KEY_ID_PRIV = "idpriv"; // device identity (P-256)
 const char* const KEY_ID_PUB = "idpub";
+const char* const KEY_PAYEES = "payees";  // payee list, AES-GCM (see payeeKey)
+const char* const KEY_LOG = "log";        // signing log: count (LE32) || head (32)
+const char* const KEY_POLICY = "policy";  // cooling-off minutes (LE32)
+const char* const KEY_SHARE = "share";    // 1 byte: phone key share in use (informational)
 
 // Domain-separation labels. Must match lib/core/crypto/ck_crypto.dart.
 const char* const LABEL_VERIFY = "ck-verify-v3";
@@ -28,11 +32,53 @@ const char* const LABEL_HELLO = "ck-hello-v3";
 const char* const LABEL_SESSION = "ck-session-v3";
 const char* const LABEL_CONFIRM = "ck-confirm-v3";
 const char* const LABEL_MSG_AAD = "ck-msg-v3";
+const char* const LABEL_POLICY = "ck-policy-v4";
+const char* const LABEL_PAYEES = "ck-payees-v4";
+const char* const LABEL_LOG = "ck-log-v4";
 const uint8_t DIR_PD[4] = {'c', 'k', 'p', 'd'};  // phone -> device nonce prefix
 const uint8_t DIR_DP[4] = {'c', 'k', 'd', 'p'};  // device -> phone nonce prefix
 
+constexpr size_t PAYEE_PLAIN = 4 + PAYEE_MAX * 20;  // count (LE16) || 2 spare || entries
+constexpr size_t PAYEE_BLOB = GCM_NONCE_LEN + PAYEE_PLAIN + GCM_TAG_LEN;
+
 bool timeReached(uint32_t now, uint32_t deadline) {
   return static_cast<int32_t>(now - deadline) >= 0;
+}
+
+void putU32le(uint8_t* b, uint32_t v) {
+  b[0] = static_cast<uint8_t>(v);
+  b[1] = static_cast<uint8_t>(v >> 8);
+  b[2] = static_cast<uint8_t>(v >> 16);
+  b[3] = static_cast<uint8_t>(v >> 24);
+}
+
+uint32_t getU32le(const uint8_t* b) {
+  return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+         (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+}
+
+void putU32be(uint8_t* b, uint32_t v) {
+  b[0] = static_cast<uint8_t>(v >> 24);
+  b[1] = static_cast<uint8_t>(v >> 16);
+  b[2] = static_cast<uint8_t>(v >> 8);
+  b[3] = static_cast<uint8_t>(v);
+}
+
+unsigned nibbleAt(const uint8_t a[20], unsigned i) {
+  return (i & 1) ? (a[i >> 1] & 0x0f) : (a[i >> 1] >> 4);
+}
+
+const char* payeeName(Payee p) {
+  switch (p) {
+    case Payee::Known: return "known";
+    case Payee::New: return "new";
+    case Payee::Lookalike: return "lookalike";
+    default: return "none";
+  }
+}
+
+const char* shareName(uint8_t s) {
+  return s == 2 ? "hardware" : s == 1 ? "software" : "none";
 }
 
 int hexNibble(char c) {
@@ -128,6 +174,18 @@ bool hkdf(Platform& p, const uint8_t* salt, size_t saltLen, const uint8_t* ikm, 
   return ok;
 }
 
+unsigned lookalikeScore(const uint8_t addr[20], const uint8_t known[20]) {
+  unsigned lead = 0, trail = 0;
+  while (lead < 40 && nibbleAt(addr, lead) == nibbleAt(known, lead)) lead++;
+  if (lead == 40) return 0;  // the same address: a known payee, not a lookalike
+  while (trail < 40 && nibbleAt(addr, 39 - trail) == nibbleAt(known, 39 - trail)) trail++;
+  // Address poisoners grind addresses that match what wallets show: the first
+  // and last few characters. 3+3 matching digits happen by chance once in 16
+  // million pairs; 8 at the ends together, once in hundreds of millions.
+  bool like = (lead >= 3 && trail >= 3) || lead + trail >= 8;
+  return like ? lead + trail : 0;
+}
+
 uint32_t lockoutDelayMs(uint32_t failures) {
   static const uint32_t table[] = {0, 0, 0, 5000, 15000, 30000, 60000, 300000, 900000, 3600000};
   const size_t n = sizeof(table) / sizeof(table[0]);
@@ -221,6 +279,23 @@ bool Device::begin() {
     secureZero(secret_, KEY_LEN);
     secureZero(wrapped_, WRAPPED_LEN);
     secureZero(phonePub_, PUB_LEN);
+  } else {
+    // Protocol 4 state. A wallet set up with firmware 3.x has none of it yet:
+    // no cooling-off, no phone share, and its log starts now.
+    uint8_t b[36];
+    coolMinutes_ = p_.storeLoad(KEY_POLICY, b, 4) ? getU32le(b) : 0;
+    if (coolMinutes_ > COOL_MAX_MIN) coolMinutes_ = COOL_MAX_MIN;
+    uint8_t s = 0;
+    share_ = p_.storeLoad(KEY_SHARE, &s, 1) && s <= 2 ? s : 0;
+    if (p_.storeLoad(KEY_LOG, b, sizeof(b))) {
+      logCount_ = getU32le(b);
+      memcpy(logHead_, b + 4, 32);
+    } else {
+      logGenesis();
+      putU32le(b, logCount_);
+      memcpy(b + 4, logHead_, 32);
+      p_.storeSave(KEY_LOG, b, sizeof(b));
+    }
   }
   uint8_t f[4];
   failures_ = 0;
@@ -251,16 +326,49 @@ Status Device::status() const {
     case Pending::Provision: st.prompt = Prompt::Pair; break;
     case Pending::Sign: st.prompt = Prompt::Sign; break;
     case Pending::Wipe: st.prompt = Prompt::Erase; break;
+    case Pending::Policy: st.prompt = Prompt::Policy; break;
     default: st.prompt = Prompt::None; break;
   }
   if (pending_ != Pending::None) {
     uint32_t deadline = pendingSince_ + cfg_.buttonTimeoutMs;
     st.promptMsLeft = timeReached(now, deadline) ? 0 : deadline - now;
     st.promptElapsedMs = now - pendingSince_;
-    if (pending_ == Pending::Sign) st.tx = &pendingTx_;
+    if (pending_ == Pending::Sign) {
+      st.tx = &pendingTx_;
+      st.payee = pendingPayee_;
+      if (pendingPayee_ == Payee::Lookalike) {
+        st.like = pendingLike_;
+        st.holdMs = cfg_.holdMs;
+        if (buttonDown_) {
+          uint32_t held = now - buttonDownAt_;
+          st.holdMsLeft = held < cfg_.holdMs ? cfg_.holdMs - held : 1;
+        }
+      }
+    }
+    if (pending_ == Pending::Policy) {
+      st.policyFrom = coolMinutes_;
+      st.policyTo = pendingMinutes_;
+    }
   }
   st.notice = notice_;
   st.noticeAgeMs = now - noticeAt_;
+  st.coolMinutes = coolMinutes_;
+  uint32_t soonest = 0;
+  auto consider = [&](uint32_t since) {
+    uint32_t elapsed = now - since;
+    if (elapsed < coolDelayMs()) {
+      uint32_t left = coolDelayMs() - elapsed;
+      if (soonest == 0 || left < soonest) soonest = left;
+    }
+  };
+  for (const CoolSlot& s : cool_) {
+    if (s.used) consider(s.since);
+  }
+  if (policyWait_) consider(policyWaitSince_);
+  st.coolMsLeft = soonest;
+  st.logCount = logCount_;
+  st.logHead = provisioned_ ? logHead_ : nullptr;
+  st.phoneShare = share_ != 0;
   return st;
 }
 
@@ -298,7 +406,14 @@ void Device::tick() {
   if (haveChallenge_ && timeReached(now, challengeAt_ + cfg_.challengeTtlMs)) {
     clearChallenge();
   }
-  if (pending_ != Pending::None &&
+  // A lookalike payment held down long enough: sign it.
+  if (pending_ == Pending::Sign && buttonDown_ && timeReached(now, buttonDownAt_ + cfg_.holdMs)) {
+    buttonDown_ = false;
+    replySealed_ = true;  // pending requests always came in sealed
+    completePending();
+  }
+  // (No timeout while the user is holding the button down.)
+  if (pending_ != Pending::None && !buttonDown_ &&
       timeReached(now, pendingSince_ + cfg_.buttonTimeoutMs)) {
     int32_t id = pendingId_;
     clearPending();
@@ -306,13 +421,32 @@ void Device::tick() {
     replySealed_ = true;  // pending requests always came in sealed
     sendError(id, "button_timeout");
   }
+  // Cooling-off requests not followed up within the window lapse.
+  for (CoolSlot& s : cool_) {
+    if (s.used && timeReached(now, s.since + coolDelayMs() + coolWindowMs())) s.used = false;
+  }
+  if (policyWait_ && timeReached(now, policyWaitSince_ + coolDelayMs() + coolWindowMs())) {
+    policyWait_ = false;
+  }
 }
 
 void Device::onButtonPress() {
   if (pending_ == Pending::None) return;
+  // A payment to an address that imitates a known payee is signed only if
+  // the user holds the button down (tick() completes it): a reflex press
+  // does nothing.
+  if (pending_ == Pending::Sign && pendingPayee_ == Payee::Lookalike) {
+    if (!buttonDown_) {
+      buttonDown_ = true;
+      buttonDownAt_ = p_.nowMs();
+    }
+    return;
+  }
   replySealed_ = true;  // pending requests always came in sealed
   completePending();
 }
+
+void Device::onButtonRelease() { buttonDown_ = false; }
 
 bool Device::factoryReset() {
   clearPending();
@@ -326,6 +460,13 @@ bool Device::factoryReset() {
   provisioned_ = false;
   failures_ = 0;
   locked_ = false;
+  coolMinutes_ = 0;
+  for (CoolSlot& s : cool_) s = CoolSlot();
+  policyWait_ = false;
+  logCount_ = 0;
+  secureZero(logHead_, sizeof(logHead_));
+  share_ = 0;
+  forgetPayees();
   // A reset device is a new device: phones paired with the old identity
   // will refuse to talk to it until they are paired again.
   ok = createIdentity() && ok;
@@ -347,6 +488,12 @@ void Device::clearPending() {
   secureZero(pendingPhone_, PUB_LEN);
   secureZero(pendingHash_, sizeof(pendingHash_));
   pendingTx_ = TxSummary();
+  pendingPayee_ = Payee::None;
+  secureZero(pendingLike_, sizeof(pendingLike_));
+  pendingMinutes_ = 0;
+  pendingShare_ = 0;
+  buttonDown_ = false;
+  forgetPayees();
 }
 
 void Device::closeSession() {
@@ -434,7 +581,10 @@ void Device::dispatch(const char* line, size_t len, bool sealed) {
 
   if (strcmp(cmd, "provision") == 0) {
     return cmdProvision(id, doc["auth"] | "", doc["unwrap"] | "", doc["key"] | "",
-                        doc["pub"] | "", doc["phone"] | "");
+                        doc["pub"] | "", doc["phone"] | "", doc["share"] | "");
+  }
+  if (strcmp(cmd, "policy") == 0) {
+    return cmdPolicy(id, doc["proof"] | "", doc["coolMin"].is<int32_t>() ? doc["coolMin"].as<int32_t>() : -1);
   }
   if (strcmp(cmd, "challenge") == 0) return cmdChallenge(id);
   if (strcmp(cmd, "verify") == 0) return cmdVerify(id, doc["proof"] | "");
@@ -534,13 +684,41 @@ void Device::cmdInfo(int32_t id) {
   doc["pending"] = pending_ != Pending::None;
   doc["session"] = session_;
   doc["display"] = display_;
+  // The rest only to the paired phone, inside the session (a plaintext info
+  // is visible to anyone in radio range).
+  if (session_ && replySealed_ && provisioned_) {
+    doc["coolMin"] = coolMinutes_;
+    doc["share"] = shareName(share_);
+    char head[65];
+    hexEncode(logHead_, sizeof(logHead_), head);
+    JsonObject log = doc["log"].to<JsonObject>();
+    log["n"] = logCount_;
+    log["head"] = head;
+    JsonArray cooling = doc["cooling"].to<JsonArray>();
+    for (const CoolSlot& s : cool_) {
+      if (!s.used) continue;
+      char to[43];
+      hexAddress(s.to, to);
+      uint32_t elapsed = now - s.since;
+      JsonObject e = cooling.add<JsonObject>();
+      e["to"] = to;
+      e["readyMs"] = elapsed < coolDelayMs() ? coolDelayMs() - elapsed : 0;
+    }
+    if (policyWait_) {
+      uint32_t elapsed = now - policyWaitSince_;
+      JsonObject e = cooling.add<JsonObject>();
+      e["coolMin"] = policyWaitMinutes_;
+      e["readyMs"] = elapsed < coolDelayMs() ? coolDelayMs() - elapsed : 0;
+    }
+  }
   static char out[MAX_OUT];
   serializeJson(doc, out, sizeof(out));
   emit(out);
 }
 
 void Device::cmdProvision(int32_t id, const char* authHex, const char* unwrapHex,
-                          const char* keyHex, const char* pubHex, const char* phoneHex) {
+                          const char* keyHex, const char* pubHex, const char* phoneHex,
+                          const char* share) {
   if (provisioned_) return sendError(id, "already_provisioned");
   uint8_t probe[KEY_LEN];
   // The phone's pairing key must be a valid P-256 point (ECDH rejects others).
@@ -555,14 +733,20 @@ void Device::cmdProvision(int32_t id, const char* authHex, const char* unwrapHex
     clearPending();
     return sendError(id, "bad_param");
   }
-  pending_ = Pending::Provision;
-  pendingId_ = id;
-  pendingSince_ = p_.nowMs();
-  if (cfg_.requireButton) {
-    sendPendingButton(id);
+  // Whether the app mixes a phone-held secret into the password keys. The
+  // device cannot check it; it reports it back so another phone knows it
+  // cannot unlock this wallet with the password alone.
+  if (share[0] == 0 || strcmp(share, "none") == 0) {
+    pendingShare_ = 0;
+  } else if (strcmp(share, "software") == 0) {
+    pendingShare_ = 1;
+  } else if (strcmp(share, "hardware") == 0) {
+    pendingShare_ = 2;
   } else {
-    completePending();
+    clearPending();
+    return sendError(id, "bad_param");
   }
+  startPending(Pending::Provision, id);
 }
 
 void Device::cmdChallenge(int32_t id) {
@@ -688,27 +872,100 @@ void Device::cmdSign(int32_t id, const char* proofHex, const char* unwrapHex,
     secureZero(unwrap, sizeof(unwrap));
     return sendError(id, "storage_error");
   }
-  pending_ = Pending::Sign;
-  pendingId_ = id;
-  pendingSince_ = p_.nowMs();
+
+  // Who is being paid, compared with the device's own payee list.
+  loadPayees(unwrap);
+  uint8_t like[20] = {0};
+  Payee payee = classify(summary.recipient, like);
+
+  // Cooling-off: a first payment to a new recipient waits out the delay.
+  // The first request starts the clock; the same request after the delay
+  // (within the following hour) goes on to the button as usual.
+  if (coolMinutes_ > 0 && payee != Payee::Known) {
+    uint32_t now = p_.nowMs();
+    CoolSlot* slot = findCool(summary.recipient);
+    uint32_t elapsed = slot ? now - slot->since : 0;
+    if (slot == nullptr || elapsed < coolDelayMs()) {
+      if (slot == nullptr) startCool(summary.recipient);
+      forgetPayees();
+      secureZero(unwrap, sizeof(unwrap));
+      note(slot == nullptr ? "cooling_started" : "cooling_off");
+      return sendCooling(id, slot == nullptr ? coolDelayMs() : coolDelayMs() - elapsed, payee);
+    }
+  }
+
   memcpy(pendingUnwrap_, unwrap, KEY_LEN);
   memcpy(pendingHash_, hash, sizeof(hash));
   pendingTx_ = summary;
+  pendingPayee_ = payee;
+  memcpy(pendingLike_, like, sizeof(like));
   secureZero(unwrap, sizeof(unwrap));
-  static char text[384];
+  static char text[512];
   describeTransaction(summary, text, sizeof(text));
-  p_.showTransaction(text);
-  if (cfg_.requireButton) {
-    sendPendingButton(id);
+  size_t n = strlen(text);
+  if (payee == Payee::New) {
+    snprintf(text + n, sizeof(text) - n, " [NEW PAYEE: never paid from this device]");
+  } else if (payee == Payee::Lookalike) {
+    char a[43];
+    checksumAddress(like, a);
+    snprintf(text + n, sizeof(text) - n,
+             " [WARNING: LOOKALIKE of %s, which you paid before. Hold BOOT %u s to sign anyway]", a,
+             static_cast<unsigned>(cfg_.holdMs / 1000));
   } else {
-    completePending();
+    snprintf(text + n, sizeof(text) - n, " [known payee]");
   }
+  p_.showTransaction(text);
+  startPending(Pending::Sign, id);
 }
 
 void Device::cmdWipe(int32_t id, const char* proofHex) {
   if (!checkProof(id, LABEL_WIPE, proofHex, nullptr, 0)) return;
   if (!clearFailures()) return sendError(id, "storage_error");
-  pending_ = Pending::Wipe;
+  startPending(Pending::Wipe, id);
+}
+
+void Device::cmdPolicy(int32_t id, const char* proofHex, int32_t minutes) {
+  if (minutes < 0 || static_cast<uint32_t>(minutes) > COOL_MAX_MIN) return sendError(id, "bad_param");
+  uint8_t extra[4];
+  putU32be(extra, static_cast<uint32_t>(minutes));
+  if (!checkProof(id, LABEL_POLICY, proofHex, extra, sizeof(extra))) return;
+  if (!clearFailures()) return sendError(id, "storage_error");
+  const uint32_t m = static_cast<uint32_t>(minutes);
+  if (m == coolMinutes_) {
+    policyWait_ = false;
+    JsonDocument doc;
+    if (id >= 0) doc["id"] = id;
+    doc["ok"] = true;
+    doc["coolMin"] = coolMinutes_;
+    char out[96];
+    serializeJson(doc, out, sizeof(out));
+    return emit(out);
+  }
+  // Weakening the rule (shorter delay, or off) is itself held back by the
+  // current delay, so nobody can talk the user into switching it off and
+  // paying straight away. Making it stricter takes effect at once.
+  if (m < coolMinutes_) {
+    uint32_t now = p_.nowMs();
+    bool same = policyWait_ && policyWaitMinutes_ == m;
+    uint32_t elapsed = now - policyWaitSince_;
+    if (!same) {
+      policyWait_ = true;
+      policyWaitMinutes_ = m;
+      policyWaitSince_ = now;
+      note("cooling_started");
+      return sendCooling(id, coolDelayMs(), Payee::None);
+    }
+    if (elapsed < coolDelayMs()) {
+      note("cooling_off");
+      return sendCooling(id, coolDelayMs() - elapsed, Payee::None);
+    }
+  }
+  pendingMinutes_ = m;
+  startPending(Pending::Policy, id);
+}
+
+void Device::startPending(Pending kind, int32_t id) {
+  pending_ = kind;
   pendingId_ = id;
   pendingSince_ = p_.nowMs();
   if (cfg_.requireButton) {
@@ -748,11 +1005,21 @@ void Device::completePending() {
               p_.aesGcm(true, wrapKey, wrapped, aad, aadLabel + PUB_LEN, pendingKey_, KEY_LEN,
                         wrapped + GCM_NONCE_LEN);
     secureZero(wrapKey, sizeof(wrapKey));
+    // Fresh protocol 4 state: no cooling-off, an empty payee list and a log
+    // that starts from the wallet key.
+    memcpy(walletPub_, pendingPub_, PUB_LEN);
+    logGenesis();
+    uint8_t logRec[36], policy[4] = {0, 0, 0, 0};
+    putU32le(logRec, logCount_);
+    memcpy(logRec + 4, logHead_, 32);
     ok = ok && p_.storeSave(KEY_AUTH, pendingAuth_, KEY_LEN) &&
          p_.storeSave(KEY_SECRET, secret, KEY_LEN) &&
          p_.storeSave(KEY_WRAPPED, wrapped, WRAPPED_LEN) &&
          p_.storeSave(KEY_WPUB, pendingPub_, PUB_LEN) &&
-         p_.storeSave(KEY_PHONE, pendingPhone_, PUB_LEN) && clearFailures();
+         p_.storeSave(KEY_PHONE, pendingPhone_, PUB_LEN) &&
+         p_.storeSave(KEY_LOG, logRec, sizeof(logRec)) &&
+         p_.storeSave(KEY_POLICY, policy, sizeof(policy)) &&
+         p_.storeSave(KEY_SHARE, &pendingShare_, 1) && clearFailures();
     secureZero(secret, sizeof(secret));
     if (!ok) {
       clearPending();
@@ -762,8 +1029,9 @@ void Device::completePending() {
     }
     memcpy(authKey_, pendingAuth_, KEY_LEN);
     memcpy(wrapped_, wrapped, WRAPPED_LEN);
-    memcpy(walletPub_, pendingPub_, PUB_LEN);
     memcpy(phonePub_, pendingPhone_, PUB_LEN);
+    coolMinutes_ = 0;
+    share_ = pendingShare_;
     provisioned_ = true;
     char pubHex[PUB_LEN * 2 + 1];
     hexEncode(walletPub_, PUB_LEN, pubHex);
@@ -786,21 +1054,207 @@ void Device::completePending() {
     return;
   }
 
+  if (kind == Pending::Policy) {
+    uint8_t b[4];
+    putU32le(b, pendingMinutes_);
+    uint32_t minutes = pendingMinutes_;
+    clearPending();
+    if (!p_.storeSave(KEY_POLICY, b, sizeof(b))) {
+      note("storage_error");
+      return sendError(id, "storage_error");
+    }
+    coolMinutes_ = minutes;
+    policyWait_ = false;
+    if (coolMinutes_ == 0) {
+      for (CoolSlot& s : cool_) s = CoolSlot();
+    }
+    note("policy_set");
+    doc["coolMin"] = coolMinutes_;
+    serializeJson(doc, out, sizeof(out));
+    return emit(out);
+  }
+
   // Sign: decrypt the wallet key for the moment it takes to sign.
   uint8_t key[KEY_LEN], sig[64];
   bool ok = unwrapWalletKey(pendingUnwrap_, key) && p_.k1Sign(key, walletPub_, pendingHash_, sig);
   secureZero(key, sizeof(key));
+  if (!ok) {
+    clearPending();
+    note("crypto_error");
+    return sendError(id, "crypto_error");
+  }
+  // The log counts the signature before it leaves the device: a signature
+  // that is not in the log is never released.
+  if (!appendLog(pendingHash_)) {
+    secureZero(sig, sizeof(sig));
+    clearPending();
+    note("storage_error");
+    return sendError(id, "storage_error");
+  }
+  // From now on this recipient is a known payee. (If saving the list fails
+  // it just counts as new again next time.)
+  const Payee payee = pendingPayee_;
+  rememberPayee(pendingTx_.recipient);
+  savePayees(pendingUnwrap_);
+  CoolSlot* slot = findCool(pendingTx_.recipient);
+  if (slot) slot->used = false;
   static char txJson[512];
   summaryJson(pendingTx_, txJson, sizeof(txJson));
   clearPending();
-  note(ok ? "signed" : "crypto_error");
-  if (!ok) return sendError(id, "crypto_error");
-  char sigHex[129];
+  note("signed");
+  char sigHex[129], head[65];
   hexEncode(sig, sizeof(sig), sigHex);
+  hexEncode(logHead_, sizeof(logHead_), head);
   doc["sig"] = sigHex;
   doc["tx"] = serialized(static_cast<const char*>(txJson));
+  doc["payee"] = payeeName(payee);
+  JsonObject log = doc["log"].to<JsonObject>();
+  log["n"] = logCount_;
+  log["head"] = head;
   serializeJson(doc, out, sizeof(out));
   emit(out);
+}
+
+// ----------------------------------------------------------------- payees --
+
+// Key for the payee list: HMAC(U, "ck-payees-v4" || S), like the wallet key's
+// wrap key it needs the password and this device.
+bool Device::payeeKey(const uint8_t unwrap[KEY_LEN], uint8_t out[KEY_LEN]) {
+  return labelMac(p_, unwrap, KEY_LEN, LABEL_PAYEES, secret_, KEY_LEN, nullptr, 0, out);
+}
+
+void Device::forgetPayees() {
+  secureZero(payees_, sizeof(payees_));
+  payeeCount_ = 0;
+}
+
+void Device::loadPayees(const uint8_t unwrap[KEY_LEN]) {
+  forgetPayees();
+  static uint8_t blob[PAYEE_BLOB];
+  static uint8_t plain[PAYEE_PLAIN];
+  if (!p_.storeLoad(KEY_PAYEES, blob, sizeof(blob))) return;  // none yet
+  uint8_t k[KEY_LEN];
+  bool ok = payeeKey(unwrap, k) &&
+            p_.aesGcm(false, k, blob, reinterpret_cast<const uint8_t*>(LABEL_PAYEES),
+                      strlen(LABEL_PAYEES), blob + GCM_NONCE_LEN, PAYEE_PLAIN + GCM_TAG_LEN, plain);
+  secureZero(k, sizeof(k));
+  if (ok) {
+    size_t n = static_cast<size_t>(plain[0]) | (static_cast<size_t>(plain[1]) << 8);
+    if (n > PAYEE_MAX) n = PAYEE_MAX;
+    memcpy(payees_, plain + 4, n * 20);
+    payeeCount_ = n;
+  }
+  secureZero(plain, sizeof(plain));
+}
+
+bool Device::savePayees(const uint8_t unwrap[KEY_LEN]) {
+  static uint8_t blob[PAYEE_BLOB];
+  static uint8_t plain[PAYEE_PLAIN];
+  memset(plain, 0, sizeof(plain));
+  plain[0] = static_cast<uint8_t>(payeeCount_);
+  plain[1] = static_cast<uint8_t>(payeeCount_ >> 8);
+  memcpy(plain + 4, payees_, payeeCount_ * 20);
+  p_.randomBytes(blob, GCM_NONCE_LEN);
+  uint8_t k[KEY_LEN];
+  bool ok = payeeKey(unwrap, k) &&
+            p_.aesGcm(true, k, blob, reinterpret_cast<const uint8_t*>(LABEL_PAYEES),
+                      strlen(LABEL_PAYEES), plain, PAYEE_PLAIN, blob + GCM_NONCE_LEN) &&
+            p_.storeSave(KEY_PAYEES, blob, sizeof(blob));
+  secureZero(k, sizeof(k));
+  secureZero(plain, sizeof(plain));
+  return ok;
+}
+
+// Most recent first; the oldest drops off a full list.
+void Device::rememberPayee(const uint8_t addr[20]) {
+  size_t at = payeeCount_;
+  for (size_t i = 0; i < payeeCount_; i++) {
+    if (memcmp(payees_[i], addr, 20) == 0) {
+      at = i;
+      break;
+    }
+  }
+  if (at == payeeCount_) {  // new: make room
+    if (payeeCount_ < PAYEE_MAX) payeeCount_++;
+    at = payeeCount_ - 1;
+  }
+  memmove(payees_[1], payees_[0], at * 20);
+  memcpy(payees_[0], addr, 20);
+}
+
+Payee Device::classify(const uint8_t addr[20], uint8_t like[20]) {
+  unsigned best = 0;
+  for (size_t i = 0; i < payeeCount_; i++) {
+    if (memcmp(payees_[i], addr, 20) == 0) return Payee::Known;
+    unsigned score = lookalikeScore(addr, payees_[i]);
+    if (score > best) {
+      best = score;
+      memcpy(like, payees_[i], 20);
+    }
+  }
+  return best > 0 ? Payee::Lookalike : Payee::New;
+}
+
+// ------------------------------------------------------------ cooling-off --
+
+Device::CoolSlot* Device::findCool(const uint8_t to[20]) {
+  uint32_t now = p_.nowMs();
+  for (CoolSlot& s : cool_) {
+    if (s.used && timeReached(now, s.since + coolDelayMs() + coolWindowMs())) s.used = false;
+    if (s.used && memcmp(s.to, to, 20) == 0) return &s;
+  }
+  return nullptr;
+}
+
+void Device::startCool(const uint8_t to[20]) {
+  CoolSlot* slot = nullptr;
+  for (CoolSlot& s : cool_) {
+    if (!s.used) {
+      slot = &s;
+      break;
+    }
+  }
+  if (slot == nullptr) {  // all busy: replace the oldest request
+    slot = &cool_[0];
+    for (CoolSlot& s : cool_) {
+      if (static_cast<int32_t>(s.since - slot->since) < 0) slot = &s;
+    }
+  }
+  slot->used = true;
+  memcpy(slot->to, to, 20);
+  slot->since = p_.nowMs();
+}
+
+// -------------------------------------------------------------- signing log --
+
+// head0 = keccak256("ck-log-v4" || wallet public key)
+void Device::logGenesis() {
+  uint8_t buf[16 + PUB_LEN];
+  size_t l = strlen(LABEL_LOG);
+  memcpy(buf, LABEL_LOG, l);
+  memcpy(buf + l, walletPub_, PUB_LEN);
+  keccak256(buf, l + PUB_LEN, logHead_);
+  logCount_ = 0;
+}
+
+// head_n = keccak256("ck-log-v4" || head_n-1 || n (BE32) || signed hash)
+bool Device::appendLog(const uint8_t hash[32]) {
+  uint8_t buf[16 + 32 + 4 + 32];
+  size_t l = strlen(LABEL_LOG);
+  uint32_t n = logCount_ + 1;
+  memcpy(buf, LABEL_LOG, l);
+  memcpy(buf + l, logHead_, 32);
+  putU32be(buf + l + 32, n);
+  memcpy(buf + l + 36, hash, 32);
+  uint8_t head[32];
+  keccak256(buf, l + 68, head);
+  uint8_t rec[36];
+  putU32le(rec, n);
+  memcpy(rec + 4, head, 32);
+  if (!p_.storeSave(KEY_LOG, rec, sizeof(rec))) return false;
+  logCount_ = n;
+  memcpy(logHead_, head, 32);
+  return true;
 }
 
 // --------------------------------------------------------------- security --
@@ -904,8 +1358,30 @@ void Device::sendPendingButton(int32_t id) {
   if (pending_ == Pending::Sign) {
     summaryJson(pendingTx_, txJson, sizeof(txJson));
     doc["tx"] = serialized(static_cast<const char*>(txJson));
+    doc["payee"] = payeeName(pendingPayee_);
+    if (pendingPayee_ == Payee::Lookalike) {
+      char like[43];
+      hexAddress(pendingLike_, like);
+      doc["like"] = like;
+      doc["holdMs"] = cfg_.holdMs;
+    }
   }
+  if (pending_ == Pending::Policy) doc["coolMin"] = pendingMinutes_;
   static char out[MAX_OUT];
+  serializeJson(doc, out, sizeof(out));
+  emit(out);
+}
+
+// The request has to wait out the cooling-off delay: try again in retryMs.
+void Device::sendCooling(int32_t id, uint32_t retryMs, Payee payee) {
+  JsonDocument doc;
+  if (id >= 0) doc["id"] = id;
+  doc["ok"] = false;
+  doc["err"] = "cooling_off";
+  doc["retryMs"] = retryMs;
+  doc["coolMin"] = coolMinutes_;
+  if (payee != Payee::None) doc["payee"] = payeeName(payee);
+  char out[192];
   serializeJson(doc, out, sizeof(out));
   emit(out);
 }

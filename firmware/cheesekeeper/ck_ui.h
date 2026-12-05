@@ -57,7 +57,8 @@ struct UiExtras {
 
 // How long the outcome of a request ("SIGNED", "REFUSED", ...) stays up.
 constexpr uint32_t NOTICE_MS = 5000;
-// A sign request alternates between its two screens this often.
+// A sign request cycles through its screens (amount and recipient, payee
+// warnings, fee and nonce) at this pace.
 constexpr uint32_t PAGE_MS = 4000;
 
 // Draws the screen for this state.

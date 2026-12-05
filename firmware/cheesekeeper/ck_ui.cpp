@@ -249,21 +249,32 @@ void compactInteger(const char* dec, char* out, size_t outLen) {
   snprintf(out, outLen, "~%c.%.4se%u", dec[0], dec + 1, static_cast<unsigned>(len - 1));
 }
 
+// "10m", "2h", "1h30", "OFF".
+void minutesText(uint32_t m, char* out, size_t outLen) {
+  if (m == 0) {
+    snprintf(out, outLen, "OFF");
+  } else if (m < 60) {
+    snprintf(out, outLen, "%um", static_cast<unsigned>(m));
+  } else if (m % 60 == 0) {
+    snprintf(out, outLen, "%uh", static_cast<unsigned>(m / 60));
+  } else {
+    snprintf(out, outLen, "%uh%02u", static_cast<unsigned>(m / 60), static_cast<unsigned>(m % 60));
+  }
+}
+
+// "9:41" (minutes:seconds, rounded up).
+void clockText(uint32_t ms, char* out, size_t outLen) {
+  uint32_t s = (ms + 999) / 1000;
+  snprintf(out, outLen, "%u:%02u", static_cast<unsigned>(s / 60), static_cast<unsigned>(s % 60));
+}
+
 // ------------------------------------------------------------------ screens --
 
-void signScreen(const Status& st, Canvas& c) {
-  const TxSummary& tx = *st.tx;
-  char chainBuf[32], left[48], right[8];
-  countdown(st.promptMsLeft, right);
-  snprintf(left, sizeof(left), "SIGN? %s", chainShort(tx.chainId, chainBuf));
-  header(c, left, right);
-
+// What leaves the wallet, then where it goes.
+void amountPage(const TxSummary& tx, Canvas& c) {
   const bool knownChain = knownChainName(tx.chainId) != nullptr;
   const char* coin = knownChain ? "ETH" : "coin";
-  const int page = static_cast<int>((st.promptElapsedMs / PAGE_MS) % 2);
-
-  if (page == 0) {
-    // What leaves the wallet, then where it goes.
+  {
     char amount[82], line[100];
     const char* symbol = coin;
     bool unknownToken = false;
@@ -302,8 +313,14 @@ void signScreen(const Status& st, Canvas& c) {
     const int y = 29;
     c.print(0, y, "to");
     addressGroups(c, 17, y, rcpt);
-  } else {
-    // The rest of what gets signed.
+  }
+}
+
+// The rest of what gets signed.
+void detailsPage(const TxSummary& tx, Canvas& c) {
+  const bool knownChain = knownChainName(tx.chainId) != nullptr;
+  const char* coin = knownChain ? "ETH" : "coin";
+  {
     char fee[96], line[SCREEN_COLS + 32], n[24];
     formatUnits(tx.maxFee, 18, fee);
     size_t room = SCREEN_COLS - strlen("max fee ") - 1 - strlen(coin);
@@ -339,7 +356,105 @@ void signScreen(const Status& st, Canvas& c) {
       c.print(0, y + LINE, "contract is called.");
     }
   }
+}
+
+// A recipient this device has never paid.
+void newPayeePage(Canvas& c) {
+  centerBig(c, TOP, "NEW PAYEE");
+  paragraph(c, TOP + 17, 3, "Never paid from this device: check every group.");
+}
+
+// A recipient that starts and ends like a known payee (address poisoning).
+void lookalikeWarningPage(const Status& st, Canvas& c) {
+  char body[160];
+  snprintf(body, sizeof(body),
+           "This address starts and ends like one you paid before, but it is NOT the same. "
+           "Likely a scam.");
+  paragraph(c, TOP, 5, body);
+  (void)st;
+}
+
+// The two addresses one above the other, so the difference shows.
+void lookalikeComparePage(const Status& st, Canvas& c) {
+  char now[43], before[43];
+  checksumAddress(st.tx->recipient, now);
+  checksumAddress(st.like, before);
+  c.print(0, 11, "new");
+  addressGroups(c, 20, 11, now);
+  c.print(0, 36, "old");
+  addressGroups(c, 20, 36, before);
+}
+
+void signScreen(const Status& st, Canvas& c) {
+  const TxSummary& tx = *st.tx;
+  char chainBuf[32], left[48], right[8], foot[8];
+  countdown(st.promptMsLeft, right);
+  const char* chain = chainShort(tx.chainId, chainBuf);
+
+  if (st.payee == Payee::Lookalike) {
+    header(c, "LOOKALIKE!", right);
+    if (st.holdMsLeft > 0) {
+      char big[16];
+      snprintf(big, sizeof(big), "HOLD %us", static_cast<unsigned>((st.holdMsLeft + 999) / 1000));
+      centerBig(c, TOP + 2, big);
+      paragraph(c, TOP + 21, 3, "Keep holding BOOT to sign anyway. Let go to stop.");
+      return;
+    }
+    // warning, both addresses, amount, details
+    const int page = static_cast<int>((st.promptElapsedMs / PAGE_MS) % 4);
+    switch (page) {
+      case 0: lookalikeWarningPage(st, c); break;
+      case 1: return lookalikeComparePage(st, c);  // full height, no footer
+      case 2: amountPage(tx, c); break;
+      default: detailsPage(tx, c); break;
+    }
+    char hold[24];
+    snprintf(hold, sizeof(hold), "HOLD BOOT %us", static_cast<unsigned>((st.holdMs + 999) / 1000));
+    footer(c, hold, "wait=no");
+    return;
+  }
+
+  if (st.payee == Payee::New) {
+    snprintf(left, sizeof(left), "NEW PAYEE %s", chain);
+    header(c, left, right);
+    const int page = static_cast<int>((st.promptElapsedMs / PAGE_MS) % 3);
+    if (page == 0) {
+      amountPage(tx, c);
+    } else if (page == 1) {
+      newPayeePage(c);
+    } else {
+      detailsPage(tx, c);
+    }
+    snprintf(foot, sizeof(foot), "%d/3", page + 1);
+    footer(c, "BOOT = sign", foot);
+    return;
+  }
+
+  snprintf(left, sizeof(left), "SIGN? %s", chain);
+  header(c, left, right);
+  const int page = static_cast<int>((st.promptElapsedMs / PAGE_MS) % 2);
+  if (page == 0) {
+    amountPage(tx, c);
+  } else {
+    detailsPage(tx, c);
+  }
   footer(c, "BOOT = sign", page == 0 ? "1/2" : "2/2");
+}
+
+void policyScreen(const Status& st, Canvas& c) {
+  char right[8], from[12], to[12], big[32];
+  countdown(st.promptMsLeft, right);
+  header(c, "CHANGE RULE?", right);
+  paragraph(c, TOP, 2, "Wait before paying a new payee:");
+  minutesText(st.policyFrom, from, sizeof(from));
+  minutesText(st.policyTo, to, sizeof(to));
+  snprintf(big, sizeof(big), "%s %c %s", from, GLYPH_ARROW, to);
+  if (strlen(big) <= 10) {
+    centerBig(c, TOP + 2 * LINE + 6, big);
+  } else {
+    center(c, TOP + 2 * LINE + 10, big);
+  }
+  footer(c, "BOOT = change", "wait=no");
 }
 
 void pairScreen(const Status& st, const UiExtras& ex, Canvas& c) {
@@ -367,8 +482,12 @@ struct NoticeText {
   const char* body;
 };
 
+// A null body is filled in from the device state (see noticeScreen).
 const NoticeText NOTICES[] = {
-    {"signed", "SIGNED", "The signature went to your phone."},
+    {"signed", "SIGNED", nullptr},
+    {"cooling_started", "WAIT", nullptr},
+    {"cooling_off", "WAIT", nullptr},
+    {"policy_set", "CHANGED", nullptr},
     {"paired", "PAIRED", "The wallet is set up. Only your phone can talk to this device."},
     {"erased", "ERASED", "The wallet key is gone from this device."},
     {"wiped", "ERASED", "Too many wrong passwords: the wallet key is gone."},
@@ -397,13 +516,36 @@ bool noticeScreen(const Status& st, Canvas& c) {
   if (n == nullptr) return false;
   if (n->body) {
     message(c, "CheeseKeeper", n->big, n->body);
-  } else {
-    char body[96];
+    return true;
+  }
+  char body[128], t[16];
+  if (strcmp(n->code, "signed") == 0) {
+    if (st.logHead) {
+      snprintf(body, sizeof(body), "Sent to your phone.\nSignature #%u\nlog %02X%02X%02X%02X",
+               static_cast<unsigned>(st.logCount), st.logHead[0], st.logHead[1], st.logHead[2],
+               st.logHead[3]);
+    } else {
+      snprintf(body, sizeof(body), "Sent to your phone.");
+    }
+  } else if (strcmp(n->code, "cooling_started") == 0) {
+    clockText(st.coolMsLeft, t, sizeof(t));
+    snprintf(body, sizeof(body), "Cooling-off started. Send it again in %s.", t);
+  } else if (strcmp(n->code, "cooling_off") == 0) {
+    clockText(st.coolMsLeft, t, sizeof(t));
+    snprintf(body, sizeof(body), "Still cooling off. Send it again in %s.", t);
+  } else if (strcmp(n->code, "policy_set") == 0) {
+    if (st.coolMinutes == 0) {
+      snprintf(body, sizeof(body), "Cooling-off for new payees is off.");
+    } else {
+      minutesText(st.coolMinutes, t, sizeof(t));
+      snprintf(body, sizeof(body), "New payees now wait %s before the first payment.", t);
+    }
+  } else {  // bad_proof
     uint32_t left = st.maxFailures > st.failures ? st.maxFailures - st.failures : 0;
     snprintf(body, sizeof(body), "Wrong password.\n%u more and the key is erased.",
              static_cast<unsigned>(left));
-    message(c, "CheeseKeeper", n->big, body);
   }
+  message(c, "CheeseKeeper", n->big, body);
   return true;
 }
 
@@ -423,12 +565,28 @@ void idleScreen(const Status& st, const UiExtras& ex, Canvas& c) {
                      : st.connected   ? "Phone connecting..."
                      : st.provisioned ? "Waiting for phone."
                                       : "Set it up in the app.";
+  char cooling[32];
+  if (st.coolMsLeft > 0) {  // whole minutes: the idle screen stays still
+    snprintf(cooling, sizeof(cooling), "Cooling off: %u min",
+             static_cast<unsigned>((st.coolMsLeft + 59999) / 60000));
+    link = cooling;
+  }
   center(c, TOP + 18, link);
   if (ex.fingerprint) {
     c.print(0, 45, "ID");
     c.print(SCREEN_W - textWidth(ex.fingerprint), 45, ex.fingerprint);
   }
-  if (ex.name) c.print(0, 55, ex.name);
+  if (st.provisioned && st.logHead) {
+    // The signing log, as the app shows it: compare them now and then.
+    char log[32];
+    snprintf(log, sizeof(log), "#%u", static_cast<unsigned>(st.logCount));
+    c.print(0, 55, log);
+    snprintf(log, sizeof(log), "log %02X%02X%02X%02X", st.logHead[0], st.logHead[1],
+             st.logHead[2], st.logHead[3]);
+    c.print(SCREEN_W - textWidth(log), 55, log);
+  } else if (ex.name) {
+    c.print(0, 55, ex.name);
+  }
 }
 
 }  // namespace
@@ -459,6 +617,8 @@ void renderScreen(const Status& st, const UiExtras& ex, Canvas& c) {
       return pairScreen(st, ex, c);
     case Prompt::Erase:
       return eraseScreen(st, c);
+    case Prompt::Policy:
+      return policyScreen(st, c);
     case Prompt::None:
       break;
   }

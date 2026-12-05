@@ -586,7 +586,7 @@ class _PasswordStepState extends State<_PasswordStep> {
           ),
           const SizedBox(height: 8),
           const Text('At least 8 characters with letters and numbers. A long passphrase is best: '
-              'someone who copies the phone\'s data could try passwords offline.'),
+              'it is what stands between a thief who reads the device\'s memory and your funds.'),
           if (_error != null) ...[const SizedBox(height: 12), MessageBanner(_error!)],
         ],
       );
@@ -690,9 +690,26 @@ class _PairingStepState extends State<_PairingStep> {
             ),
           const SizedBox(height: 8),
           const MessageBanner(
-              'From now on every payment needs your password and a press of the button on '
-              'your CheeseKeeper. The app will only talk to this device (it checks the '
+              'From now on every payment needs your password, this phone and a press of the '
+              'button on your CheeseKeeper. The app will only talk to this device (it checks the '
               'fingerprint on every connection).',
+              isError: false),
+          const SizedBox(height: 8),
+          MessageBanner(
+              session.record?.share == 'hardware'
+                  ? 'A key share in this phone\'s secure hardware is part of your password keys: '
+                      'a thief who learns your password still cannot use the device without this '
+                      'phone. If you lose the phone, restore from your recovery phrase.'
+                  : 'A key share kept by this app is part of your password keys (this phone has '
+                      'no secure keystore the app can use). If you lose the phone, restore from '
+                      'your recovery phrase.',
+              isError: false),
+          const SizedBox(height: 8),
+          const MessageBanner(
+              'The device remembers whom you paid. A first payment to a new address is marked '
+              'NEW PAYEE on its screen, and an address that only looks like one you paid before '
+              'needs a long button hold. In Settings you can also make new payees wait '
+              '(cooling-off).',
               isError: false),
         ],
       );

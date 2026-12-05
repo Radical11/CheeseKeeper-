@@ -6,13 +6,17 @@
 // Usage: ck_sim [--state FILE] [--auto-button MS] [--no-button]
 //               [--button-timeout MS] [--challenge-ttl MS] [--max-failures N]
 //               [--fast-lockout]   (lockout delays divided by 10, for tests)
+//               [--hold-ms MS]     (BOOT hold that overrides a lookalike warning)
+//               [--cool-unit MS]   (length of one cooling-off "minute", for tests)
 //               [--screen-dir DIR] (act as if an OLED is fitted: every new
 //                                   frame goes to DIR/screen-NNN.pbm, its
 //                                   text to DIR/screens.txt)
 //        ck_sim --render-samples DIR   (draw example screens and exit)
 //
 // Lines on stdin that start with '!' control the simulator instead:
-//   !button      press the confirmation button
+//   !button      press and release the confirmation button
+//   !press       press it and keep it down (a lookalike payment needs a hold)
+//   !release     let it go
 //   !hold        hold the button long enough for a factory reset
 //   !disconnect  drop the "Bluetooth" connection (and reconnect)
 //   !reboot      power-cycle the device (state reloads from --state)
@@ -415,12 +419,17 @@ int renderSamples(const std::string& dir) {
     appendText(dir, name, *c);
   };
 
+  // A signing log head as it might look after a few payments.
+  static const uint8_t head[32] = {0x9f, 0x2c, 0x1a, 0x3b, 0x55, 0x01, 0x02, 0x03};
+
   ck::Status idle;
   idle.maxFailures = 10;
   shot("01-not-set-up", idle, ex);
   idle.provisioned = true;
   idle.connected = true;
   idle.session = true;
+  idle.logCount = 37;
+  idle.logHead = head;
   shot("02-ready", idle, ex);
 
   ck::Status pair;
@@ -429,7 +438,7 @@ int renderSamples(const std::string& dir) {
   pair.promptMsLeft = 27400;
   shot("03-pair", pair, ex);
 
-  // 0.05 ETH on Sepolia, EIP-1559.
+  // 0.05 ETH on Sepolia, EIP-1559, to an address this device never paid.
   ck::TxSummary eth;
   eth.type = 2;
   eth.chainId = 11155111;
@@ -443,14 +452,18 @@ int renderSamples(const std::string& dir) {
   sign.provisioned = sign.connected = sign.session = true;
   sign.prompt = ck::Prompt::Sign;
   sign.tx = &eth;
+  sign.payee = ck::Payee::New;
   sign.promptMsLeft = 28200;
   sign.promptElapsedMs = 1800;
-  shot("04-sign-eth", sign, ex);
+  shot("04-sign-new-payee", sign, ex);
   sign.promptMsLeft = 24100;
   sign.promptElapsedMs = 5900;
-  shot("05-sign-eth-details", sign, ex);
+  shot("05-sign-new-payee-2", sign, ex);
+  sign.promptMsLeft = 20100;
+  sign.promptElapsedMs = 9900;
+  shot("06-sign-new-payee-3", sign, ex);
 
-  // 1,250.5 USDC on mainnet.
+  // 1,250.5 USDC on mainnet to someone paid before.
   ck::TxSummary usdc = eth;
   usdc.chainId = 1;
   usdc.token = true;
@@ -459,11 +472,12 @@ int renderSamples(const std::string& dir) {
   setU256("1250500000", usdc.amount);
   setU256("2100000000000000", usdc.maxFee);
   sign.tx = &usdc;
+  sign.payee = ck::Payee::Known;
   sign.promptMsLeft = 29000;
   sign.promptElapsedMs = 1000;
-  shot("06-sign-usdc-mainnet", sign, ex);
+  shot("07-sign-known-payee", sign, ex);
   sign.promptElapsedMs = 4500;
-  shot("07-sign-usdc-details", sign, ex);
+  shot("08-sign-known-payee-2", sign, ex);
 
   // A token the device does not know, on a chain it does not know.
   ck::TxSummary odd = usdc;
@@ -472,37 +486,101 @@ int renderSamples(const std::string& dir) {
   setU256("1000000000000000000000000", odd.amount);
   sign.tx = &odd;
   sign.promptElapsedMs = 1000;
-  shot("08-sign-unknown-token", sign, ex);
+  shot("09-sign-unknown-token", sign, ex);
+
+  // Address poisoning: same first and last characters as a payee paid before.
+  ck::TxSummary poison = eth;
+  uint8_t known[20];
+  setAddress("5aae0c51d4f6a4e8b3a7c9e1f2d3b4a5c61beaed", poison.recipient);
+  setAddress("5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", known);
+  if (ck::lookalikeScore(poison.recipient, known) == 0) {
+    fprintf(stderr, "lookalikeScore missed the sample poisoned address\n");
+    failures++;
+  }
+  ck::Status look = sign;
+  look.tx = &poison;
+  look.payee = ck::Payee::Lookalike;
+  look.like = known;
+  look.holdMs = 5000;
+  look.promptMsLeft = 28000;
+  look.promptElapsedMs = 1000;
+  shot("10-lookalike", look, ex);
+  look.promptElapsedMs = 5000;
+  shot("11-lookalike-compare", look, ex);
+  look.promptElapsedMs = 9000;
+  shot("12-lookalike-amount", look, ex);
+  look.holdMsLeft = 2400;
+  shot("13-lookalike-hold", look, ex);
 
   ck::Status erase;
   erase.provisioned = erase.connected = erase.session = true;
   erase.prompt = ck::Prompt::Erase;
   erase.promptMsLeft = 19000;
-  shot("09-erase", erase, ex);
+  shot("14-erase", erase, ex);
+
+  ck::Status policy = erase;
+  policy.prompt = ck::Prompt::Policy;
+  policy.policyFrom = 0;
+  policy.policyTo = 60;
+  shot("15-cooling-on", policy, ex);
 
   ck::Status notice = idle;
   notice.notice = "signed";
-  shot("10-signed", notice, ex);
+  shot("16-signed", notice, ex);
+  notice.notice = "cooling_started";
+  notice.coolMinutes = 60;
+  notice.coolMsLeft = 3600000;
+  shot("17-cooling-started", notice, ex);
   notice.notice = "unsupported_tx";
-  shot("11-refused", notice, ex);
+  shot("18-refused", notice, ex);
   notice.notice = "bad_proof";
   notice.failures = 3;
-  shot("12-wrong-password", notice, ex);
+  shot("19-wrong-password", notice, ex);
   notice.notice = "button_timeout";
-  shot("13-timed-out", notice, ex);
+  shot("20-timed-out", notice, ex);
+
+  ck::Status cooling = idle;
+  cooling.coolMinutes = 60;
+  cooling.coolMsLeft = 41 * 60000 + 5000;
+  shot("21-ready-cooling", cooling, ex);
 
   ck::Status locked = idle;
   locked.failures = 5;
   locked.lockedMs = 299000;
-  shot("14-locked", locked, ex);
+  shot("22-locked", locked, ex);
 
   ck::UiExtras hold = ex;
   hold.resetHoldMsLeft = 6200;
-  shot("15-reset-hold", idle, hold);
+  shot("23-reset-hold", idle, hold);
 
   ck::Status fault;
   fault.faulted = true;
-  shot("16-fault", fault, ex);
+  shot("24-fault", fault, ex);
+
+  // Lookalike rule: 3 + 3 matching end digits (or 8 together) flag; equal or
+  // unrelated addresses do not.
+  struct Look {
+    const char* a;
+    const char* b;
+    bool like;
+  };
+  const Look looks[] = {
+      {"5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", "5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", false},
+      {"5aa0000000000000000000000000000000000aed", "5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", true},
+      {"5a00000000000000000000000000000000000aed", "5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", false},
+      {"5aaeb6100000000000000000000000000000000d", "5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", false},
+      {"5aaeb6050000000000000000000000000000000d", "5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", true},
+      {"fb6916095ca1df60bb79ce92ce3ea74c37c5d359", "5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", false},
+  };
+  for (const Look& l : looks) {
+    uint8_t a[20], b[20];
+    setAddress(l.a, a);
+    setAddress(l.b, b);
+    if ((ck::lookalikeScore(a, b) > 0) != l.like) {
+      fprintf(stderr, "lookalikeScore(%s, %s) wrong\n", l.a, l.b);
+      failures++;
+    }
+  }
 
   if (failures) {
     fprintf(stderr, "ck_sim: %d ui check(s) failed\n", failures);
@@ -535,6 +613,10 @@ bool parseArgs(int argc, char** argv, Options& o) {
       o.config.maxFailures = static_cast<uint32_t>(v);
     } else if (a == "--fast-lockout") {
       o.config.fastLockout = true;
+    } else if (a == "--hold-ms" && next(v)) {
+      o.config.holdMs = static_cast<uint32_t>(v);
+    } else if (a == "--cool-unit" && next(v)) {
+      o.config.coolUnitMs = static_cast<uint32_t>(v);
     } else if (a == "--screen-dir" && i + 1 < argc) {
       o.screenDir = argv[++i];
     } else if (a == "--render-samples" && i + 1 < argc) {
@@ -594,6 +676,11 @@ int main(int argc, char** argv) {
         break;
       } else if (line == "!button") {
         device->onButtonPress();
+        device->onButtonRelease();
+      } else if (line == "!press") {
+        device->onButtonPress();
+      } else if (line == "!release") {
+        device->onButtonRelease();
       } else if (line == "!hold") {
         // Like the ESP32: reset, then drop the link (ends the session).
         device->factoryReset();
@@ -621,7 +708,9 @@ int main(int argc, char** argv) {
     wasPending = pending;
     if (pending && opt.autoButtonMs >= 0 &&
         Clock::now() - pendingSince >= std::chrono::milliseconds(opt.autoButtonMs)) {
+      // A quick press: enough for everything but a lookalike payment.
       device->onButtonPress();
+      device->onButtonRelease();
       wasPending = false;
     }
 

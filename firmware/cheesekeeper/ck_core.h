@@ -16,6 +16,19 @@
 // decodes it itself, refuses anything but a plain ETH or ERC-20 transfer,
 // shows what it is about to sign (serial console, and the OLED screen when one
 // is fitted), and signs (secp256k1) only after the BOOT button is pressed.
+//
+// Protocol 4 adds four defences of the user's *decision*, all enforced by the
+// device itself so a compromised phone cannot switch them off:
+//  * payee memory: the device keeps its own (encrypted) list of everyone it
+//    has paid and flags a new recipient, or one that merely starts and ends
+//    like a known one (address poisoning), which needs a 5-second hold;
+//  * cooling-off (opt-in): a first payment to a new recipient is only signed
+//    after a delay, and weakening that rule waits the same delay;
+//  * signing log: a counter and hash chain over every signature, shown on the
+//    screen and checked by the app, so a signature the app did not ask for
+//    cannot go unnoticed;
+//  * phone key share: the app can mix a secret held by the phone's secure
+//    hardware into the password keys (the device only records that it did).
 #pragma once
 
 #include <stddef.h>
@@ -23,8 +36,8 @@
 
 #include "ck_eth.h"
 
-#define CK_FW_VERSION "3.1.0"
-#define CK_PROTO_VERSION 3
+#define CK_FW_VERSION "4.0.0"
+#define CK_PROTO_VERSION 4
 
 namespace ck {
 
@@ -37,6 +50,23 @@ constexpr size_t WRAPPED_LEN = GCM_NONCE_LEN + KEY_LEN + GCM_TAG_LEN;  // stored
 constexpr size_t MAX_LINE = 2304;     // longest accepted request line (sealed sign ~2 KB max)
 constexpr size_t MAX_PLAIN = 1024;    // longest decrypted request
 constexpr size_t MAX_OUT = 1024;      // longest response line (after sealing)
+constexpr size_t PAYEE_MAX = 64;      // recipients the device remembers (most recent first)
+constexpr size_t COOL_SLOTS = 4;      // new payees cooling off at the same time
+constexpr uint32_t COOL_MAX_MIN = 1440;  // longest cooling-off delay (24 h)
+
+// How a payment's recipient relates to the device's own payee list.
+enum class Payee : uint8_t {
+  None,       // no payment pending
+  Known,      // paid before from this device
+  New,        // never paid before
+  Lookalike   // never paid, but starts and ends like a known payee
+};
+
+// Lookalike test used by the device (pure, also used by the tests): `addr`
+// shares at least 3 leading and 3 trailing hex digits with `known`, or at
+// least 8 at the two ends together, without being equal. Returns the number
+// of matching end digits (0 when it is not a lookalike).
+unsigned lookalikeScore(const uint8_t addr[20], const uint8_t known[20]);
 
 // What the status LED should be showing. The platform turns this into a
 // blink pattern.
@@ -94,7 +124,7 @@ class Platform {
 };
 
 // What a confirmation prompt is about (see Device::status()).
-enum class Prompt : uint8_t { None, Pair, Sign, Erase };
+enum class Prompt : uint8_t { None, Pair, Sign, Erase, Policy };
 
 // Snapshot of the device state for its own screen (ck_ui.h). Everything in
 // it comes from the device itself, never from text the phone sent.
@@ -110,10 +140,23 @@ struct Status {
   uint32_t promptMsLeft = 0;   // until the request is refused
   uint32_t promptElapsedMs = 0;
   const TxSummary* tx = nullptr;  // Prompt::Sign: the decoded transaction
+  Payee payee = Payee::None;      // Prompt::Sign: the recipient vs the payee list
+  const uint8_t* like = nullptr;  // Payee::Lookalike: the known address it imitates
+  uint32_t holdMs = 0;            // Payee::Lookalike: how long BOOT must be held
+  uint32_t holdMsLeft = 0;        // > 0 while BOOT is being held for a lookalike
+  uint32_t policyFrom = 0;        // Prompt::Policy: cooling-off minutes now ...
+  uint32_t policyTo = 0;          // ... and after the change
   // Outcome of the last request worth telling the user about, e.g. "signed",
   // "button_timeout", "unsupported_tx", "bad_proof" (nullptr if none yet).
   const char* notice = nullptr;
   uint32_t noticeAgeMs = 0;
+  // Cooling-off: the policy, and the soonest request still waiting (0: none).
+  uint32_t coolMinutes = 0;
+  uint32_t coolMsLeft = 0;
+  // Signing log: signatures made since setup and the chain head (32 bytes).
+  uint32_t logCount = 0;
+  const uint8_t* logHead = nullptr;
+  bool phoneShare = false;        // the password keys include a phone-held secret
 };
 
 struct Config {
@@ -122,6 +165,8 @@ struct Config {
   uint32_t challengeTtlMs = 60000;  // a challenge nonce is valid this long
   uint32_t maxFailures = 10;        // wrong passwords before self-wipe
   bool fastLockout = false;         // tests only: lockout delays divided by 10
+  uint32_t holdMs = 5000;           // BOOT hold that overrides a lookalike warning
+  uint32_t coolUnitMs = 60000;      // one cooling-off "minute" (tests shorten it)
 };
 
 // Lockout delay after `failures` consecutive wrong passwords:
@@ -148,7 +193,11 @@ class Device {
 
   void onConnect();
   void onDisconnect();
+  // The BOOT button went down / came up. A press confirms a pending request
+  // at once, except a payment to a lookalike address, which needs the button
+  // held for Config::holdMs (completed by tick()).
   void onButtonPress();
+  void onButtonRelease();
   // Call regularly (every few ms) from the main loop.
   void tick();
   // Erase all secrets and rotate the identity key. Used by the long-press
@@ -164,6 +213,8 @@ class Device {
   bool connected() const { return connected_; }
   bool sessionOpen() const { return session_; }
   uint32_t failures() const { return failures_; }
+  // BOOT is being held to confirm a payment to a lookalike address.
+  bool holding() const { return buttonDown_; }
   // Uncompressed P-256 identity public key (pinned by the phone).
   const uint8_t* identityPub() const { return idPub_; }
   // What the screen should show right now.
@@ -176,17 +227,26 @@ class Device {
   void note(const char* code);
 
  private:
-  enum class Pending : uint8_t { None, Provision, Sign, Wipe };
+  enum class Pending : uint8_t { None, Provision, Sign, Wipe, Policy };
+
+  // A request waiting out the cooling-off delay (RAM only: the ESP32 has no
+  // clock that survives power-off, so a reboot starts the wait again).
+  struct CoolSlot {
+    bool used = false;
+    uint8_t to[20] = {0};
+    uint32_t since = 0;
+  };
 
   void dispatch(const char* line, size_t len, bool sealed);
   void cmdHello(int32_t id, const char* epkHex);
   void cmdInfo(int32_t id);
   void cmdProvision(int32_t id, const char* authHex, const char* unwrapHex, const char* keyHex,
-                    const char* pubHex, const char* phoneHex);
+                    const char* pubHex, const char* phoneHex, const char* share);
   void cmdChallenge(int32_t id);
   void cmdVerify(int32_t id, const char* proofHex);
   void cmdSign(int32_t id, const char* proofHex, const char* unwrapHex, const char* txHex);
   void cmdWipe(int32_t id, const char* proofHex);
+  void cmdPolicy(int32_t id, const char* proofHex, int32_t minutes);
   void cmdCancel(int32_t id);
 
   // Common password-proof path. On success returns true (failure counter
@@ -207,11 +267,34 @@ class Device {
   bool wrapKeyFor(const uint8_t unwrap[KEY_LEN], uint8_t out[KEY_LEN]);
   bool unwrapWalletKey(const uint8_t unwrap[KEY_LEN], uint8_t key[KEY_LEN]);
 
+  // Payee list, encrypted at rest under a key derived from U and S (so a
+  // flash dump does not reveal whom you pay). Loaded only while a payment
+  // is being handled.
+  bool payeeKey(const uint8_t unwrap[KEY_LEN], uint8_t out[KEY_LEN]);
+  void loadPayees(const uint8_t unwrap[KEY_LEN]);
+  bool savePayees(const uint8_t unwrap[KEY_LEN]);
+  void rememberPayee(const uint8_t addr[20]);
+  void forgetPayees();
+  Payee classify(const uint8_t addr[20], uint8_t like[20]);
+
+  // Cooling-off.
+  uint32_t coolDelayMs() const { return coolMinutes_ * cfg_.coolUnitMs; }
+  uint32_t coolWindowMs() const { return 60 * cfg_.coolUnitMs; }
+  CoolSlot* findCool(const uint8_t to[20]);
+  void startCool(const uint8_t to[20]);
+  bool saveConfigState();
+
+  // Signing log.
+  void logGenesis();
+  bool appendLog(const uint8_t hash[32]);
+
   // Replies. Once a session is open every reply is sealed.
   void emit(const char* json);
   void sendOk(int32_t id);
   void sendPendingButton(int32_t id);
   void sendError(int32_t id, const char* code, uint32_t retryMs = 0);
+  void sendCooling(int32_t id, uint32_t retryMs, Payee payee);
+  void startPending(Pending kind, int32_t id);
 
   Platform& p_;
   Config cfg_;
@@ -255,6 +338,30 @@ class Device {
   uint8_t pendingPhone_[PUB_LEN] = {0};
   uint8_t pendingHash_[32] = {0};
   TxSummary pendingTx_;
+  Payee pendingPayee_ = Payee::None;
+  uint8_t pendingLike_[20] = {0};
+  uint32_t pendingMinutes_ = 0;   // Pending::Policy: the new cooling-off delay
+  uint8_t pendingShare_ = 0;      // Pending::Provision: phone share (0 none, 1 software, 2 hardware)
+
+  bool buttonDown_ = false;       // held for a lookalike payment
+  uint32_t buttonDownAt_ = 0;
+
+  // Payee list (plaintext only while a payment is in progress).
+  uint8_t payees_[PAYEE_MAX][20] = {{0}};
+  size_t payeeCount_ = 0;
+
+  // Cooling-off policy and the requests waiting it out.
+  uint32_t coolMinutes_ = 0;
+  CoolSlot cool_[COOL_SLOTS];
+  bool policyWait_ = false;       // a weaker policy waiting out the current delay
+  uint32_t policyWaitMinutes_ = 0;
+  uint32_t policyWaitSince_ = 0;
+
+  // Signing log.
+  uint32_t logCount_ = 0;
+  uint8_t logHead_[32] = {0};
+
+  uint8_t share_ = 0;             // see pendingShare_
 };
 
 // The transaction as JSON for the phone: {"type":2,"chain":"1","nonce":"0",

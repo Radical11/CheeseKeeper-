@@ -11,6 +11,7 @@ import '../../core/services/transaction_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../../core/utils/validators.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/signing_log_alert.dart';
 import '../navigation/main_nav_shell.dart';
 import 'history_page.dart';
 import 'send_page.dart';
@@ -140,6 +141,7 @@ class _DashboardPageState extends State<DashboardPage> {
       body: RefreshIndicator(
         onRefresh: _load,
         child: ListView(padding: const EdgeInsets.all(16), children: [
+          const SigningLogAlert(),
           Container(
             padding: const EdgeInsets.all(22),
             decoration: BoxDecoration(

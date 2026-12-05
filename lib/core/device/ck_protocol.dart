@@ -1,4 +1,4 @@
-// Client side of the CheeseKeeper device protocol (version 3): newline-
+// Client side of the CheeseKeeper device protocol (version 4): newline-
 // delimited JSON, independent of how bytes travel (BLE, the in-app
 // simulator, or the PC build of the firmware used by the tests).
 // See docs/PROTOCOL.md.
@@ -12,7 +12,7 @@ import '../chain/tx_policy.dart';
 import '../crypto/ck_crypto.dart';
 
 /// Protocol version this app speaks.
-const int ckProtocolVersion = 3;
+const int ckProtocolVersion = 4;
 
 /// A bidirectional line-oriented link to a CheeseKeeper.
 abstract class CkTransport {
@@ -47,7 +47,14 @@ class DeviceInfo {
         lockedMs = j['lockedMs'] as int? ?? 0,
         requiresButton = j['button'] as bool? ?? true,
         session = j['session'] as bool? ?? false,
-        display = j['display'] as bool? ?? false;
+        display = j['display'] as bool? ?? false,
+        coolMinutes = j['coolMin'] as int?,
+        share = j['share'] as String?,
+        log = j['log'] is Map<String, dynamic> ? SigningLogState.fromJson(j['log']) : null,
+        cooling = [
+          for (final e in (j['cooling'] as List<dynamic>? ?? const []))
+            if (e is Map<String, dynamic>) CoolingRequest.fromJson(e)
+        ];
 
   final String firmware;
   final int protocol;
@@ -63,6 +70,73 @@ class DeviceInfo {
 
   /// The device has its own screen (OLED): it shows each request there.
   final bool display;
+
+  // Only reported inside the encrypted session, for a provisioned device:
+
+  /// Cooling-off for first payments to new payees, in minutes (0 = off).
+  final int? coolMinutes;
+
+  /// Whether the wallet's password keys include a phone-held secret:
+  /// 'hardware', 'software' or 'none'.
+  final String? share;
+
+  /// The device's signing log.
+  final SigningLogState? log;
+
+  /// Requests waiting out the cooling-off delay.
+  final List<CoolingRequest> cooling;
+}
+
+/// Signatures made since setup, and the hash chain over them.
+class SigningLogState {
+  SigningLogState(this.count, this.head);
+  SigningLogState.fromJson(Map<String, dynamic> j)
+      : count = j['n'] as int? ?? 0,
+        head = fromHex(j['head'] as String? ?? '');
+  final int count;
+  final Uint8List head;
+
+  String get short => head.length >= 4 ? logShort(head) : '?';
+
+  bool sameAs(SigningLogState o) => count == o.count && constantTimeEquals(head, o.head);
+
+  Map<String, dynamic> toJson() => {'n': count, 'head': toHex(head)};
+}
+
+/// A payment (or a policy change) waiting out the cooling-off delay.
+class CoolingRequest {
+  CoolingRequest.fromJson(Map<String, dynamic> j)
+      : to = j['to'] as String?,
+        coolMinutes = j['coolMin'] as int?,
+        readyMs = j['readyMs'] as int? ?? 0;
+
+  /// Recipient (lower-case hex), or null for a policy change.
+  final String? to;
+
+  /// The weaker policy waiting to be confirmed.
+  final int? coolMinutes;
+
+  /// Until the request may be sent again (0: now).
+  final int readyMs;
+}
+
+/// What the device said when it started waiting for its button.
+class ButtonRequest {
+  ButtonRequest.fromJson(Map<String, dynamic> j)
+      : timeoutMs = j['timeoutMs'] as int? ?? 30000,
+        payee = j['payee'] as String?,
+        like = j['like'] as String?,
+        holdMs = j['holdMs'] as int? ?? 0;
+  final int timeoutMs;
+
+  /// For a payment: 'known', 'new' or 'lookalike' (the device's own payee list).
+  final String? payee;
+
+  /// For a lookalike: the address paid before that it imitates.
+  final String? like;
+
+  /// For a lookalike: how long the button must be held.
+  final int holdMs;
 }
 
 /// Result of the session handshake.
@@ -90,12 +164,18 @@ class HelloInfo {
 }
 
 class CkDeviceException implements Exception {
-  CkDeviceException(this.code, {this.retryMs = 0, this.failures, this.maxFailures});
+  CkDeviceException(this.code,
+      {this.retryMs = 0, this.failures, this.maxFailures, this.payee, this.coolMinutes});
 
   final String code;
   final int retryMs;
   final int? failures;
   final int? maxFailures;
+
+  /// cooling_off: the payee's status ('new' or 'lookalike'; null for a
+  /// policy change) and the policy in force.
+  final String? payee;
+  final int? coolMinutes;
 
   static String _duration(int ms) {
     final s = (ms / 1000).ceil();
@@ -117,6 +197,14 @@ class CkDeviceException implements Exception {
             'Restore your wallet from the recovery phrase.';
       case 'button_timeout':
         return 'The button on the CheeseKeeper was not pressed in time.';
+      case 'cooling_off':
+        final what = payee == null
+            ? 'Weakening the cooling-off rule'
+            : payee == 'lookalike'
+                ? 'This first payment to a NEW address (which looks like one you paid before!)'
+                : 'This first payment to a new address';
+        return '$what has to wait: your CheeseKeeper will sign it in ${_duration(retryMs)}. '
+            'Keep the device powered and send it again then (within the following hour).';
       case 'cancelled':
         return 'Cancelled.';
       case 'already_provisioned':
@@ -138,7 +226,7 @@ class CkDeviceException implements Exception {
             'differs). If you factory-reset it, set the wallet up again from your recovery '
             'phrase. Otherwise someone may be impersonating your device: do not continue.';
       case 'old_firmware':
-        return 'This CheeseKeeper runs old firmware. Flash firmware 3.x from the '
+        return 'This CheeseKeeper runs old firmware. Flash firmware 4.x from the '
             'project\'s firmware folder.';
       case 'not_paired':
         return 'This CheeseKeeper is paired with another phone (or another installation of '
@@ -173,13 +261,19 @@ class CkDeviceException implements Exception {
 
 /// A signature from the device plus the transaction as the device read it.
 class DeviceSignature {
-  DeviceSignature(this.signature, this.summary);
+  DeviceSignature(this.signature, this.summary, {this.payee, this.log});
 
   /// r||s (64 bytes) over keccak256 of the unsigned transaction.
   final Uint8List signature;
 
   /// What the device decoded and signed.
   final TxSummary summary;
+
+  /// How the device classed the recipient: 'known', 'new' or 'lookalike'.
+  final String? payee;
+
+  /// The device's signing log after this signature.
+  final SigningLogState? log;
 }
 
 class _Outstanding {
@@ -203,9 +297,14 @@ class CkClient {
   bool _closed = false;
   SecureSession? _session;
   HelloInfo? _hello;
+  ButtonRequest? _button;
 
   bool get hasSession => _session != null;
   HelloInfo? get helloInfo => _hello;
+
+  /// The last request the device is (or was) waiting for its button on:
+  /// read it from an onButton callback to show the payee warnings.
+  ButtonRequest? get lastButtonRequest => _button;
 
   void _onLine(String line) {
     Map<String, dynamic> msg;
@@ -238,6 +337,7 @@ class CkClient {
 
     if (msg['ok'] == true && msg['pending'] == 'button') {
       final waitMs = (msg['timeoutMs'] as int?) ?? 30000;
+      _button = ButtonRequest.fromJson(msg);
       out.timer?.cancel();
       out.timer = Timer(Duration(milliseconds: waitMs) + const Duration(seconds: 5), () {
         _fail(id as int, CkDeviceException('button_timeout'));
@@ -261,6 +361,8 @@ class CkClient {
         retryMs: msg['retryMs'] as int? ?? 0,
         failures: msg['failures'] as int?,
         maxFailures: msg['maxFailures'] as int?,
+        payee: msg['payee'] as String?,
+        coolMinutes: msg['coolMin'] as int?,
       ));
     }
   }
@@ -378,14 +480,16 @@ class CkClient {
   /// Pairs an empty device with this wallet: hands it the password verifier
   /// (A), the unwrap key (U), the wallet key (which the device encrypts and
   /// keeps) and this phone's pairing public key (from now on the device
-  /// talks only to this phone). Returns the wallet public key the device
-  /// stored.
+  /// talks only to this phone). [share] tells the device whether A and U
+  /// include a phone-held secret ('hardware' / 'software'). Returns the
+  /// wallet public key the device stored.
   Future<Uint8List> provision({
     required Uint8List authKey,
     required Uint8List unwrapKey,
     required Uint8List privateKey,
     required Uint8List publicKey,
     required Uint8List phonePairingKey,
+    String? share,
     void Function(int timeoutMs)? onButton,
   }) async {
     final r = await _request({
@@ -395,6 +499,7 @@ class CkClient {
       'key': toHex(privateKey),
       'pub': toHex(publicKey),
       'phone': toHex(phonePairingKey),
+      if (share != null) 'share': share,
     }, onPending: onButton);
     return fromHex(r['pub'] as String);
   }
@@ -439,7 +544,26 @@ class CkClient {
       throw CkDeviceException('crypto_error');
     }
     if (sig.length != 64) throw CkDeviceException('crypto_error');
-    return DeviceSignature(sig, summary);
+    final log = r['log'];
+    return DeviceSignature(sig, summary,
+        payee: r['payee'] as String?,
+        log: log is Map<String, dynamic> ? SigningLogState.fromJson(log) : null);
+  }
+
+  /// Sets the cooling-off delay for first payments to new payees (minutes,
+  /// 0 = off; needs the password and a button press). A weaker setting than
+  /// the current one first waits out the current delay: the device then
+  /// answers `cooling_off` and the same request has to be sent again later.
+  /// Returns the policy now in force.
+  Future<int> setPolicy(Uint8List authKey, int minutes,
+      {void Function(int timeoutMs)? onButton}) async {
+    final nonce = await _challenge();
+    final r = await _request({
+      'cmd': 'policy',
+      'proof': toHex(policyProof(authKey, nonce, minutes)),
+      'coolMin': minutes,
+    }, onPending: onButton);
+    return r['coolMin'] as int? ?? minutes;
   }
 
   /// Erases the device (needs the password and a button press).
