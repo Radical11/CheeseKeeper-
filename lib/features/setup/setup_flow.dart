@@ -14,7 +14,9 @@ import '../../core/services/wallet_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../../core/utils/validators.dart';
 import '../../core/wallet/hd_wallet.dart';
+import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/keeper.dart';
 
 enum _Step { intro, device, source, backup, confirm, password, pairing }
 
@@ -136,8 +138,10 @@ class _SetupFlowState extends State<SetupFlow> {
 // ----------------------------------------------------------------- layout --
 
 class _StepScaffold extends StatelessWidget {
-  const _StepScaffold({required this.title, required this.children, this.subtitle, this.actions = const []});
+  const _StepScaffold(
+      {required this.title, required this.children, this.subtitle, this.actions = const [], this.hero});
 
+  final Widget? hero;
   final String title;
   final String? subtitle;
   final List<Widget> children;
@@ -149,6 +153,7 @@ class _StepScaffold extends StatelessWidget {
     return Column(children: [
       Expanded(
         child: ListView(padding: const EdgeInsets.all(20), children: [
+          if (hero != null) ...[Center(child: hero), const SizedBox(height: 20)],
           Text(title, style: t.displayMedium),
           if (subtitle != null) ...[const SizedBox(height: 8), Text(subtitle!, style: t.bodyMedium)],
           const SizedBox(height: 20),
@@ -181,7 +186,8 @@ class _IntroStep extends StatelessWidget {
         );
     final loadError = context.watch<WalletSession>().loadError;
     return _StepScaffold(
-      title: 'A hardware key for your crypto',
+      hero: const Keeper(size: 176),
+      title: "Keep your cheese where the mice can't reach it",
       subtitle: 'Your private key lives inside a small ESP32 device, the CheeseKeeper. '
           'It signs each payment only after your password and a press of its button. '
           'This phone never stores the key.',
@@ -253,6 +259,10 @@ class _DeviceStepState extends State<_DeviceStep> {
     final info = dm.info;
     final ready = dm.isConnected && info != null && !info.provisioned;
     return _StepScaffold(
+      hero: Keeper(
+        size: 140,
+        mood: _busy ? KeeperMood.thinking : (ready ? KeeperMood.happy : KeeperMood.sleepy),
+      ),
       title: 'Connect your CheeseKeeper',
       subtitle: 'Power the ESP32 (USB or battery). Its LED blinks briefly every 2 seconds '
           'while it waits for the phone. The connection is end-to-end encrypted.',
@@ -273,7 +283,7 @@ class _DeviceStepState extends State<_DeviceStep> {
         if (dm.isConnected && info != null) ...[
           Card(
             child: ListTile(
-              leading: const Icon(Icons.verified_user, color: Colors.greenAccent),
+              leading: const Icon(Icons.verified_user, color: CkColors.chive),
               title: Text(dm.deviceName ?? 'CheeseKeeper'),
               subtitle: Text('Firmware ${info.firmware} · ${info.provisioned ? 'already paired' : 'ready to pair'}'
                   '${dm.hello != null ? '\nDevice fingerprint ${dm.hello!.fingerprint}' : ''}'),
@@ -545,6 +555,16 @@ class _PasswordStepState extends State<_PasswordStep> {
   bool _obscure = true;
 
   @override
+  void initState() {
+    super.initState();
+    // The Keeper shuts its eyes while you type.
+    _pw.addListener(_refresh);
+    _pw2.addListener(_refresh);
+  }
+
+  void _refresh() => setState(() {});
+
+  @override
   void dispose() {
     _pw.dispose();
     _pw2.dispose();
@@ -560,6 +580,10 @@ class _PasswordStepState extends State<_PasswordStep> {
 
   @override
   Widget build(BuildContext context) => _StepScaffold(
+        hero: Keeper(
+          size: 120,
+          mood: _pw.text.isEmpty && _pw2.text.isEmpty ? KeeperMood.watching : KeeperMood.shy,
+        ),
         title: 'Choose a password',
         subtitle: 'You type it to unlock the app and to approve each payment. The '
             'CheeseKeeper checks it and needs it to decrypt your key, so a stolen device is '
@@ -664,6 +688,7 @@ class _PairingStepState extends State<_PairingStep> {
     final session = context.watch<WalletSession>();
     if (_done) {
       return _StepScaffold(
+        hero: const Keeper(size: 150, mood: KeeperMood.happy),
         title: 'You are all set',
         subtitle: 'Your key is now inside your CheeseKeeper and was erased from this phone.',
         actions: [
@@ -716,6 +741,7 @@ class _PairingStepState extends State<_PairingStep> {
     }
     if (_error != null) {
       return _StepScaffold(
+        hero: const Keeper(size: 140, mood: KeeperMood.alarmed),
         title: 'Pairing failed',
         actions: [
           ElevatedButton(onPressed: _pair, child: const Text('Try again')),
@@ -729,8 +755,10 @@ class _PairingStepState extends State<_PairingStep> {
       child: Padding(
         padding: const EdgeInsets.all(32),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const CircularProgressIndicator(),
-          const SizedBox(height: 24),
+          const Keeper(size: 150, mood: KeeperMood.thinking),
+          const SizedBox(height: 20),
+          const SizedBox(width: 160, child: LinearProgressIndicator()),
+          const SizedBox(height: 20),
           Text(_progress, textAlign: TextAlign.center),
         ]),
       ),

@@ -10,7 +10,9 @@ import '../../core/services/token_service.dart';
 import '../../core/services/transaction_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../../core/utils/validators.dart';
+import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/keeper.dart';
 import '../../widgets/signing_log_alert.dart';
 import '../navigation/main_nav_shell.dart';
 import 'history_page.dart';
@@ -135,65 +137,70 @@ class _DashboardPageState extends State<DashboardPage> {
     final eth = _assets.isEmpty ? null : _assets.first.balance;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Wallet'),
+        title: const Wordmark(),
         actions: const [Padding(padding: EdgeInsets.only(right: 16), child: DeviceStatusChip())],
       ),
       body: RefreshIndicator(
         onRefresh: _load,
         child: ListView(padding: const EdgeInsets.all(16), children: [
           const SigningLogAlert(),
-          Container(
-            padding: const EdgeInsets.all(22),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(colors: [
-                theme.colorScheme.primary.withValues(alpha: 0.22),
-                theme.colorScheme.secondary.withValues(alpha: 0.06),
-              ], begin: Alignment.topLeft, end: Alignment.bottomRight),
-              borderRadius: BorderRadius.circular(22),
-              border: Border.all(color: theme.colorScheme.primary.withValues(alpha: 0.3)),
+          // The Keeper peeks over the top of the balance card.
+          Stack(clipBehavior: Clip.none, children: [
+            Positioned(
+              right: 14,
+              top: 0,
+              child: Keeper(
+                size: 116,
+                mood: _loading ? KeeperMood.thinking : (_error != null ? KeeperMood.sleepy : KeeperMood.idle),
+                playful: true,
+              ),
             ),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                NetworkChip(net),
-                const Spacer(),
-                if (_loading) const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
-              ]),
-              const SizedBox(height: 18),
-              Text('${net.symbol} balance', style: theme.textTheme.bodyMedium),
-              const SizedBox(height: 4),
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  eth == null ? '—' : '${Units.format(eth, 18)} ${net.symbol}',
-                  style: theme.textTheme.displayLarge?.copyWith(fontSize: 34),
-                ),
+            Container(
+              margin: const EdgeInsets.only(top: 74),
+              padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
+              decoration: BoxDecoration(
+                color: CkColors.rind,
+                borderRadius: BorderRadius.circular(26),
+                border: Border.all(color: CkColors.rindEdge),
               ),
-              const SizedBox(height: 14),
-              InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () => copyText(context, address),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(children: [
-                    Text(shortAddress(address, head: 8, tail: 6),
-                        style: const TextStyle(fontFamily: 'monospace', fontSize: 13)),
-                    const SizedBox(width: 6),
-                    const Icon(Icons.copy, size: 14),
-                    const Spacer(),
-                    if (net.addressUrl(address) != null)
-                      InkWell(
-                        onTap: () => openExternal(context, net.addressUrl(address)!),
-                        child: const Padding(
-                          padding: EdgeInsets.all(2),
-                          child: Icon(Icons.open_in_new, size: 16),
-                        ),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Row(children: [
+                  NetworkChip(net),
+                  const Spacer(),
+                  if (_loading) const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+                ]),
+                const SizedBox(height: 18),
+                Text('${net.symbol} balance', style: theme.textTheme.bodyMedium),
+                const SizedBox(height: 2),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text.rich(
+                    TextSpan(children: [
+                      TextSpan(text: eth == null ? '—' : Units.format(eth, 18)),
+                      TextSpan(
+                        text: ' ${net.symbol}',
+                        style: const TextStyle(fontSize: 20, color: CkColors.parchment, letterSpacing: 0),
                       ),
-                  ]),
+                    ]),
+                    style: theme.textTheme.displayLarge
+                        ?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
+                  ),
                 ),
-              ),
-            ]),
-          ),
+                const SizedBox(height: 16),
+                Row(children: [
+                  Flexible(child: AddressPill(address)),
+                  const Spacer(),
+                  if (net.addressUrl(address) != null)
+                    IconButton(
+                      tooltip: 'View on block explorer',
+                      onPressed: () => openExternal(context, net.addressUrl(address)!),
+                      icon: const Icon(Icons.open_in_new, size: 18),
+                    ),
+                ]),
+              ]),
+            ),
+          ]),
           if (_error != null) ...[
             const SizedBox(height: 12),
             MessageBanner('$_error'),
@@ -272,7 +279,7 @@ class _DashboardPageState extends State<DashboardPage> {
           if (_recent.isEmpty)
             Padding(
               padding: const EdgeInsets.all(24),
-              child: Center(child: Text('No payments sent yet', style: theme.textTheme.bodyMedium)),
+              child: Center(child: Text('Nothing has left the cellar yet.', style: theme.textTheme.bodyMedium)),
             )
           else
             for (final tx in _recent) TransactionTile(tx: tx),
@@ -290,8 +297,8 @@ class _AssetIcon extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return CircleAvatar(
-      radius: 18,
-      backgroundColor: theme.colorScheme.primary.withValues(alpha: 0.15),
+      radius: 19,
+      backgroundColor: theme.colorScheme.primary.withValues(alpha: 0.14),
       child: Text(
         symbol.isEmpty ? '?' : symbol.substring(0, symbol.length >= 2 ? 2 : 1),
         style: TextStyle(color: theme.colorScheme.primary, fontWeight: FontWeight.w700, fontSize: 12),

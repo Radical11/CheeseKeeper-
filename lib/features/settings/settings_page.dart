@@ -9,7 +9,9 @@ import '../../core/device/device_manager.dart';
 import '../../core/services/chain_service.dart';
 import '../../core/services/wallet_service.dart';
 import '../../core/state/wallet_session.dart';
+import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/keeper.dart';
 import '../../widgets/signing_log_alert.dart';
 
 /// Cooling-off choices offered in settings (minutes; the device accepts
@@ -160,8 +162,7 @@ class _SettingsPageState extends State<SettingsPage> {
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        icon: Icon(ok ? Icons.check_circle : Icons.error_outline,
-            color: ok ? Colors.greenAccent : Theme.of(ctx).colorScheme.error, size: 44),
+        icon: Keeper(size: 96, mood: ok ? KeeperMood.happy : KeeperMood.alarmed),
         title: Text(ok ? 'Your backup is correct' : 'That phrase does not match'),
         content: Text(ok
             ? 'These words restore this wallet. Keep them offline and private.'
@@ -359,7 +360,7 @@ class _SettingsPageState extends State<SettingsPage> {
         absorbing: _busy,
         child: ListView(padding: const EdgeInsets.all(16), children: [
           if (_busy) const LinearProgressIndicator(),
-          SectionCard(title: 'NETWORK', icon: Icons.hub_outlined, children: [
+          SectionCard(title: 'Network', icon: Icons.hub_outlined, children: [
             Row(children: [const Text('Current: '), NetworkChip(current)]),
             const SizedBox(height: 8),
             RadioGroup<String>(
@@ -389,11 +390,11 @@ class _SettingsPageState extends State<SettingsPage> {
             ElevatedButton(onPressed: _applyNetwork, child: const Text('Connect & verify chain')),
             if (_netResult != null) ...[const SizedBox(height: 12), MessageBanner(_netResult!, isError: _netError)],
           ]),
-          SectionCard(title: 'DEVICE', icon: Icons.memory, children: [
+          SectionCard(title: 'Device', icon: Icons.memory, children: [
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: Icon(dm.isConnected ? Icons.bluetooth_connected : Icons.bluetooth_disabled,
-                  color: dm.isConnected ? Colors.greenAccent : null),
+                  color: dm.isConnected ? CkColors.chive : null),
               title: Text(record?.deviceName ?? dm.deviceName ?? 'CheeseKeeper'),
               subtitle: Text([
                 if (info != null) 'Firmware ${info.firmware} · protocol ${info.protocol}',
@@ -421,7 +422,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ]),
           SectionCard(
               title: 'PROTECTIONS', icon: Icons.policy_outlined, children: _protections(dm, session, theme)),
-          SectionCard(title: 'SECURITY', icon: Icons.shield_outlined, children: [
+          SectionCard(title: 'Security', icon: Icons.shield_outlined, children: [
             OutlinedButton.icon(
               onPressed: _checkPhrase,
               icon: const Icon(Icons.fact_check_outlined),
@@ -454,7 +455,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   'Set it up again from your recovery phrase to upgrade.'),
             ],
           ]),
-          SectionCard(title: 'DANGER ZONE', icon: Icons.warning_amber_rounded, children: [
+          SectionCard(title: 'Danger zone', icon: Icons.warning_amber_rounded, children: [
             OutlinedButton.icon(
               style: OutlinedButton.styleFrom(foregroundColor: theme.colorScheme.error),
               onPressed: _eraseAll,

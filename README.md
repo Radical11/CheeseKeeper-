@@ -74,6 +74,14 @@ protections that are new).
 - **Security:** auto-lock after 1–60 minutes idle or one minute in the
   background, recovery-phrase check, screenshots blocked and Android backups
   disabled in release builds.
+- **The Keeper:** the app's mascot, a wedge of cheese with big eyes
+  (`lib/widgets/keeper.dart`, drawn in code). It reacts to what is going on:
+  it shuts its eyes while you type your password, watches the payee while
+  the device waits for its button, looks alarmed at a lookalike address,
+  dozes when nothing is connected and cheers when a payment goes out. The
+  status chip in the top bar shows its eyes open while the device is
+  connected. The colours (`lib/theme.dart`) come from a cheese cellar:
+  cheddar for actions, Gouda wax red for danger.
 
 ## What is in this repository
 
@@ -86,6 +94,7 @@ protections that are new).
 | `local-chain/` | Local Ethereum test chain (Ganache), a funding script and a test ERC-20 token |
 | `test/` | Crypto vectors, protocol tests (firmware core and Dart simulator), wallet logic, end-to-end payments on a local chain |
 | `docs/` | Protocol and security documentation |
+| `tool/make_icons.dart` | Draws the Android launcher icons, favicon and web app icons from the mascot (`flutter test tool/make_icons.dart`) |
 
 ## Hardware
 

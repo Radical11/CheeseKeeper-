@@ -19,6 +19,7 @@ import '../../core/services/portfolio.dart';
 import '../../core/state/wallet_session.dart';
 import '../../core/utils/validators.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/keeper.dart';
 
 /// Lets other screens open Send with an asset, recipient or amount filled in.
 class SendIntent {
@@ -307,7 +308,7 @@ class _SendPageState extends State<SendPage> {
   Future<void> _showCooling(CkDeviceException e) => showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
-          icon: const Icon(Icons.hourglass_top, size: 44, color: Colors.amberAccent),
+          icon: const Keeper(size: 104, mood: KeeperMood.sleepy),
           title: const Text('Cooling-off'),
           content: Text('${e.message}\n\nThe delay protects you if someone talks you into paying '
               'a new address in a hurry. You can change it in Settings.'),
@@ -321,7 +322,7 @@ class _SendPageState extends State<SendPage> {
     return showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.check_circle, color: Colors.greenAccent, size: 48),
+        icon: const Keeper(size: 104, mood: KeeperMood.happy),
         title: const Text('Payment sent'),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           Text('${Units.format(tx.amount, tx.decimals)} ${tx.symbol} to ${shortAddress(tx.to)}',

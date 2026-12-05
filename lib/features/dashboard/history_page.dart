@@ -4,7 +4,9 @@ import '../../core/chain/units.dart';
 import '../../core/models/transaction.dart';
 import '../../core/services/chain_service.dart';
 import '../../core/services/transaction_service.dart';
+import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/keeper.dart';
 
 class HistoryPage extends StatefulWidget {
   const HistoryPage({super.key});
@@ -55,7 +57,17 @@ class _HistoryPageState extends State<HistoryPage> {
               style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
           const SizedBox(height: 8),
           if (_txs.isEmpty && !_loading)
-            const Padding(padding: EdgeInsets.all(48), child: Center(child: Text('No payments sent yet'))),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 24),
+              child: Column(children: [
+                const Keeper(size: 132, mood: KeeperMood.sleepy),
+                const SizedBox(height: 16),
+                Text('Nothing has left the cellar yet', style: theme.textTheme.titleMedium),
+                const SizedBox(height: 6),
+                Text('Payments you send from this phone show up here.',
+                    textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
+              ]),
+            ),
           for (final tx in _txs) TransactionTile(tx: tx),
         ]),
       ),
@@ -70,9 +82,9 @@ class TransactionTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final color = switch (tx.status) {
-      'Success' => Colors.greenAccent,
-      'Failed' => Colors.redAccent,
-      _ => Colors.orangeAccent,
+      'Success' => CkColors.chive,
+      'Failed' => CkColors.wax,
+      _ => CkColors.cheddar,
     };
     final t = tx.timestamp.toLocal();
     final when = '${t.year}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')} '

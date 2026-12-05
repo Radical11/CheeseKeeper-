@@ -6,6 +6,7 @@ import '../../core/device/device_manager.dart';
 import '../../core/services/wallet_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/keeper.dart';
 
 /// Unlocking needs the paired CheeseKeeper nearby: the device checks the
 /// password (challenge/response inside the encrypted session), so a stolen
@@ -19,15 +20,34 @@ class LoginPage extends StatefulWidget {
 
 class _LoginPageState extends State<LoginPage> {
   final _password = TextEditingController();
+  final _focus = FocusNode();
   String? _error;
   String? _status;
   bool _busy = false;
   bool _obscure = true;
 
   @override
+  void initState() {
+    super.initState();
+    // The Keeper shuts its eyes while you type.
+    _password.addListener(_refresh);
+    _focus.addListener(_refresh);
+  }
+
+  void _refresh() => setState(() {});
+
+  @override
   void dispose() {
     _password.dispose();
+    _focus.dispose();
     super.dispose();
+  }
+
+  KeeperMood get _mood {
+    if (_busy) return KeeperMood.thinking;
+    if (_password.text.isNotEmpty && (_focus.hasFocus || !_obscure)) return KeeperMood.shy;
+    if (_error != null) return KeeperMood.alarmed;
+    return KeeperMood.watching;
   }
 
   Future<void> _login() async {
@@ -98,7 +118,7 @@ class _LoginPageState extends State<LoginPage> {
     final theme = Theme.of(context);
     final addr = record?.address ?? '';
     return Scaffold(
-      appBar: AppBar(title: const Text('CheeseKeeper'), actions: const [
+      appBar: AppBar(title: const Wordmark(), actions: const [
         Padding(padding: EdgeInsets.only(right: 16), child: DeviceStatusChip()),
       ]),
       body: SafeArea(
@@ -108,28 +128,19 @@ class _LoginPageState extends State<LoginPage> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 420),
               child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                Container(
-                  width: 88,
-                  height: 88,
-                  alignment: Alignment.center,
-                  margin: const EdgeInsets.only(bottom: 16),
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: theme.colorScheme.primary.withValues(alpha: 0.12),
-                    border: Border.all(color: theme.colorScheme.primary.withValues(alpha: 0.4)),
-                  ),
-                  child: Icon(Icons.lock_outline, size: 40, color: theme.colorScheme.primary),
-                ),
+                Center(child: Keeper(size: 168, mood: _mood)),
+                const SizedBox(height: 20),
                 Text('Welcome back', textAlign: TextAlign.center, style: theme.textTheme.displayMedium),
-                const SizedBox(height: 8),
-                Text(shortAddress(addr, head: 8, tail: 6),
-                    textAlign: TextAlign.center, style: const TextStyle(fontFamily: 'monospace')),
-                const SizedBox(height: 4),
-                Text('Keep ${record?.deviceName ?? 'your CheeseKeeper'} powered and nearby.',
+                const SizedBox(height: 10),
+                Center(child: AddressPill(addr)),
+                const SizedBox(height: 10),
+                Text('Keep ${record?.deviceName ?? 'your CheeseKeeper'} switched on and nearby. '
+                    'It checks your password, not this phone.',
                     textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
                 const SizedBox(height: 24),
                 TextField(
                   controller: _password,
+                  focusNode: _focus,
                   obscureText: _obscure,
                   enabled: !_busy,
                   autofocus: true,

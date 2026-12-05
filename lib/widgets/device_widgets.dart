@@ -11,6 +11,8 @@ import '../core/chain/networks.dart';
 import '../core/device/ble_transport.dart';
 import '../core/device/ck_protocol.dart';
 import '../core/device/device_manager.dart';
+import '../theme.dart';
+import 'keeper.dart';
 
 /// An address the way the CheeseKeeper screen prints it: groups of four
 /// characters ("0x5a Aeb6 053F ..."), easy to compare group by group.
@@ -141,7 +143,7 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
     final (IconData icon, Color color, String title, String body) = switch (widget.payee) {
       'known' => (
           Icons.verified_outlined,
-          Colors.greenAccent,
+          CkColors.chive,
           'Known payee',
           'This device has paid this address before.'
         ),
@@ -156,7 +158,7 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
         ),
       _ => (
           Icons.new_releases_outlined,
-          Colors.amberAccent,
+          CkColors.cheddar,
           'New payee',
           'This device has never paid this address. Check every group of characters.'
         ),
@@ -168,7 +170,7 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.12),
         border: Border.all(color: color.withValues(alpha: 0.6)),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(12),
       ),
       child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Icon(icon, color: color, size: 22),
@@ -192,8 +194,14 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
     return PopScope(
       canPop: false,
       child: AlertDialog(
-        icon: Icon(lookalike ? Icons.gpp_bad_outlined : Icons.touch_app,
-            size: 48, color: lookalike ? Theme.of(context).colorScheme.error : gold),
+        icon: Keeper(
+          size: 104,
+          mood: switch (widget.payee) {
+            'lookalike' => KeeperMood.alarmed,
+            'known' => KeeperMood.idle,
+            _ => KeeperMood.watching,
+          },
+        ),
         title: const Text('Confirm on your CheeseKeeper'),
         scrollable: true,
         content: Column(
@@ -222,8 +230,9 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: Colors.black26,
-                  borderRadius: BorderRadius.circular(8),
+                  color: CkColors.cellar,
+                  border: Border.all(color: CkColors.rindEdge),
+                  borderRadius: BorderRadius.circular(12),
                 ),
                 child: SelectableText(widget.check!,
                     textAlign: TextAlign.center,
@@ -231,7 +240,12 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
               ),
             ],
             const SizedBox(height: 16),
-            Text('$_left s', style: TextStyle(color: gold, fontSize: 20, fontWeight: FontWeight.w600)),
+            Text('$_left s',
+                style: TextStyle(
+                    color: gold,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w800,
+                    fontFeatures: const [FontFeature.tabularFigures()])),
           ],
         ),
         actions: [
@@ -255,7 +269,11 @@ class DeviceStatusChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final dm = context.watch<DeviceManager>();
     final connected = dm.isConnected;
-    final color = connected ? Colors.greenAccent : Colors.redAccent;
+    final color = switch (dm.state) {
+      DeviceLinkState.connected => CkColors.chive,
+      DeviceLinkState.connecting => CkColors.cheddar,
+      DeviceLinkState.disconnected => CkColors.wax,
+    };
     final label = switch (dm.state) {
       DeviceLinkState.connected => dm.isSimulator ? 'Simulator' : 'Connected',
       DeviceLinkState.connecting => 'Connecting…',
@@ -263,11 +281,18 @@ class DeviceStatusChip extends StatelessWidget {
     };
     return Tooltip(
       message: dm.deviceName ?? 'CheeseKeeper',
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Icon(connected ? Icons.bluetooth_connected : Icons.bluetooth_disabled, color: color, size: 18),
-        const SizedBox(width: 4),
-        Text(label, style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600)),
-      ]),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          KeeperEyes(open: connected, color: color, size: 18),
+          const SizedBox(width: 6),
+          Text(label, style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w700)),
+        ]),
+      ),
     );
   }
 }
@@ -436,6 +461,31 @@ class MessageBanner extends StatelessWidget {
   }
 }
 
+/// The wallet address, shortened, in a pill; tap to copy.
+class AddressPill extends StatelessWidget {
+  const AddressPill(this.address, {super.key});
+  final String address;
+
+  @override
+  Widget build(BuildContext context) => Material(
+        color: CkColors.rindHigh,
+        shape: const StadiumBorder(side: BorderSide(color: CkColors.rindEdge)),
+        child: InkWell(
+          customBorder: const StadiumBorder(),
+          onTap: address.isEmpty ? null : () => copyText(context, address),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Text(shortAddress(address, head: 8, tail: 6),
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 13, color: CkColors.brie)),
+              const SizedBox(width: 8),
+              const Icon(Icons.copy_rounded, size: 15, color: CkColors.parchment),
+            ]),
+          ),
+        ),
+      );
+}
+
 /// 0x1234…abcd
 String shortAddress(String a, {int head = 6, int tail = 4}) =>
     a.length > head + tail + 1 ? '${a.substring(0, head)}…${a.substring(a.length - tail)}' : a;
@@ -496,9 +546,7 @@ class SectionCard extends StatelessWidget {
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Row(children: [
             if (icon != null) ...[Icon(icon, size: 18, color: theme.colorScheme.primary), const SizedBox(width: 8)],
-            Text(title,
-                style: theme.textTheme.titleSmall
-                    ?.copyWith(color: theme.colorScheme.primary, fontWeight: FontWeight.w700, letterSpacing: 0.4)),
+            Text(title, style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
           ]),
           const SizedBox(height: 12),
           ...children,
