@@ -1,9 +1,13 @@
 import 'package:flutter/material.dart';
+
+import '../../core/chain/units.dart';
 import '../../core/models/transaction.dart';
+import '../../core/services/chain_service.dart';
 import '../../core/services/transaction_service.dart';
+import '../../widgets/device_widgets.dart';
 
 class HistoryPage extends StatefulWidget {
-  const HistoryPage({Key? key}) : super(key: key);
+  const HistoryPage({super.key});
 
   @override
   State<HistoryPage> createState() => _HistoryPageState();
@@ -12,7 +16,6 @@ class HistoryPage extends StatefulWidget {
 class _HistoryPageState extends State<HistoryPage> {
   List<WalletTransaction> _txs = [];
   bool _loading = true;
-  bool _refreshing = false;
 
   @override
   void initState() {
@@ -21,84 +24,99 @@ class _HistoryPageState extends State<HistoryPage> {
   }
 
   Future<void> _load() async {
-    final list = await TransactionService.list();
-    setState(() { _txs = list; _loading = false; });
-  }
-
-  Future<void> _refresh() async {
-    setState(() { _refreshing = true; });
-    await TransactionService.refreshStatuses();
-    await _load();
-    setState(() { _refreshing = false; });
+    final local = await TransactionService.list(chainId: ChainService.network.chainId);
+    if (mounted) setState(() => _txs = local);
+    final refreshed = await TransactionService.refreshStatuses();
+    if (mounted) {
+      setState(() {
+        _txs = refreshed;
+        _loading = false;
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final net = ChainService.network;
+    final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Transaction History'),
-        actions: [
-          IconButton(
-            onPressed: _refreshing ? null : _refresh,
-            icon: _refreshing
-                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.refresh),
-          ),
-        ],
+      appBar: AppBar(title: const Text('History')),
+      body: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(padding: const EdgeInsets.all(12), children: [
+          Row(children: [
+            NetworkChip(net),
+            const Spacer(),
+            if (_loading) const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+          ]),
+          const SizedBox(height: 8),
+          Text('Payments sent from this phone. Incoming payments show up in your balance; '
+              'see them all on the block explorer.',
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+          const SizedBox(height: 8),
+          if (_txs.isEmpty && !_loading)
+            const Padding(padding: EdgeInsets.all(48), child: Center(child: Text('No payments sent yet'))),
+          for (final tx in _txs) TransactionTile(tx: tx),
+        ]),
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _txs.isEmpty
-            ? const Center(child: Text('No transactions yet'))
-            : ListView.builder(
-                itemCount: _txs.length,
-                itemBuilder: (context, idx) {
-                  final tx = _txs[idx];
-          return Card(
-            color: const Color(0xFF151A30),
-            margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            child: ListTile(
-              leading: Icon(
-                tx.status == "Success"
-                    ? Icons.check_circle
-                    : tx.status == "Pending"
-                        ? Icons.hourglass_empty
-                        : Icons.cancel,
-                color: tx.status == "Success"
-                    ? Colors.greenAccent
-                    : tx.status == "Pending"
-                        ? Colors.orangeAccent
-                        : Colors.redAccent,
-              ),
-              title: Text(
-                "To: ${tx.to}",
-                style: const TextStyle(color: Colors.white),
-              ),
-              subtitle: Text(
-                "${tx.amount} ETH • ${_formatTimestamp(tx.timestamp)}",
-                style: const TextStyle(color: Colors.white70),
-              ),
-              trailing: Text(
-                tx.status,
-                style: const TextStyle(color: Colors.white),
-              ),
-            ),
-          );
-        },
+    );
+  }
+}
+
+class TransactionTile extends StatelessWidget {
+  const TransactionTile({super.key, required this.tx});
+  final WalletTransaction tx;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = switch (tx.status) {
+      'Success' => Colors.greenAccent,
+      'Failed' => Colors.redAccent,
+      _ => Colors.orangeAccent,
+    };
+    final t = tx.timestamp.toLocal();
+    final when = '${t.year}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')} '
+        '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+    final amount = '-${Units.format(tx.amount, tx.decimals)} ${tx.symbol}';
+    return Card(
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: color.withValues(alpha: 0.15),
+          child: Icon(tx.status == 'Failed' ? Icons.error_outline : Icons.north_east, color: color, size: 20),
+        ),
+        title: Text(amount, style: const TextStyle(fontWeight: FontWeight.w600)),
+        subtitle: Text('To ${shortAddress(tx.to)} · $when', style: const TextStyle(fontSize: 12)),
+        trailing: Text(tx.status, style: TextStyle(color: color, fontWeight: FontWeight.w600, fontSize: 12)),
+        onTap: () => _details(context),
       ),
     );
   }
 
-  String _formatTimestamp(DateTime timestamp) {
-    final now = DateTime.now();
-    final difference = now.difference(timestamp);
-
-    if (difference.inMinutes < 60) {
-      return "${difference.inMinutes} min ago";
-    } else if (difference.inHours < 24) {
-      return "${difference.inHours} hr ago";
-    } else {
-      return "${difference.inDays} days ago";
-    }
+  void _details(BuildContext context) {
+    final net = ChainService.network;
+    final url = net.chainId == tx.chainId ? net.txUrl(tx.hash) : null;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Payment'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            DetailRow('Amount', '${Units.format(tx.amount, tx.decimals, maxFraction: tx.decimals)} ${tx.symbol}'),
+            DetailRow('To', tx.to, mono: true),
+            if (tx.token != null) DetailRow('Token', tx.token!, mono: true),
+            DetailRow('Status', tx.status),
+            if (tx.feeWei != null) DetailRow('Fee (est.)', '${Units.format(tx.feeWei!, 18, maxFraction: 8)} ETH'),
+            if (tx.nonce != null) DetailRow('Nonce', '${tx.nonce}'),
+            DetailRow('Chain', '${tx.chainId}'),
+            DetailRow('Hash', tx.hash, mono: true),
+          ]),
+        ),
+        actions: [
+          if (url != null) TextButton(onPressed: () => openExternal(ctx, url), child: const Text('Explorer')),
+          TextButton(onPressed: () => copyText(ctx, tx.hash, what: 'Hash'), child: const Text('Copy hash')),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
   }
 }

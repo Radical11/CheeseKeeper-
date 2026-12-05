@@ -1,57 +1,61 @@
 import 'dart:convert';
+
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../models/transaction.dart';
-import 'blockchain_service.dart';
+import 'chain_service.dart';
 
+/// Local history of transactions sent from this phone.
 class TransactionService {
-  static const _kStorageKey = 'tx_history';
+  TransactionService._();
 
-  static Future<List<WalletTransaction>> list() async {
+  static const _key = 'tx_history_v2';
+  static const _maxEntries = 200;
+
+  static Future<List<WalletTransaction>> list({int? chainId}) async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_kStorageKey);
+    final raw = prefs.getString(_key);
     if (raw == null) return [];
-    final List<dynamic> arr = json.decode(raw);
-    return arr.map((e) => WalletTransaction.fromMap(e as Map<String, dynamic>)).toList();
+    final arr = json.decode(raw) as List<dynamic>;
+    final all = arr.map((e) => WalletTransaction.fromMap(e as Map<String, dynamic>));
+    return (chainId == null ? all : all.where((t) => t.chainId == chainId)).toList();
   }
 
   static Future<void> add(WalletTransaction tx) async {
-    final listTx = await list();
-    listTx.insert(0, tx);
-    await _save(listTx);
+    final all = await list();
+    all.insert(0, tx);
+    await _save(all.take(_maxEntries).toList());
   }
 
-  static Future<void> updateStatus(String hash, String status) async {
-    final listTx = await list();
-    for (var i = 0; i < listTx.length; i++) {
-      if (listTx[i].hash.toLowerCase() == hash.toLowerCase()) {
-        listTx[i] = listTx[i].copyWith(status: status);
-        break;
-      }
-    }
-    await _save(listTx);
+  static Future<void> clear() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_key);
   }
 
   static Future<void> _save(List<WalletTransaction> txs) async {
     final prefs = await SharedPreferences.getInstance();
-    final arr = txs.map((e) => e.toMap()).toList();
-    await prefs.setString(_kStorageKey, json.encode(arr));
+    await prefs.setString(_key, json.encode(txs.map((e) => e.toMap()).toList()));
   }
 
-  // Refresh statuses by querying the chain for receipts.
-  static Future<void> refreshStatuses() async {
-    final client = BlockchainService.client;
-    final listTx = await list();
-    for (final tx in listTx) {
-      final receipt = await client.getTransactionReceipt(tx.hash);
-      String newStatus;
-      if (receipt == null) {
-        newStatus = 'Pending';
-      } else if (receipt.status ?? false) {
-        newStatus = 'Success';
-      } else {
-        newStatus = 'Failed';
+  /// Updates pending transactions of the current network from their
+  /// receipts and returns that network's history.
+  static Future<List<WalletTransaction>> refreshStatuses() async {
+    final chainId = ChainService.network.chainId;
+    final all = await list();
+    var changed = false;
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].status != 'Pending' || all[i].chainId != chainId) continue;
+      try {
+        final ok = await ChainService.receiptStatus(all[i].hash);
+        if (ok != null) {
+          all[i] = all[i].copyWith(status: ok ? 'Success' : 'Failed');
+          changed = true;
+        }
+      } on ChainException {
+        break; // node unreachable; keep what we have
       }
-      await updateStatus(tx.hash, newStatus);
     }
+    if (changed) await _save(all);
+    return all.where((t) => t.chainId == chainId).toList();
   }
 }

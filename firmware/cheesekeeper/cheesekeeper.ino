@@ -1,0 +1,580 @@
+// CheeseKeeper ESP32 firmware.
+//
+// The ESP32 is the signer of the CheeseKeeper wallet. It keeps the wallet's
+// private key (encrypted under a key that also needs the user's password)
+// and signs Ethereum transactions only after (1) a password-derived
+// challenge/response proof and (2) a press of the BOOT button. It decodes
+// every transaction itself and signs only plain ETH / ERC-20 transfers. The
+// key never leaves the device. The phone talks to it over an encrypted
+// session (ECDH P-256 + AES-256-GCM) authenticated by the device's identity
+// key and by the pairing key of the one phone it was set up with.
+//
+// Optional: a 128x64 SSD1306 / SH1106 OLED on I2C (see ck_config.h). With it
+// the device shows each transaction - amount, full recipient address, fee -
+// from its own decoding, so the phone's display never has to be trusted.
+//
+// Board:   any ESP32 with Bluetooth LE (ESP32-WROOM-32 DevKit recommended)
+// Core:    Arduino-ESP32 4.x  (Boards Manager: "esp32" by Espressif)
+// Library: ArduinoJson 7.x
+// See firmware/README.md for wiring, flashing and the LED codes.
+
+#include <Arduino.h>
+#include <BLE.h>
+#include <Preferences.h>
+#include <esp_mac.h>
+#include <esp_random.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <mbedtls/md.h>
+#include <psa/crypto.h>
+
+#include "ck_config.h"
+#include "ck_core.h"
+#include "ck_oled.h"
+#include "ck_ui.h"
+
+// Declared before any function so the Arduino builder's auto-generated
+// prototypes can refer to it.
+enum EventType : uint8_t { EV_LINE, EV_CONNECT, EV_DISCONNECT };
+struct Event {
+  uint8_t type;
+  uint16_t len;
+  char data[ck::MAX_LINE + 1];
+};
+
+// ------------------------------------------------------------- platform --
+
+static Preferences prefs;
+static BLEServer bleServer;
+static BLECharacteristic rspChar;
+static BLECharacteristic cmdChar;
+static volatile uint16_t peerMtu = 23;
+
+class Esp32Platform : public ck::Platform {
+ public:
+  void randomBytes(uint8_t* out, size_t len) override { esp_fill_random(out, len); }
+
+  // HMAC (RFC 2104) built on the public SHA-256 API: the one-shot
+  // mbedtls_md_hmac() is no longer public in mbedTLS 4 / TF-PSA-Crypto.
+  // Verified at boot by the RFC 4231 self-test in ck::Device::begin().
+  bool hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* msg, size_t msgLen,
+                  uint8_t out[32]) override {
+    uint8_t k[64] = {0};
+    uint8_t pad[64];
+    uint8_t inner[32];
+    bool ok = true;
+    if (keyLen > sizeof(k)) {
+      ok = sha256(key, keyLen, nullptr, 0, k);
+    } else {
+      memcpy(k, key, keyLen);
+    }
+    for (size_t i = 0; i < sizeof(pad); i++) pad[i] = k[i] ^ 0x36;
+    ok = ok && sha256(pad, sizeof(pad), msg, msgLen, inner);
+    for (size_t i = 0; i < sizeof(pad); i++) pad[i] = k[i] ^ 0x5c;
+    ok = ok && sha256(pad, sizeof(pad), inner, sizeof(inner), out);
+    ck::secureZero(k, sizeof(k));
+    ck::secureZero(pad, sizeof(pad));
+    ck::secureZero(inner, sizeof(inner));
+    return ok;
+  }
+
+  // SHA-256 of a || b.
+  static bool sha256(const uint8_t* a, size_t aLen, const uint8_t* b, size_t bLen, uint8_t out[32]) {
+    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (info == nullptr) return false;
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    bool ok = mbedtls_md_setup(&ctx, info, 0) == 0 && mbedtls_md_starts(&ctx) == 0 &&
+              (aLen == 0 || mbedtls_md_update(&ctx, a, aLen) == 0) &&
+              (bLen == 0 || mbedtls_md_update(&ctx, b, bLen) == 0) && mbedtls_md_finish(&ctx, out) == 0;
+    mbedtls_md_free(&ctx);
+    return ok;
+  }
+
+  // ---- PSA crypto (TF-PSA-Crypto in Arduino-ESP32 4.x) ----------------------
+
+  static bool importKey(psa_key_type_t type, size_t bits, psa_key_usage_t usage, psa_algorithm_t alg,
+                        const uint8_t* data, size_t len, mbedtls_svc_key_id_t* key) {
+    psa_key_attributes_t a = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&a, type);
+    psa_set_key_bits(&a, bits);
+    psa_set_key_usage_flags(&a, usage);
+    psa_set_key_algorithm(&a, alg);
+    psa_status_t st = psa_import_key(&a, data, len, key);
+    psa_reset_key_attributes(&a);
+    return st == PSA_SUCCESS;
+  }
+
+  static constexpr psa_key_type_t P256 = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1);
+  static constexpr psa_key_type_t K1 = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_K1);
+  static constexpr psa_algorithm_t K1_ALG = PSA_ALG_DETERMINISTIC_ECDSA(PSA_ALG_SHA_256);
+
+  bool p256Generate(uint8_t priv[32], uint8_t pub[65]) override {
+    psa_key_attributes_t a = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&a, P256);
+    psa_set_key_bits(&a, 256);
+    psa_set_key_usage_flags(&a, PSA_KEY_USAGE_DERIVE | PSA_KEY_USAGE_EXPORT);
+    psa_set_key_algorithm(&a, PSA_ALG_ECDH);
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    size_t privLen = 0, pubLen = 0;
+    bool ok = psa_generate_key(&a, &key) == PSA_SUCCESS &&
+              psa_export_key(key, priv, 32, &privLen) == PSA_SUCCESS && privLen == 32 &&
+              psa_export_public_key(key, pub, 65, &pubLen) == PSA_SUCCESS && pubLen == 65;
+    psa_destroy_key(key);
+    psa_reset_key_attributes(&a);
+    return ok;
+  }
+
+  bool p256Ecdh(const uint8_t priv[32], const uint8_t*, const uint8_t peerPub[65],
+                uint8_t out[32]) override {
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    if (!importKey(P256, 256, PSA_KEY_USAGE_DERIVE, PSA_ALG_ECDH, priv, 32, &key)) return false;
+    size_t len = 0;
+    // Rejects points that are not on the curve.
+    bool ok = psa_raw_key_agreement(PSA_ALG_ECDH, key, peerPub, 65, out, 32, &len) == PSA_SUCCESS &&
+              len == 32;
+    psa_destroy_key(key);
+    return ok;
+  }
+
+  bool aesGcm(bool encrypt, const uint8_t key[32], const uint8_t nonce[12], const uint8_t* aad,
+              size_t aadLen, const uint8_t* in, size_t inLen, uint8_t* out) override {
+    if (!encrypt && inLen < 16) return false;
+    mbedtls_svc_key_id_t k = MBEDTLS_SVC_KEY_ID_INIT;
+    if (!importKey(PSA_KEY_TYPE_AES, 256, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT, PSA_ALG_GCM,
+                   key, 32, &k)) {
+      return false;
+    }
+    size_t outLen = 0;
+    psa_status_t st;
+    if (encrypt) {
+      st = psa_aead_encrypt(k, PSA_ALG_GCM, nonce, 12, aad, aadLen, in, inLen, out, inLen + 16, &outLen);
+    } else {
+      st = psa_aead_decrypt(k, PSA_ALG_GCM, nonce, 12, aad, aadLen, in, inLen, out, inLen - 16, &outLen);
+    }
+    psa_destroy_key(k);
+    return st == PSA_SUCCESS && outLen == (encrypt ? inLen + 16 : inLen - 16);
+  }
+
+  bool k1Check(const uint8_t priv[32], const uint8_t pub[65]) override {
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    if (!importKey(K1, 256, PSA_KEY_USAGE_SIGN_HASH, K1_ALG, priv, 32, &key)) return false;
+    uint8_t derived[65];
+    size_t len = 0;
+    bool ok = psa_export_public_key(key, derived, sizeof(derived), &len) == PSA_SUCCESS && len == 65 &&
+              ck::constantTimeEqual(derived, pub, 65);
+    psa_destroy_key(key);
+    return ok;
+  }
+
+  bool k1Sign(const uint8_t priv[32], const uint8_t*, const uint8_t hash[32], uint8_t sig[64]) override {
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    if (!importKey(K1, 256, PSA_KEY_USAGE_SIGN_HASH, K1_ALG, priv, 32, &key)) return false;
+    size_t len = 0;
+    bool ok = psa_sign_hash(key, K1_ALG, hash, 32, sig, 64, &len) == PSA_SUCCESS && len == 64;
+    psa_destroy_key(key);
+    return ok;
+  }
+
+  uint32_t nowMs() override { return millis(); }
+
+  bool storeLoad(const char* key, uint8_t* out, size_t len) override {
+    if (!prefs.isKey(key)) return false;
+    if (prefs.getBytesLength(key) != len) return false;
+    return prefs.getBytes(key, out, len) == len;
+  }
+
+  bool storeSave(const char* key, const uint8_t* data, size_t len) override {
+    return prefs.putBytes(key, data, len) == len;
+  }
+
+  bool storeErase() override { return prefs.clear(); }
+
+  // What the device is about to sign, decoded by the device itself. Shown
+  // on the serial console (and on a display, if one is added).
+  void showTransaction(const char* text) override {
+    Serial.println("[ck] ================ SIGN REQUEST ================");
+    Serial.printf("[ck] %s\n", text);
+    Serial.println("[ck] Press BOOT to sign (hold it for a LOOKALIKE), or wait 30 s to refuse.");
+  }
+
+  void sendLine(const char* line) override {
+    if (!rspChar || !bleServer || bleServer.getConnectedCount() == 0) {
+      Serial.println("[ck] drop reply: not connected");
+      return;
+    }
+    // Messages are newline-terminated and split into MTU-sized notifications.
+    String msg(line);
+    msg += '\n';
+    size_t chunk = peerMtu > 3 ? peerMtu - 3 : 20;
+    if (chunk > 244) chunk = 244;
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(msg.c_str());
+    for (size_t off = 0; off < msg.length(); off += chunk) {
+      size_t n = msg.length() - off;
+      if (n > chunk) n = chunk;
+      rspChar.notify(data + off, n);
+      if (off + n < msg.length()) delay(8);
+    }
+    // Never log reply contents (they are encrypted anyway).
+    Serial.printf("[ck] reply sent (%u bytes)\n", (unsigned)msg.length());
+  }
+};
+
+static Esp32Platform platform;
+static ck::Config makeConfig() {
+  ck::Config c;
+  c.requireButton = CK_REQUIRE_BUTTON != 0;
+  c.maxFailures = CK_MAX_FAILURES;
+  return c;
+}
+static ck::Device device(platform, makeConfig());
+
+// ---------------------------------------------------------------- screen --
+
+static ck::Oled oled;
+static ck::Canvas frame;      // what is on the panel now
+static ck::Canvas nextFrame;  // what should be
+static char fingerprint[24] = "";
+static char bleName[32] = "";
+static uint32_t lastRender = 0;
+static uint32_t lastActivity = 0;
+static bool panelOn = true;
+
+static void wakeScreen(uint32_t now) { lastActivity = now; }
+
+static void updateScreen(uint32_t now, uint32_t resetHoldLeft) {
+  if (!oled.present() || now - lastRender < 100) return;  // at most 10 frames/s
+  lastRender = now;
+  ck::UiExtras ex;
+  ex.fingerprint = fingerprint[0] ? fingerprint : nullptr;
+  ex.name = bleName[0] ? bleName : nullptr;
+  ex.resetHoldMsLeft = resetHoldLeft;
+  ck::Status st = device.status();
+  ck::renderScreen(st, ex, nextFrame);
+  if (nextFrame != frame) {
+    frame = nextFrame;
+    oled.draw(frame);
+    lastActivity = now;
+  }
+  // Nothing new for a while: switch the panel off (OLEDs burn in).
+  bool sleep = ck::screenIsIdle(st, ex) && now - lastActivity > CK_SCREEN_SAVER_MS;
+  if (sleep == panelOn) {
+    panelOn = !sleep;
+    oled.power(panelOn);
+  }
+}
+
+// ----------------------------------------------- BLE -> main loop events --
+//
+// BLE callbacks run on the Bluetooth task. They only copy data into a queue;
+// all protocol work happens on the Arduino loop task, so the core is never
+// entered concurrently.
+
+static QueueHandle_t events = nullptr;
+static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+static char rxBuf[ck::MAX_LINE + 1];
+static size_t rxLen = 0;
+static bool rxOverflow = false;
+static volatile uint32_t rxLastMs = 0;
+
+// Scratch events: one per task, so nothing big lives on the (small) stack
+// of the Bluetooth task and the two tasks never share a buffer.
+static Event bleScratch;   // only used from the Bluetooth task
+static Event loopScratch;  // only used from the Arduino loop task
+
+static void postEvent(Event& ev, uint8_t type) {
+  ev.type = type;
+  ev.len = 0;
+  ev.data[0] = 0;
+  xQueueSend(events, &ev, pdMS_TO_TICKS(50));
+}
+
+// Takes the buffered bytes as one line (called on the newline, or after a
+// short idle gap so hand-typed commands from generic BLE apps also work).
+static void flushRxLine(Event& ev) {
+  portENTER_CRITICAL(&rxMux);
+  bool overflow = rxOverflow;
+  size_t len = overflow ? 0 : rxLen;
+  memcpy(ev.data, rxBuf, len);
+  rxLen = 0;
+  rxOverflow = false;
+  portEXIT_CRITICAL(&rxMux);
+  ev.data[len] = 0;
+  ev.type = EV_LINE;
+  ev.len = overflow ? ck::MAX_LINE + 1 : len;  // core answers "too_long"
+  if (overflow || len > 0) xQueueSend(events, &ev, pdMS_TO_TICKS(50));
+}
+
+// Runs on the BLE stack task: only copies bytes into the line buffer.
+static void onCommandBytes(const uint8_t* data, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    char c = (char)data[i];
+    if (c == '\n' || c == '\r') {
+      flushRxLine(bleScratch);
+      continue;
+    }
+    portENTER_CRITICAL(&rxMux);
+    if (rxLen < ck::MAX_LINE) {
+      rxBuf[rxLen++] = c;
+    } else {
+      rxOverflow = true;
+    }
+    portEXIT_CRITICAL(&rxMux);
+  }
+  rxLastMs = millis();
+}
+
+// ------------------------------------------------------- LED and button --
+
+static void ledWrite(bool on) { digitalWrite(CK_LED_PIN, (on == (CK_LED_ACTIVE_HIGH != 0)) ? HIGH : LOW); }
+
+static void updateLed(uint32_t now, bool resetHold) {
+  if (resetHold) {  // user is holding the button towards a factory reset
+    ledWrite(true);
+    return;
+  }
+  bool on = false;
+  switch (device.ledMode()) {
+    case ck::LedMode::Advertising:  // short heartbeat blink every 2 s
+      on = (now % 2000) < 80;
+      break;
+    case ck::LedMode::Connected:  // slow steady blink
+      on = (now % 1000) < 500;
+      break;
+    case ck::LedMode::AwaitingButton:  // fast blink: "press me"
+      on = (now % 200) < 100;
+      break;
+    case ck::LedMode::LockedOut:  // triple flash every 2 s
+      on = (now % 2000) < 600 && ((now % 200) < 100);
+      break;
+    case ck::LedMode::Fault:  // rapid flicker forever
+      on = (now % 100) < 50;
+      break;
+  }
+  ledWrite(on);
+}
+
+static void flashLed(int times, int ms) {
+  for (int i = 0; i < times; i++) {
+    ledWrite(true);
+    delay(ms);
+    ledWrite(false);
+    delay(ms);
+  }
+}
+
+struct ButtonState {
+  bool rawPressed = false;
+  bool stablePressed = false;
+  uint32_t rawChangedAt = 0;
+  uint32_t pressedAt = 0;
+  bool consumed = false;
+};
+static ButtonState button;
+
+// Returns true while the user is holding towards a factory reset.
+static bool pollButton(uint32_t now) {
+  bool raw = digitalRead(CK_BUTTON_PIN) == LOW;
+  if (raw != button.rawPressed) {
+    button.rawPressed = raw;
+    button.rawChangedAt = now;
+  }
+  if (now - button.rawChangedAt < 30 || raw == button.stablePressed) {
+    return button.stablePressed && !button.consumed && now - button.pressedAt > 1500;
+  }
+  button.stablePressed = raw;
+  if (raw) {  // pressed
+    button.pressedAt = now;
+    button.consumed = false;
+    wakeScreen(now);
+    if (device.ledMode() == ck::LedMode::AwaitingButton) {
+      device.onButtonPress();
+      // A payment to a lookalike address needs the button held (the core
+      // completes it); either way this press is not a factory-reset hold.
+      Serial.println(device.holding() ? "[ck] button: holding (lookalike payee)"
+                                      : "[ck] button: confirmed");
+      button.consumed = true;
+    }
+  } else {  // released
+    if (device.holding()) Serial.println("[ck] button: released early, not signed");
+    device.onButtonRelease();
+  }
+  return false;
+}
+
+// The phone shows the same fingerprint (SHA-256 of the identity key, first
+// 8 bytes) during setup and in Settings: comparing them proves the phone is
+// paired with this very device. Shown on the screen and the serial console.
+static void printFingerprint() {
+  uint8_t h[32];
+  size_t hl = 0;
+  if (psa_hash_compute(PSA_ALG_SHA_256, device.identityPub(), ck::PUB_LEN, h, sizeof(h), &hl) !=
+      PSA_SUCCESS) {
+    fingerprint[0] = 0;
+    return;
+  }
+  snprintf(fingerprint, sizeof(fingerprint), "%02X%02X-%02X%02X-%02X%02X-%02X%02X", h[0], h[1],
+           h[2], h[3], h[4], h[5], h[6], h[7]);
+  Serial.printf("[ck] device fingerprint %s\n", fingerprint);
+}
+
+static void checkFactoryReset(uint32_t now) {
+  if (!button.stablePressed || button.consumed) return;
+  if (now - button.pressedAt < CK_FACTORY_RESET_HOLD_MS) return;
+  button.consumed = true;
+  Serial.println("[ck] button held: FACTORY RESET");
+  device.factoryReset();
+  device.note("erased");
+  printFingerprint();  // a reset device has a new identity
+  flashLed(10, 60);
+  if (bleServer) {
+    for (const BLEConnInfo& c : bleServer.getConnections()) bleServer.disconnect(c.getHandle());
+  }
+}
+
+// ----------------------------------------------------------------- setup --
+
+static bool startBle(const char* name) {
+  BLE.setMTU(247);  // must be set before begin()
+  BTStatus st = BLE.begin(name);
+  if (!st) {
+    Serial.printf("[ck] BLE.begin failed: %s\n", st.toString());
+    return false;
+  }
+  bleServer = BLE.createServer();
+  if (!bleServer) {
+    Serial.println("[ck] BLE createServer failed");
+    return false;
+  }
+  bleServer.onConnect([](BLEServer&, const BLEConnInfo& conn) {
+    uint16_t mtu = conn.getMTU();
+    peerMtu = mtu >= 23 ? mtu : 23;
+    postEvent(bleScratch, EV_CONNECT);
+  });
+  bleServer.onDisconnect([](BLEServer&, const BLEConnInfo&, uint8_t) { postEvent(bleScratch, EV_DISCONNECT); });
+  bleServer.onMtuChanged([](BLEServer&, const BLEConnInfo&, uint16_t mtu) { peerMtu = mtu; });
+  // Advertising restarts by itself when the phone disconnects.
+  bleServer.advertiseOnDisconnect(true);
+
+  BLEService service = bleServer.createService(BLEUUID(CK_SERVICE_UUID));
+  // Notify characteristics get their CCCD (0x2902) descriptor automatically.
+  rspChar = service.createCharacteristic(BLEUUID(CK_RSP_CHAR_UUID), BLEProperty::Notify, BLEPermission::ReadOpen);
+  cmdChar = service.createCharacteristic(BLEUUID(CK_CMD_CHAR_UUID), BLEProperty::Write | BLEProperty::WriteNR,
+                                         BLEPermission::WriteOpen);
+  if (!rspChar || !cmdChar) {
+    Serial.println("[ck] BLE characteristic setup failed");
+    return false;
+  }
+  cmdChar.onWrite([](BLECharacteristic& chr, const BLEConnInfo&) {
+    size_t len = 0;
+    const uint8_t* data = chr.getValue(&len);
+    if (data != nullptr) onCommandBytes(data, len);
+  });
+  st = bleServer.start();
+  if (!st) {
+    Serial.printf("[ck] BLE server start failed: %s\n", st.toString());
+    return false;
+  }
+
+  BLEAdvertising adv = BLE.getAdvertising();
+  adv.addServiceUUID(BLEUUID(CK_SERVICE_UUID));
+  adv.setName(name);
+  adv.setScanResponse(true);
+  adv.setMinPreferred(0x06);
+  adv.setMaxPreferred(0x12);
+  return true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println();
+  Serial.println("=== CheeseKeeper firmware " CK_FW_VERSION " ===");
+
+  pinMode(CK_LED_PIN, OUTPUT);
+  ledWrite(false);
+  pinMode(CK_BUTTON_PIN, INPUT_PULLUP);
+
+  if (psa_crypto_init() != PSA_SUCCESS) {  // must precede any crypto (self-test)
+    Serial.println("[ck] psa_crypto_init failed");
+  }
+  events = xQueueCreate(6, sizeof(Event));
+  prefs.begin("cheesekeeper", false);
+
+  uint8_t mac[6] = {0};
+  esp_read_mac(mac, ESP_MAC_BT);
+  char* name = bleName;
+  snprintf(bleName, sizeof(bleName), "%s%02X%02X", CK_NAME_PREFIX, mac[4], mac[5]);
+
+#if CK_DISPLAY
+  if (oled.begin(CK_OLED_SDA, CK_OLED_SCL, CK_OLED_SH1106 != 0, CK_OLED_ROTATE != 0)) {
+    Serial.printf("[ck] screen found (SDA %d, SCL %d)\n", CK_OLED_SDA, CK_OLED_SCL);
+  } else {
+    Serial.println("[ck] no screen (optional)");
+  }
+#endif
+  device.setDisplay(oled.present());
+
+  // Bring the radio up first: the hardware RNG is only a true RNG while
+  // Bluetooth or Wi-Fi is running.
+  bool bleOk = startBle(name);
+
+  if (!device.begin()) {
+    Serial.println("[ck] SELF-TEST FAILED - refusing to operate");
+    return;  // never advertise; LED shows the fault pattern
+  }
+  Serial.printf("[ck] self-test ok; provisioned=%s failures=%u\n",
+                device.provisioned() ? "yes" : "no", (unsigned)device.failures());
+  printFingerprint();
+
+  if (!bleOk) {
+    Serial.println("[ck] Bluetooth unavailable - check the board has BLE");
+    return;
+  }
+  BTStatus adv = BLE.startAdvertising();
+  Serial.printf("[ck] advertising as %s (%s)\n", name, adv ? "ok" : adv.toString());
+  flashLed(3, 120);
+}
+
+// ------------------------------------------------------------------ loop --
+
+void loop() {
+  uint32_t now = millis();
+
+  static Event ev;
+  while (events != nullptr && xQueueReceive(events, &ev, 0) == pdTRUE) {
+    switch (ev.type) {
+      case EV_CONNECT:
+        Serial.println("[ck] phone connected");
+        device.onConnect();
+        break;
+      case EV_DISCONNECT:
+        Serial.println("[ck] phone disconnected");
+        device.onDisconnect();
+        break;
+      case EV_LINE:
+        // Log only the size, never the contents.
+        Serial.printf("[ck] request (%u bytes)\n", (unsigned)ev.len);
+        device.handleLine(ev.data, ev.len);
+        break;
+    }
+  }
+
+  // Treat an unterminated write as complete after a short idle gap, but only
+  // if it already looks like a whole JSON object (ends with '}'): the app
+  // always ends its lines with a newline, and a slow radio link must not cut
+  // one of its sealed frames (hex, no '}' inside) in two.
+  bool idleData;
+  portENTER_CRITICAL(&rxMux);
+  idleData = rxLen > 0 && !rxOverflow && rxBuf[rxLen - 1] == '}' && (now - rxLastMs) > 300;
+  portEXIT_CRITICAL(&rxMux);
+  if (idleData) flushRxLine(loopScratch);
+
+  bool resetHold = pollButton(now);
+  checkFactoryReset(now);
+  device.tick();
+  updateLed(now, resetHold);
+  uint32_t held = now - button.pressedAt;
+  updateScreen(now, resetHold && held < CK_FACTORY_RESET_HOLD_MS ? CK_FACTORY_RESET_HOLD_MS - held : 0);
+  delay(5);
+}
