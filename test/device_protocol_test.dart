@@ -683,6 +683,32 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
             eth.keccak256(ethTx(to: bobLookalike, nonce: 1)), sig.signature, wallet.publicKey);
       });
 
+      test('a broken session cancels the waiting request: nothing signed, nothing in clear',
+          () async {
+        // Found by the firmware fuzzer: the request used to outlive the
+        // session, so a later press signed it and sent the reply unencrypted.
+        final h = await start(const DeviceOptions());
+        await wallet.provision(h, onButton: (_) => h.pressButton());
+        final asked = Completer<void>();
+        final outcome = wallet
+            .sign(h.client, tx, onButton: (_) => asked.complete())
+            .then<Object?>((s) => s, onError: (Object e) => e);
+        await asked.future.timeout(const Duration(seconds: 5));
+        final seen = <String>[];
+        final sub = h.transport.lines.listen(seen.add);
+        // A sealed frame that does not open ends the session.
+        await h.transport.sendLine('{"s":99,"c":"${'00' * 40}"}');
+        final err = await outcome.timeout(const Duration(seconds: 5));
+        expect(err, isA<CkDeviceException>().having((e) => e.code, 'code', 'bad_session'));
+        await h.pressButton();
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await sub.cancel();
+        expect(seen, hasLength(1), reason: 'only the bad_session notice: $seen');
+        expect(seen.single, contains('bad_session'));
+        await h.hello();
+        expect((await h.client.info()).log!.count, 0, reason: 'nothing was signed');
+      });
+
       test('signing log: a hash chain over every signature, kept across reboots', () async {
         final h = await start();
         await wallet.provision(h);

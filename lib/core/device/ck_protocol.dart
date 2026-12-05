@@ -277,9 +277,10 @@ class DeviceSignature {
 }
 
 class _Outstanding {
-  _Outstanding(this.completer, this.onPending);
+  _Outstanding(this.completer, this.onPending, {this.plain = false});
   final Completer<Map<String, dynamic>> completer;
   final void Function(int timeoutMs)? onPending;
+  final bool plain; // sent in clear (hello, or info before a session)
   Timer? timer;
 }
 
@@ -308,11 +309,13 @@ class CkClient {
 
   void _onLine(String line) {
     Map<String, dynamic> msg;
+    var sealed = false;
     try {
       final decoded = jsonDecode(line);
       if (decoded is! Map<String, dynamic>) return;
       msg = decoded;
       if (msg.containsKey('c')) {
+        sealed = true;
         final s = _session;
         if (s == null) return; // stray sealed line: nothing to do with it
         final inner = jsonDecode(s.open(msg));
@@ -324,6 +327,18 @@ class CkClient {
       return;
     } catch (_) {
       return; // ignore noise
+    }
+    // Once the session is open, the device answers sealed requests only inside
+    // it. A plaintext line is either the device giving up on the session or
+    // something injected on the radio link: never take it as an answer.
+    if (!sealed && _session != null) {
+      final err = msg['err'];
+      if (msg['ok'] == false && (err == 'bad_session' || err == 'need_session')) {
+        _dropSession(err as String);
+        return;
+      }
+      final pid = msg['id'];
+      if (pid is! int || !(_outstanding[pid]?.plain ?? false)) return;
     }
     var id = msg['id'];
     if (id is! int) {
@@ -397,7 +412,7 @@ class CkClient {
     final session = _session;
     if (!plain && session == null) throw CkDeviceException('need_session');
     final id = _nextId++;
-    final out = _Outstanding(Completer<Map<String, dynamic>>(), onPending);
+    final out = _Outstanding(Completer<Map<String, dynamic>>(), onPending, plain: plain);
     out.timer = Timer(timeout, () => _fail(id, CkDeviceException('timeout')));
     _outstanding[id] = out;
     final json = jsonEncode({'id': id, ...body});

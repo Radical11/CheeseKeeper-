@@ -36,7 +36,7 @@
 
 #include "ck_eth.h"
 
-#define CK_FW_VERSION "4.0.0"
+#define CK_FW_VERSION "4.0.1"
 #define CK_PROTO_VERSION 4
 
 namespace ck {
@@ -258,6 +258,7 @@ class Device {
   void clearPending();
   void clearChallenge();
   void closeSession();
+  void dropSession();  // closeSession() + forget the challenge and any pending request
   bool loadIdentity();
   bool createIdentity();
 

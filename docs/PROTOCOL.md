@@ -83,7 +83,11 @@ A sealed message, in either direction, is
 
 where `s` is that direction's sequence number (0, 1, 2, …) and the plaintext
 is an ordinary request or response object. A gap, replay, reorder or failed
-tag closes the session (`bad_session`); the phone must `hello` again.
+tag closes the session (`bad_session`) and cancels a request still waiting
+for the button: it is never completed, or answered in clear, outside the
+session it came from (firmware 4.0.1). The phone must `hello` again. While a
+session is open the phone ignores plaintext lines other than `bad_session` /
+`need_session`, so nothing injected on the radio link passes for an answer.
 
 ## Session handshake (`hello`)
 
@@ -185,7 +189,7 @@ Every request has a `cmd` and an integer `id`, echoed in the response.
 
 ```json
 → {"id":7,"cmd":"info"}
-← {"id":7,"ok":true,"fw":"4.0.0","proto":4,"provisioned":true,"paired":true,"failures":0,
+← {"id":7,"ok":true,"fw":"4.0.1","proto":4,"provisioned":true,"paired":true,"failures":0,
    "maxFailures":10,"lockedMs":0,"button":true,"pending":false,"session":true,"display":true,
    "coolMin":60,"share":"hardware","log":{"n":37,"head":"9f2c1a3b…"},
    "cooling":[{"to":"0x5aae…beaed","readyMs":2460000}]}

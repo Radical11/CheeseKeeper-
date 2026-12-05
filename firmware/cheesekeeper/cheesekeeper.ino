@@ -560,10 +560,13 @@ void loop() {
     }
   }
 
-  // Treat an unterminated write as complete after a short idle gap.
+  // Treat an unterminated write as complete after a short idle gap, but only
+  // if it already looks like a whole JSON object (ends with '}'): the app
+  // always ends its lines with a newline, and a slow radio link must not cut
+  // one of its sealed frames (hex, no '}' inside) in two.
   bool idleData;
   portENTER_CRITICAL(&rxMux);
-  idleData = rxLen > 0 && (now - rxLastMs) > 300;
+  idleData = rxLen > 0 && !rxOverflow && rxBuf[rxLen - 1] == '}' && (now - rxLastMs) > 300;
   portEXIT_CRITICAL(&rxMux);
   if (idleData) flushRxLine(loopScratch);
 

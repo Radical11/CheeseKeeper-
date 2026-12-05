@@ -207,6 +207,9 @@ flutter test                                                       # all tests
   the phone key share (the password alone no longer works), the phone's
   copy of the signing log (spots signatures it did not ask for, recognises
   its own lost replies), cooling-off, and cleanup on erase.
+- `test/tx_differential_test.dart`: 30,000 fuzzed transactions decoded by
+  the firmware and by the app must get the same verdict and reading (runs
+  once `firmware/host/fuzz.ps1` has built the fuzzer).
 - `test/chain_integration_test.dart`: on a local chain, creates a wallet in
   the device, funds it, sends ETH (EIP-1559) and an ERC-20 token signed by
   the device, and checks balances, history and the wrong-chain guard

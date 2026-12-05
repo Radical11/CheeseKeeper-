@@ -1,6 +1,6 @@
 # CheeseKeeper firmware
 
-Arduino firmware for the ESP32 hardware signer (firmware 4.0.0, protocol 4). The wallet's
+Arduino firmware for the ESP32 hardware signer (firmware 4.0.1, protocol 4). The wallet's
 private key is stored on the device, encrypted under a key that needs the
 user's password and a random secret that never leaves the device. The phone
 talks to it over an encrypted Bluetooth LE session that, once paired, only
@@ -65,7 +65,7 @@ arduino-cli monitor -p COM5 -c baudrate=115200
 Serial output at boot:
 
 ```
-=== CheeseKeeper firmware 4.0.0 ===
+=== CheeseKeeper firmware 4.0.1 ===
 [ck] screen found (SDA 21, SCL 22)
 [ck] self-test ok; provisioned=no failures=0
 [ck] device fingerprint E375-4D60-BD32-5038
@@ -245,3 +245,31 @@ powershell -ExecutionPolicy Bypass -File firmware\host\build.ps1
 firmware\host\build\ck_sim.exe --render-samples screens
 python firmware\host\screens_to_png.py screens docs\screens.png
 ```
+
+### Fuzzing
+
+`host/fuzz.ps1` builds the core with AddressSanitizer into
+`host/build/fuzz/fuzz.exe` (`host/fuzz.cpp`) and runs two fuzzers:
+
+- **protocol:** a phone that opens real encrypted sessions and sends random
+  valid and hostile requests (wrong and replayed proofs, mutated
+  transactions, broken frames, odd JSON), presses, holds and releases the
+  button, jumps the clock (across the 32-bit wrap), reboots, and with
+  `fail` makes random flash writes fail. After every step it checks the
+  device against its own model of the rules: a signature only after the
+  right password and a press made after the request, a lookalike only after
+  a full hold, a new payee only after its cooling-off, a weaker rule only
+  after the wait, payee verdicts, the log hash chain, the lockout, and no
+  answer to a sealed request ever sent in clear;
+- **transactions:** mutated and generated transactions through the RLP
+  parser; `flutter test test/tx_differential_test.dart` then checks that
+  the app decodes every one exactly like the device.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File firmware\host\fuzz.ps1 -Steps 30000 -Seeds '1,2,3'
+```
+
+A failed check prints the seed and step to replay. Planted bugs (a short
+press signing a lookalike, half the cooling-off, weakening without the wait,
+a wrong log counter, a 19-byte payee match, a request outliving its session,
+a reusable challenge) are each caught within seconds.

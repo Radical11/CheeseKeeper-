@@ -1,5 +1,6 @@
 #include "ck_core.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include <ArduinoJson.h>
@@ -110,6 +111,37 @@ bool labelMac(Platform& p, const uint8_t* key, size_t keyLen, const char* label,
   secureZero(msg, sizeof(msg));
   return ok;
 }
+
+// Heap for the JSON document a decrypted request is parsed into. It holds
+// U, A and, at setup, the wallet key as hex strings: every block is wiped
+// before it goes back to the heap, so no copy outlives the request.
+class WipingAllocator : public ArduinoJson::Allocator {
+ public:
+  void* allocate(size_t size) override {
+    // A two-word header keeps the block aligned like malloc's own.
+    size_t* p = static_cast<size_t*>(malloc(2 * sizeof(size_t) + size));
+    if (p == nullptr) return nullptr;
+    p[0] = size;
+    return p + 2;
+  }
+  void deallocate(void* ptr) override {
+    if (ptr == nullptr) return;
+    size_t* p = static_cast<size_t*>(ptr) - 2;
+    secureZero(ptr, p[0]);
+    free(p);
+  }
+  void* reallocate(void* ptr, size_t newSize) override {
+    if (ptr == nullptr) return allocate(newSize);
+    size_t oldSize = (static_cast<size_t*>(ptr) - 2)[0];
+    void* n = allocate(newSize);
+    if (n == nullptr) return nullptr;  // the old block stays valid
+    memcpy(n, ptr, oldSize < newSize ? oldSize : newSize);
+    deallocate(ptr);
+    return n;
+  }
+};
+
+WipingAllocator wipingAllocator;
 
 }  // namespace
 
@@ -496,6 +528,16 @@ void Device::clearPending() {
   forgetPayees();
 }
 
+// A broken sealed frame ends the session, and with it everything the session
+// asked for: a pending request is never completed (or answered in clear)
+// outside the session it came from.
+void Device::dropSession() {
+  closeSession();
+  clearChallenge();
+  if (pending_ != Pending::None) note("cancelled");
+  clearPending();
+}
+
 void Device::closeSession() {
   session_ = false;
   secureZero(keyPd_, KEY_LEN);
@@ -507,6 +549,7 @@ void Device::closeSession() {
 // ---------------------------------------------------------------- dispatch --
 
 void Device::handleLine(const char* line, size_t len) {
+  replySealed_ = false;  // until the line turns out to be a sealed request
   if (faulted_) {
     sendError(-1, "fault");
     return;
@@ -517,7 +560,6 @@ void Device::handleLine(const char* line, size_t len) {
     return;
   }
 
-  replySealed_ = false;  // a plaintext request gets a plaintext answer
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, line, len);
   if (err || !doc.is<JsonObject>()) {
@@ -532,7 +574,7 @@ void Device::handleLine(const char* line, size_t len) {
     uint32_t seq = doc["s"] | 0xffffffffu;
     size_t ctLen = strlen(ctHex) / 2;
     if (seq != rxSeq_ || ctLen <= GCM_TAG_LEN || ctLen > MAX_PLAIN + GCM_TAG_LEN) {
-      closeSession();
+      dropSession();
       return sendError(-1, "bad_session");
     }
     static uint8_t ct[MAX_PLAIN + GCM_TAG_LEN];
@@ -543,7 +585,7 @@ void Device::handleLine(const char* line, size_t len) {
               p_.aesGcm(false, keyPd_, nonce, reinterpret_cast<const uint8_t*>(LABEL_MSG_AAD),
                         strlen(LABEL_MSG_AAD), ct, ctLen, reinterpret_cast<uint8_t*>(plain));
     if (!ok) {
-      closeSession();
+      dropSession();
       return sendError(-1, "bad_session");
     }
     rxSeq_++;
@@ -561,7 +603,7 @@ void Device::handleLine(const char* line, size_t len) {
 }
 
 void Device::dispatch(const char* line, size_t len, bool sealed) {
-  JsonDocument doc;
+  JsonDocument doc(&wipingAllocator);
   DeserializationError err = deserializeJson(doc, line, len);
   if (err || !doc.is<JsonObject>()) {
     sendError(-1, "bad_json");
@@ -1310,6 +1352,9 @@ bool Device::unwrapWalletKey(const uint8_t unwrap[KEY_LEN], uint8_t key[KEY_LEN]
 // ---------------------------------------------------------------- replies --
 
 void Device::emit(const char* json) {
+  // An answer to a sealed request never goes out in clear: if the session is
+  // gone, the answer is dropped.
+  if (replySealed_ && !session_) return;
   if (!session_ || !replySealed_) {
     p_.sendLine(json);
     return;

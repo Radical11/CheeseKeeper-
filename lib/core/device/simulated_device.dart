@@ -35,7 +35,7 @@ class SimulatedDevice implements CkTransport {
         _save = save;
 
   static const String simulatorId = 'simulator';
-  static const String firmware = '4.0.0-sim';
+  static const String firmware = '4.0.1-sim';
   static const int payeeMax = 64;
   static const int coolSlots = 4;
   static const int coolMaxMinutes = 1440;
@@ -333,6 +333,8 @@ class SimulatedDevice implements CkTransport {
   void _emit(Map<String, dynamic> msg, {bool plain = false}) {
     if (!_connected || _out.isClosed) return;
     final json = jsonEncode(msg);
+    // An answer to a sealed request never goes out in clear.
+    if (_replySealed && !plain && _session == null) return;
     final line = (_session != null && _replySealed && !plain) ? _session!.seal(json) : json;
     // Deliver asynchronously, like a radio would.
     scheduleMicrotask(() {
@@ -366,6 +368,7 @@ class SimulatedDevice implements CkTransport {
   @override
   Future<void> sendLine(String line) async {
     if (!_connected) throw StateError('not connected');
+    _replySealed = false; // until the line turns out to be a sealed request
     Map<String, dynamic> req;
     try {
       final d = jsonDecode(line);
@@ -374,7 +377,6 @@ class SimulatedDevice implements CkTransport {
     } catch (_) {
       return _error(null, 'bad_json');
     }
-    _replySealed = false;
     if (req.containsKey('c')) {
       final s = _session;
       if (s == null) return _error(null, 'need_session');
@@ -384,7 +386,11 @@ class SimulatedDevice implements CkTransport {
         if (inner is! Map<String, dynamic>) return _error(null, 'bad_json');
         return _dispatch(inner, sealed: true);
       } on SessionException {
+        // The session is gone, and with it whatever it asked for: a pending
+        // request is never completed (or answered in clear) outside it.
         _closeSession();
+        _challenge = null;
+        _clearPending();
         return _error(null, 'bad_session');
       } on FormatException {
         return _error(null, 'bad_json');

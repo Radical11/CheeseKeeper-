@@ -175,6 +175,21 @@ apart.
 9. **No audit, no warranty.** Start on Sepolia or a local chain. The app warns
    before switching to Ethereum mainnet.
 
+## How it was tested
+
+- The protocol suite runs against the firmware core and the app's simulator
+  (`flutter test`), including every protocol 4 protection.
+- `firmware/host/fuzz.cpp` fuzzes the core under AddressSanitizer through
+  real encrypted sessions and checks the security rules against an
+  independent model after every step (see firmware/README.md, Fuzzing); it
+  found that a request waiting for the button outlived a broken session and
+  was then answered in clear (fixed in 4.0.1). Seven planted bugs in the
+  protections are each caught.
+- The RLP parser is fuzzed separately, and the app's decoder must agree with
+  it on every fuzzed transaction (`test/tx_differential_test.dart`).
+- Not covered by any of this: the ESP32 platform code (BLE, NVS, PSA crypto
+  calls) and the Android Keystore code, which need real hardware.
+
 ## Reporting
 
 Open an issue on the repository with details and steps to reproduce.
