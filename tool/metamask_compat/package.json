@@ -1,0 +1,15 @@
+{
+  "name": "cheesekeeper-metamask-compat",
+  "private": true,
+  "description": "Checks CheeseKeeper's QR codes against MetaMask's own QR keyring code (see README.md)",
+  "type": "module",
+  "dependencies": {
+    "@metamask/eth-qr-keyring": "^3.0.2",
+    "@keystonehq/bc-ur-registry-eth": "^0.19.1",
+    "@ngraveio/bc-ur": "^1.1.13",
+    "@ethereumjs/tx": "^5.4.0",
+    "@ethereumjs/common": "^4.4.0",
+    "@scure/bip32": "^1.5.0",
+    "@scure/bip39": "^1.4.0"
+  }
+}

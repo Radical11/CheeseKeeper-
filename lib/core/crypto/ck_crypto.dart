@@ -32,6 +32,8 @@ import 'package:flutter/foundation.dart' show compute;
 import 'package:pointycastle/export.dart';
 import 'package:web3dart/crypto.dart' as eth;
 
+import '../qr/eth_qr.dart' show AccountKey;
+
 const String labelAuth = 'ck-auth-v3';
 const String labelUnwrap = 'ck-unwrap-v3';
 const String labelVerify = 'ck-verify-v3';
@@ -478,6 +480,7 @@ class WalletRecord {
     this.hasMnemonic = true,
     this.share,
     this.shareAlias,
+    this.account,
   });
 
   static const int version = 4;
@@ -498,9 +501,13 @@ class WalletRecord {
   final String? share;
   final String? shareAlias; // name of the share key on this phone
 
+  /// The public account key m/44'/60'/0' for MetaMask (wallets from a
+  /// recovery phrase; null for an imported private key or an older setup).
+  final AccountKey? account;
+
   String get deviceFingerprint => identityFingerprint(deviceIdentity);
 
-  WalletRecord copyWith({String? deviceId, String? deviceName}) => WalletRecord(
+  WalletRecord copyWith({String? deviceId, String? deviceName, AccountKey? account}) => WalletRecord(
         address: address,
         publicKey: publicKey,
         salt: salt,
@@ -512,6 +519,7 @@ class WalletRecord {
         hasMnemonic: hasMnemonic,
         share: share,
         shareAlias: shareAlias,
+        account: account ?? this.account,
       );
 
   Map<String, dynamic> toJson() => {
@@ -528,6 +536,7 @@ class WalletRecord {
         'mnemonic': hasMnemonic,
         if (share != null) 'share': share,
         if (shareAlias != null) 'shareAlias': shareAlias,
+        if (account != null) 'account': account!.toJson(),
       };
 
   factory WalletRecord.fromJson(Map<String, dynamic> json) {
@@ -549,6 +558,7 @@ class WalletRecord {
       hasMnemonic: json['mnemonic'] as bool? ?? true,
       share: json['share'] as String?,
       shareAlias: json['shareAlias'] as String?,
+      account: json['account'] == null ? null : AccountKey.fromJson(json['account'] as Map<String, dynamic>),
     );
   }
 }

@@ -175,6 +175,29 @@ apart.
 9. **No audit, no warranty.** Start on Sepolia or a local chain. The app warns
    before switching to Ethereum mainnet.
 
+## MetaMask (QR hardware wallet)
+
+With MetaMask, MetaMask builds the transaction and broadcasts it; the phone
+only relays QR codes between MetaMask and the device. Nothing changes about
+who can sign:
+
+- MetaMask gets the **public** account key m/44'/60'/0' (it lists the
+  addresses; it can derive no private key). The app checks that its account
+  1 is exactly the device's key before showing the code.
+- A sign request is untrusted input: anyone can show the phone a QR code.
+  The phone parses it with bounds checks and size limits (fuzzed), refuses
+  anything but a transaction for this wallet (request fingerprint, path,
+  address, chain id, transaction type all checked), and then the same rules
+  as any payment apply: the device decodes and displays it, signs only plain
+  ETH / ERC-20 transfers, applies payee memory, the lookalike hold and
+  cooling-off, and needs the password and a BOOT press.
+- **Not signed:** personal messages, EIP-712 typed data (permits) and other
+  contract calls. Off-chain signatures that grant token allowances are a
+  common way wallets are drained, and the device cannot show what they do.
+- The answer carries MetaMask's request ID, so MetaMask accepts it only for
+  the request it made. The phone records the transaction (hash predicted
+  from the signature) in its history and its signing log.
+
 ## How it was tested
 
 - The protocol suite runs against the firmware core and the app's simulator
@@ -187,8 +210,13 @@ apart.
   protections are each caught.
 - The RLP parser is fuzzed separately, and the app's decoder must agree with
   it on every fuzzed transaction (`test/tx_differential_test.dart`).
+- The MetaMask path is checked against MetaMask's own keyring code
+  (`test/metamask_compat_test.dart`) and the QR decoder against vectors from
+  the reference UR libraries, plus random damaged QR codes.
 - Not covered by any of this: the ESP32 platform code (BLE, NVS, PSA crypto
-  calls) and the Android Keystore code, which need real hardware.
+  calls) and the Android Keystore code, which need real hardware. The
+  firmware has since been flashed to an ESP32 DevKit (BLE advertising,
+  self-test, colour screen); full phone-to-device runs over BLE are manual.
 
 ## Reporting
 

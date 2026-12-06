@@ -456,6 +456,11 @@ class _SendPageState extends State<SendPage> {
 }
 
 /// Shows exactly what will be signed and asks for the password.
+bool _deviceHasScreen(BuildContext context) {
+  final dm = context.read<DeviceManager>();
+  return dm.hello?.display ?? dm.info?.display ?? false;
+}
+
 class _ReviewSheet extends StatefulWidget {
   const _ReviewSheet({required this.tx});
   final PreparedTx tx;
@@ -511,9 +516,12 @@ class _ReviewSheetState extends State<_ReviewSheet> {
           DetailRow('Nonce', '${tx.nonce}'),
           const SizedBox(height: 12),
           MessageBanner(
-            'Your CheeseKeeper has no screen, so this phone is where you check the payment. '
-            'Make sure the recipient is right${tx.token != null ? ', and that the token contract is the one you expect' : ''}. '
-            'After your password, press the button on the device to sign.',
+            _deviceHasScreen(context)
+                ? 'Check the CheeseKeeper\'s own screen before you press BOOT: it decodes the payment '
+                    'itself and must show the same amount and the full address.'
+                : 'Your CheeseKeeper has no screen, so this phone is where you check the payment. '
+                    'Make sure the recipient is right${tx.token != null ? ', and that the token contract is the one you expect' : ''}. '
+                    'After your password, press the button on the device to sign.',
             isError: false,
           ),
           const SizedBox(height: 16),

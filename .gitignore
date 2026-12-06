@@ -58,3 +58,4 @@ firmware/host/build/
 .dart_tool/
 local-chain/node_modules/
 .DS_Store
+tool/metamask_compat/node_modules/

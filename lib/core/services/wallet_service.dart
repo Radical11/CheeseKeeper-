@@ -17,6 +17,7 @@ import 'package:web3dart/crypto.dart' show keccak256;
 import '../crypto/ck_crypto.dart';
 import '../crypto/phone_share.dart';
 import '../device/ck_protocol.dart';
+import '../qr/eth_qr.dart';
 import '../wallet/hd_wallet.dart';
 import 'signing_log.dart';
 
@@ -71,6 +72,7 @@ class WalletService {
     required bool hasMnemonic,
     required String deviceId,
     String? deviceName,
+    AccountKey? account,
     int iterations = defaultKdfIterations,
     void Function(String step)? onProgress,
     void Function(int timeoutMs)? onButton,
@@ -79,6 +81,12 @@ class WalletService {
     if (hello == null || !client.hasSession) throw CkDeviceException('need_session');
     final publicKey = ethPublicKey(privateKey);
     final address = HdWallet.addressOf(privateKey);
+    // The account key must lead to this very key, or MetaMask would show a
+    // different address than the one the device signs for.
+    if (account != null && !accountMatches(account, publicKey)) {
+      wipe(privateKey);
+      throw StateError('The account key does not match the wallet key.');
+    }
     onProgress?.call('Creating this phone\'s key share…');
     // A secret in this phone's secure hardware, mixed into the password
     // keys: the device then needs this phone as well as the password.
@@ -125,6 +133,7 @@ class WalletService {
         hasMnemonic: hasMnemonic,
         share: share.kind,
         shareAlias: share.ref,
+        account: account,
       );
       await saveRecord(record);
       await SigningLog.start(address, publicKey);
@@ -219,6 +228,25 @@ class WalletService {
     await PhoneShare.of(record)?.delete();
     await SigningLog.forget(record.address);
     await deleteRecord();
+  }
+
+  /// True if account 1 of [account] (m/44'/60'/0'/0/0) is [publicKey].
+  static bool accountMatches(AccountKey account, Uint8List publicKey) =>
+      constantTimeEquals(HdWallet.publicKeyFromAccount(account), HdWallet.compress(publicKey));
+
+  /// Adds the MetaMask account key to a wallet set up without it, from its
+  /// recovery phrase (which must lead to this wallet's address).
+  static Future<WalletRecord> addAccountKey(WalletRecord record, String phrase) async {
+    if (!phraseMatches(record, phrase)) {
+      throw StateError('That recovery phrase does not lead to this wallet.');
+    }
+    final account = HdWallet.accountKeyFromMnemonic(phrase);
+    if (!accountMatches(account, record.publicKey)) {
+      throw StateError('The account key does not match the wallet key.');
+    }
+    final updated = record.copyWith(account: account);
+    await saveRecord(updated);
+    return updated;
   }
 
   /// Checks a written-down recovery phrase against this wallet without

@@ -9,6 +9,7 @@ import 'package:bip39/bip39.dart' as bip39;
 import 'package:web3dart/web3dart.dart';
 
 import '../crypto/ck_crypto.dart';
+import '../qr/eth_qr.dart';
 
 class HdWallet {
   static const String ethPathPrefix = "m/44'/60'/0'/0/";
@@ -44,4 +45,41 @@ class HdWallet {
   }
 
   static String addressOf(Uint8List privateKey) => EthPrivateKey(privateKey).address.hexEip55;
+
+  /// The public account key m/44'/60'/0' (what MetaMask needs to list this
+  /// wallet's addresses). Holds no secret.
+  static AccountKey accountKeyFromMnemonic(String mnemonic) {
+    final m = normalize(mnemonic);
+    if (!bip39.validateMnemonic(m)) throw ArgumentError('Invalid recovery phrase');
+    final seed = bip39.mnemonicToSeed(m);
+    try {
+      final root = bip32.BIP32.fromSeed(seed);
+      final parent = root.derivePath("m/44'/60'");
+      final account = parent.deriveHardened(0);
+      return AccountKey(
+        publicKey: Uint8List.fromList(account.publicKey),
+        chainCode: Uint8List.fromList(account.chainCode),
+        parentFingerprint: _u32(parent.fingerprint),
+        masterFingerprint: _u32(root.fingerprint),
+      );
+    } finally {
+      wipe(seed);
+    }
+  }
+
+  /// The compressed public key at m/44'/60'/0'/0/[index], derived from the
+  /// account key alone.
+  static Uint8List publicKeyFromAccount(AccountKey account, {int index = 0}) {
+    final node = bip32.BIP32.fromPublicKey(account.publicKey, account.chainCode);
+    return Uint8List.fromList(node.derive(0).derive(index).publicKey);
+  }
+
+  /// Compresses a 65-byte (0x04 || x || y) secp256k1 public key.
+  static Uint8List compress(Uint8List publicKey) {
+    if (publicKey.length == 33) return publicKey;
+    if (publicKey.length != 65 || publicKey[0] != 0x04) throw ArgumentError('not an uncompressed key');
+    return Uint8List.fromList([0x02 | (publicKey[64] & 1), ...publicKey.sublist(1, 33)]);
+  }
+
+  static int _u32(List<int> b) => (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
 }

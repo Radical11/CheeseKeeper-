@@ -13,6 +13,7 @@ import '../../core/device/device_manager.dart';
 import '../../core/services/wallet_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../../core/utils/validators.dart';
+import '../../core/qr/eth_qr.dart';
 import '../../core/wallet/hd_wallet.dart';
 import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
@@ -24,9 +25,14 @@ enum _Source { create, restore, importKey }
 
 /// The wallet key while setup runs. Wiped when setup ends.
 class _Secret {
-  _Secret(this.privateKey, {required this.hasMnemonic});
+  _Secret(this.privateKey, {required this.hasMnemonic, this.account});
+
+  factory _Secret.fromMnemonic(String m) => _Secret(HdWallet.privateKeyFromMnemonic(m),
+      hasMnemonic: true, account: HdWallet.accountKeyFromMnemonic(m));
+
   final Uint8List privateKey;
   final bool hasMnemonic;
+  final AccountKey? account; // public; lets MetaMask use this wallet
   void dispose() => wipe(privateKey);
 }
 
@@ -364,14 +370,14 @@ class _SourceStepState extends State<_SourceStep> {
       switch (_choice) {
         case _Source.create:
           final m = HdWallet.generateMnemonic();
-          widget.onDone(_choice, _Secret(HdWallet.privateKeyFromMnemonic(m), hasMnemonic: true), m);
+          widget.onDone(_choice, _Secret.fromMnemonic(m), m);
         case _Source.restore:
           final m = HdWallet.normalize(_input.text);
           if (!HdWallet.isValidMnemonic(m)) {
             setState(() => _error = 'That is not a valid 12/24-word recovery phrase. Check spelling and order.');
             return;
           }
-          widget.onDone(_choice, _Secret(HdWallet.privateKeyFromMnemonic(m), hasMnemonic: true), m);
+          widget.onDone(_choice, _Secret.fromMnemonic(m), m);
         case _Source.importKey:
           final pk = HdWallet.privateKeyFromHex(_input.text);
           _input.clear();
@@ -661,6 +667,7 @@ class _PairingStepState extends State<_PairingStep> {
         // createWallet wipes what it is given; keep the original for a retry.
         privateKey: Uint8List.fromList(widget.secret.privateKey),
         hasMnemonic: widget.secret.hasMnemonic,
+        account: widget.secret.account,
         deviceId: dm.deviceId!,
         deviceName: dm.deviceName,
         onProgress: (p) {

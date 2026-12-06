@@ -18,6 +18,9 @@ signature.
   contract calls (the usual wallet-drainer tricks).
 - A 12-word recovery phrase (BIP39, MetaMask/Ledger compatible) restores
   everything if you lose both.
+- **Works with MetaMask** as a QR hardware wallet (the same ERC-4527
+  protocol Keystone uses): MetaMask holds no key, every MetaMask payment is
+  decoded, checked and signed on the CheeseKeeper.
 
 Firmware 4 adds four protections no mainstream hardware wallet ships
 ([docs/NOVELTY.md](docs/NOVELTY.md)):
@@ -178,6 +181,21 @@ then *Settings → Network → Local dev chain*, RPC `http://<PC IP>:8545`
 the Windows firewall; see [local-chain/README.md](local-chain/README.md),
 which also shows how to deploy a test token.
 
+### 5. Use it with MetaMask
+
+*Use with MetaMask* (Wallet tab) shows the account QR code. In MetaMask
+(browser extension or mobile): account menu → add a hardware wallet → the
+QR-based option (*QR-based* / *Other QR wallet*) → scan it, tick **Account 1**. Send
+from that account as usual: MetaMask shows a QR code, *Scan MetaMask request*
+in the app, check the payment (and the device screen), password, **BOOT**,
+then let MetaMask scan the answer; MetaMask broadcasts.
+
+CheeseKeeper's protections apply to MetaMask payments too: the device's own
+decoding and screen, payee memory, the lookalike hold, cooling-off and the
+signing log. It refuses message signing, typed data (permits) and contract
+calls it cannot show you; MetaMask then reports the request as rejected.
+Walkthrough for showing it: [docs/DEMO.md](docs/DEMO.md).
+
 ### Simulator and web demo
 
 Debug builds offer a **Simulated CheeseKeeper** that runs inside the app (no
@@ -219,6 +237,19 @@ flutter test                                                       # all tests
 - `test/tx_differential_test.dart`: 30,000 fuzzed transactions decoded by
   the firmware and by the app must get the same verdict and reading (runs
   once `firmware/host/fuzz.ps1` has built the fuzzer).
+- `test/metamask_qr_test.dart`: the QR layer for MetaMask: CBOR, bytewords,
+  animated fountain-coded QR codes against vectors from the reference
+  libraries (frames missed, out of order, fountain frames only), the
+  ERC-4527 payloads, the requests the phone refuses, and fuzzed QR input.
+- `test/metamask_compat_test.dart`: end to end against **MetaMask's own
+  keyring code** (`@metamask/eth-qr-keyring`, driven by
+  `tool/metamask_compat/keyring.mjs`): MetaMask pairs with the app's QR code
+  and lists the device's address; its animated sign requests (EIP-1559,
+  legacy, a USDC transfer) are scanned with frames dropped, signed by the
+  device (firmware core and simulator) and turned by MetaMask into valid
+  transactions from the wallet with the hash the app predicted; an
+  `approve()` and a message are refused. Needs Node.js and `npm install` in
+  `tool/metamask_compat` (skipped otherwise).
 - `test/chain_integration_test.dart`: on a local chain, creates a wallet in
   the device, funds it, sends ETH (EIP-1559) and an ERC-20 token signed by
   the device, and checks balances, history and the wrong-chain guard

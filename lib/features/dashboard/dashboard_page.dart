@@ -14,6 +14,7 @@ import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
 import '../../widgets/keeper.dart';
 import '../../widgets/signing_log_alert.dart';
+import '../metamask/metamask_page.dart';
 import '../navigation/main_nav_shell.dart';
 import 'history_page.dart';
 import 'send_page.dart';
@@ -223,6 +224,12 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
             ),
           ]),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MetaMaskPage())),
+            icon: const Icon(Icons.qr_code_scanner),
+            label: const Text('Use with MetaMask'),
+          ),
           if (net.isLocal) ...[
             const SizedBox(height: 8),
             TextButton.icon(
