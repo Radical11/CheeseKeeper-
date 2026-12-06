@@ -28,8 +28,10 @@ in the app from your recovery phrase.
 | `cheesekeeper/ck_eth.h/.cpp` | Keccak-256, strict RLP decoding and the signing policy (portable) |
 | `cheesekeeper/ck_ui.h/.cpp`, `ck_font.h` | What the screen shows: every screen drawn into a 128x64 frame (portable) |
 | `cheesekeeper/ck_oled.h` | SSD1306 / SH1106 I2C driver (ESP32 only) |
+| `cheesekeeper/ck_tftui.h/.cpp` | Colour-screen layout and the Keeper mascot, drawn pixel by pixel (portable) |
+| `cheesekeeper/ck_tft.h` | ILI9341 SPI TFT driver (ESP32 only) |
 | `cheesekeeper/ck_config.h` | Pins, limits, UUIDs |
-| `host/` | Builds `ck_core` for Windows as `ck_sim.exe` (used by the app's tests); `screens_to_png.py` turns its screen frames into a picture |
+| `host/` | Builds `ck_core` for Windows as `ck_sim.exe` (used by the app's tests); `screens_to_png.py` and `tft_to_png.py` turn its screen frames into pictures |
 | `diagnostics/hw_check/` | Hardware check sketch for a new board |
 
 ## Requirements
@@ -66,7 +68,7 @@ Serial output at boot:
 
 ```
 === CheeseKeeper firmware 4.0.1 ===
-[ck] screen found (SDA 21, SCL 22)
+[ck] colour screen enabled (ILI9341: SCK 18, MOSI 23, CS 5, DC 16, RST 17, LED 4)
 [ck] self-test ok; provisioned=no failures=0
 [ck] device fingerprint E375-4D60-BD32-5038
 [ck] advertising as CheeseKeeper-1A2B (ok)
@@ -151,6 +153,42 @@ What appears when:
 An unknown ERC-20 token is shown as `UNKNOWN TOKEN` with its raw amount (the
 device cannot know its decimals or trust its symbol); USDC, USDT, DAI on
 mainnet and USDC on Sepolia are shown with their real symbol and decimals.
+
+### Colour screen (2.4" / 2.8" ILI9341 TFT)
+
+The common red 240x320 SPI module (with touch and SD pads) works instead of
+the OLED. It shows the same screens, twice the size, in the app's colours,
+with the Keeper (the app's cheese mascot) peeking over the top. The Keeper
+dozes until the phone connects, watches a payment while it waits for BOOT,
+looks alarmed and turns the screen red for a lookalike address, a refusal
+or a wrong password, and cheers in green when a signature goes out.
+
+| Display pin | ESP32 DevKit |
+|---|---|
+| VCC | VIN (5 V) |
+| GND | GND |
+| CS | D5 (GPIO 5) |
+| RESET | TX2 (GPIO 17) |
+| DC | RX2 (GPIO 16) |
+| SDI (MOSI) | D23 |
+| SCK | D18 |
+| LED | D4 (backlight) |
+| SDO (MISO) | not connected |
+| T_CLK, T_CS, T_DIN, T_DO, T_IRQ | not connected (touch is not used) |
+| SD_* (second header) | not connected |
+
+Without MISO the firmware cannot detect the module, so it is switched on in
+`ck_config.h` (`CK_TFT`, on by default for the classic ESP32): set it to 0 on
+a board without one, or the device reports a screen it does not have. An
+OLED found on I2C takes precedence. `CK_TFT_ROTATION 3` turns the picture
+upside down, `CK_TFT_INVERT 1` fixes inverted colours, `CK_TFT_SPI_HZ` sets
+the clock (20 MHz suits breadboard wires). The backlight goes off after five
+minutes with nothing to show.
+
+![The colour screen](../docs/screens-tft.png)
+
+`ck_sim --render-samples DIR` also writes the colour version of every screen
+to `DIR/tft/`; `python host/tft_to_png.py DIR/tft sheet.png` makes a sheet.
 
 ## LED codes
 

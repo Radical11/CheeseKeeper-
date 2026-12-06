@@ -40,6 +40,7 @@
 #include <thread>
 
 #include "ck_core.h"
+#include "ck_tftui.h"
 #include "ck_ui.h"
 
 #ifndef _WIN32
@@ -326,6 +327,24 @@ bool writePbm(const std::string& path, const ck::Canvas& c) {
   return true;
 }
 
+// Binary PPM (P6): what the colour TFT shows for this frame (ck_tftui.h).
+bool writeTftPpm(const std::string& path, const ck::Canvas& c, ck::Mood m) {
+  static uint16_t px[ck::TFT_W * ck::TFT_H];
+  float lx, ly;
+  ck::defaultLook(m, lx, ly);
+  ck::composeTft(c, m, lx, ly, 0, px);
+  FILE* f = fopen(path.c_str(), "wb");
+  if (!f) return false;
+  fprintf(f, "P6\n%d %d\n255\n", ck::TFT_W, ck::TFT_H);
+  for (uint16_t v : px) {
+    uint8_t rgb[3] = {static_cast<uint8_t>((v >> 8) & 0xF8), static_cast<uint8_t>((v >> 3) & 0xFC),
+                      static_cast<uint8_t>((v << 3) & 0xF8)};
+    fwrite(rgb, 1, 3, f);
+  }
+  fclose(f);
+  return true;
+}
+
 void appendText(const std::string& dir, const std::string& name, const ck::Canvas& c) {
   FILE* f = fopen((dir + "/screens.txt").c_str(), "ab");
   if (!f) return;
@@ -417,6 +436,8 @@ int renderSamples(const std::string& dir) {
     ck::renderScreen(st, e, *c);
     writePbm(dir + "/" + name + ".pbm", *c);
     appendText(dir, name, *c);
+    CreateDirectoryA((dir + "/tft").c_str(), nullptr);
+    writeTftPpm(dir + "/tft/" + name + ".ppm", *c, ck::moodFor(st, e));
   };
 
   // A signing log head as it might look after a few payments.

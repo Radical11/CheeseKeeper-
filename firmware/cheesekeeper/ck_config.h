@@ -51,6 +51,38 @@
 // Any event or a short BOOT press wakes it.
 #define CK_SCREEN_SAVER_MS 60000
 
+// Optional colour screen: a 2.4" / 2.8" 240x320 SPI TFT with an ILI9341
+// controller (the red module with touch and SD pads), used in landscape. It
+// shows the same screens as the OLED, twice the size, with the Keeper mascot.
+// Wiring on an ESP32 DevKit (V1/V2, 30 or 38 pins):
+//   VCC -> VIN (5 V)    GND -> GND        CS  -> D5 (GPIO 5)
+//   RESET -> TX2 (17)   DC  -> RX2 (16)   SDI(MOSI) -> D23   SCK -> D18
+//   LED -> D4 (backlight)   SDO(MISO), T_* (touch), SD_* -> not connected
+// Without MISO the module cannot be detected: set CK_TFT to 0 if you have
+// none, or the device will report a screen it does not have. An OLED found on
+// I2C is used instead of the TFT.
+#ifndef CK_TFT  // or pass -DCK_TFT=0 / 1 to the compiler
+#if defined(CONFIG_IDF_TARGET_ESP32)
+#define CK_TFT 1
+#else
+#define CK_TFT 0  // pins below are for the classic ESP32; adjust them first
+#endif
+#endif
+#define CK_TFT_SCK 18
+#define CK_TFT_MOSI 23
+#define CK_TFT_CS 5
+#define CK_TFT_DC 16
+#define CK_TFT_RST 17
+#define CK_TFT_LED 4  // -1 if the LED pin is tied to 3V3
+// 1: landscape; 3: the same turned upside down.
+#define CK_TFT_ROTATION 1
+// 1 if colours come out inverted (white background, dark cheese).
+#define CK_TFT_INVERT 0
+// SPI clock. 20 MHz is safe on breadboard wires; short wires take 40 MHz.
+#define CK_TFT_SPI_HZ 20000000
+// A TFT does not burn in: it switches its backlight off later.
+#define CK_TFT_SCREEN_SAVER_MS 300000
+
 // Require a physical button press before the device releases its secret,
 // accepts a new owner, or wipes itself. Leave this on: it is what makes a
 // remote attacker unable to use the device even if they know the password.

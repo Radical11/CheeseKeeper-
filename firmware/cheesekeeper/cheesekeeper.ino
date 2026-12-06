@@ -31,6 +31,8 @@
 #include "ck_config.h"
 #include "ck_core.h"
 #include "ck_oled.h"
+#include "ck_tft.h"
+#include "ck_tftui.h"
 #include "ck_ui.h"
 
 // Declared before any function so the Arduino builder's auto-generated
@@ -232,6 +234,7 @@ static ck::Device device(platform, makeConfig());
 // ---------------------------------------------------------------- screen --
 
 static ck::Oled oled;
+static ck::Tft tft;           // colour TFT, if configured (CK_TFT)
 static ck::Canvas frame;      // what is on the panel now
 static ck::Canvas nextFrame;  // what should be
 static char fingerprint[24] = "";
@@ -242,8 +245,36 @@ static bool panelOn = true;
 
 static void wakeScreen(uint32_t now) { lastActivity = now; }
 
+// The Keeper on the colour screen blinks now and then and, when nothing is
+// going on, glances around.
+static uint32_t nextBlink = 3000, blinkEnd = 0, nextGlance = 2000;
+static float glanceX = 0, glanceY = 0;
+
+static void animateKeeper(uint32_t now, ck::Mood mood) {
+  float lx, ly;
+  ck::defaultLook(mood, lx, ly);
+  if (mood == ck::Mood::Idle) {
+    if (static_cast<int32_t>(now - nextGlance) >= 0) {
+      static const float spots[][2] = {{0, 0}, {-0.75f, 0.15f}, {0.75f, 0.1f}, {0.35f, -0.55f}, {-0.3f, 0.65f}, {0, 0}};
+      const auto& s = spots[esp_random() % (sizeof(spots) / sizeof(spots[0]))];
+      glanceX = s[0], glanceY = s[1];
+      nextGlance = now + 2400 + esp_random() % 1800;
+    }
+    lx = glanceX, ly = glanceY;
+  }
+  float blink = 0;
+  if (mood != ck::Mood::Shy && mood != ck::Mood::Happy) {
+    if (static_cast<int32_t>(now - nextBlink) >= 0) {
+      blinkEnd = now + 140;
+      nextBlink = now + 2200 + esp_random() % 3600;
+    }
+    if (static_cast<int32_t>(blinkEnd - now) > 0) blink = 1;
+  }
+  tft.drawKeeper(mood, lx, ly, blink);
+}
+
 static void updateScreen(uint32_t now, uint32_t resetHoldLeft) {
-  if (!oled.present() || now - lastRender < 100) return;  // at most 10 frames/s
+  if (!(oled.present() || tft.present()) || now - lastRender < 100) return;  // at most 10 frames/s
   lastRender = now;
   ck::UiExtras ex;
   ex.fingerprint = fingerprint[0] ? fingerprint : nullptr;
@@ -251,16 +282,24 @@ static void updateScreen(uint32_t now, uint32_t resetHoldLeft) {
   ex.resetHoldMsLeft = resetHoldLeft;
   ck::Status st = device.status();
   ck::renderScreen(st, ex, nextFrame);
+  const ck::Mood mood = ck::moodFor(st, ex);
   if (nextFrame != frame) {
     frame = nextFrame;
     oled.draw(frame);
     lastActivity = now;
   }
-  // Nothing new for a while: switch the panel off (OLEDs burn in).
-  bool sleep = ck::screenIsIdle(st, ex) && now - lastActivity > CK_SCREEN_SAVER_MS;
+  if (tft.present() && panelOn) {
+    tft.drawFrame(frame, mood);  // also recolours it when the mood changes
+    animateKeeper(now, mood);
+  }
+  // Nothing new for a while: switch the panel off (OLEDs burn in; a TFT
+  // only saves power).
+  const uint32_t saver = tft.present() ? CK_TFT_SCREEN_SAVER_MS : CK_SCREEN_SAVER_MS;
+  bool sleep = ck::screenIsIdle(st, ex) && now - lastActivity > saver;
   if (sleep == panelOn) {
     panelOn = !sleep;
     oled.power(panelOn);
+    tft.power(panelOn);
   }
 }
 
@@ -458,7 +497,9 @@ static bool startBle(const char* name) {
 
   BLEService service = bleServer.createService(BLEUUID(CK_SERVICE_UUID));
   // Notify characteristics get their CCCD (0x2902) descriptor automatically.
-  rspChar = service.createCharacteristic(BLEUUID(CK_RSP_CHAR_UUID), BLEProperty::Notify, BLEPermission::ReadOpen);
+  // Notify-only: replies are pushed, never readable (core 4.x rejects a read
+  // permission without the READ property).
+  rspChar = service.createCharacteristic(BLEUUID(CK_RSP_CHAR_UUID), BLEProperty::Notify, BLEPermission::None);
   cmdChar = service.createCharacteristic(BLEUUID(CK_CMD_CHAR_UUID), BLEProperty::Write | BLEProperty::WriteNR,
                                          BLEPermission::WriteOpen);
   if (!rspChar || !cmdChar) {
@@ -509,11 +550,18 @@ void setup() {
 #if CK_DISPLAY
   if (oled.begin(CK_OLED_SDA, CK_OLED_SCL, CK_OLED_SH1106 != 0, CK_OLED_ROTATE != 0)) {
     Serial.printf("[ck] screen found (SDA %d, SCL %d)\n", CK_OLED_SDA, CK_OLED_SCL);
-  } else {
-    Serial.println("[ck] no screen (optional)");
+  }
+#if CK_TFT
+  if (!oled.present()) {
+    const ck::Tft::Pins pins{CK_TFT_SCK, CK_TFT_MOSI, CK_TFT_CS, CK_TFT_DC, CK_TFT_RST, CK_TFT_LED};
+    tft.begin(pins, CK_TFT_ROTATION, CK_TFT_INVERT != 0, CK_TFT_SPI_HZ);
+    Serial.printf("[ck] colour screen enabled (ILI9341: SCK %d, MOSI %d, CS %d, DC %d, RST %d, LED %d)\n",
+                  CK_TFT_SCK, CK_TFT_MOSI, CK_TFT_CS, CK_TFT_DC, CK_TFT_RST, CK_TFT_LED);
   }
 #endif
-  device.setDisplay(oled.present());
+  if (!oled.present() && !tft.present()) Serial.println("[ck] no screen (optional)");
+#endif
+  device.setDisplay(oled.present() || tft.present());
 
   // Bring the radio up first: the hardware RNG is only a true RNG while
   // Bluetooth or Wi-Fi is running.
