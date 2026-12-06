@@ -98,7 +98,9 @@ class PhoneShare {
       try {
         final out = await _channel.invokeMethod<Uint8List>('mac', {'alias': _alias, 'data': input});
         if (out == null || out.length != 32) throw PhoneShareException(_missing);
-        return out;
+        // Platform-channel bytes are a read-only view of the message buffer;
+        // hand back a copy the caller can wipe.
+        return Uint8List.fromList(out);
       } on PlatformException catch (e) {
         if (e.code == 'locked') {
           throw PhoneShareException('Unlock your phone first: its key share only works while '

@@ -103,11 +103,17 @@ bool constantTimeEquals(List<int> a, List<int> b) {
   return diff == 0;
 }
 
-/// Overwrites a buffer that held secret material.
+/// Overwrites a buffer that held secret material. Best effort: a read-only
+/// view (e.g. bytes straight from a platform channel) cannot be cleared, and
+/// failing the operation over that would be worse.
 void wipe(List<int>? bytes) {
   if (bytes == null) return;
-  for (var i = 0; i < bytes.length; i++) {
-    bytes[i] = 0;
+  try {
+    for (var i = 0; i < bytes.length; i++) {
+      bytes[i] = 0;
+    }
+  } on UnsupportedError {
+    // read-only view: nothing we can do from Dart
   }
 }
 

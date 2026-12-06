@@ -16,6 +16,19 @@ void main() {
       expect(toHex(mac), '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843');
     });
 
+    test('a key share returned as a read-only buffer (as the Android keystore does) still works', () async {
+      // Regression: on a real phone the keystore HMAC comes back through a
+      // platform channel as a read-only view, and wiping it threw.
+      final salt = Uint8List.fromList(utf8.encode('salt'));
+      Future<Uint8List> share(Uint8List input) async => hmacSha256(utf8.encode('k'), input).asUnmodifiableView();
+      final keys = await PasswordKeys.derive('password', salt, 2, share: share);
+      final again = PasswordKeys.deriveSync('password', salt, 2,
+          share: (input) => hmacSha256(utf8.encode('k'), input).asUnmodifiableView());
+      expect(keys.authKey, again.authKey);
+      keys.dispose();
+      expect(() => wipe(Uint8List(4).asUnmodifiableView()), returnsNormally);
+    });
+
     test('PBKDF2-HMAC-SHA256 matches the published vector (P="password", S="salt", c=2)', () {
       final keys = PasswordKeys.deriveSync('password', Uint8List.fromList(utf8.encode('salt')), 2);
       final p = fromHex('ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43');
