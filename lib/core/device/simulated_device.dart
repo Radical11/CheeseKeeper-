@@ -35,7 +35,7 @@ class SimulatedDevice implements CkTransport {
         _save = save;
 
   static const String simulatorId = 'simulator';
-  static const String firmware = '4.0.1-sim';
+  static const String firmware = '4.1.0-sim';
   static const int payeeMax = 64;
   static const int coolSlots = 4;
   static const int coolMaxMinutes = 1440;

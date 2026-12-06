@@ -1,6 +1,6 @@
 # CheeseKeeper firmware
 
-Arduino firmware for the ESP32 hardware signer (firmware 4.0.1, protocol 4). The wallet's
+Arduino firmware for the ESP32 hardware signer (firmware 4.1.0, protocol 4). The wallet's
 private key is stored on the device, encrypted under a key that needs the
 user's password and a random secret that never leaves the device. The phone
 talks to it over an encrypted Bluetooth LE session that, once paired, only
@@ -67,7 +67,7 @@ arduino-cli monitor -p COM5 -c baudrate=115200
 Serial output at boot:
 
 ```
-=== CheeseKeeper firmware 4.0.1 ===
+=== CheeseKeeper firmware 4.1.0 ===
 [ck] colour screen enabled (ILI9341: SCK 18, MOSI 23, CS 5, DC 16, RST 17, LED 4)
 [ck] self-test ok; provisioned=no failures=0
 [ck] device fingerprint E375-4D60-BD32-5038

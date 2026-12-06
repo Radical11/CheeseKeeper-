@@ -72,14 +72,23 @@ class DeviceManager extends ChangeNotifier {
       }
       return _connect(_openSimulator, pin: identity, pairing: pairing);
     }
-    return _connect(() async {
-      final device = await BleTransport.find(deviceId);
-      if (device == null) {
-        throw BleUnavailableException(
-            'Your CheeseKeeper was not found. Make sure it is powered and nearby.');
+    final devices = await BleTransport.candidates(deviceId);
+    if (devices.isEmpty) {
+      throw BleUnavailableException('Your CheeseKeeper was not found. Press BOOT on it (it shows '
+          'itself for a minute after a press), keep it nearby, and try again.');
+    }
+    // Its address changes every time it advertises: the pinned identity key
+    // is what proves which one is ours (`wrong_device` for any other).
+    CkDeviceException? wrong;
+    for (final device in devices) {
+      try {
+        return await _connect(() => BleTransport.connect(device), pin: identity, pairing: pairing);
+      } on CkDeviceException catch (e) {
+        if (e.code != 'wrong_device') rethrow;
+        wrong = e;
       }
-      return BleTransport.connect(device);
-    }, pin: identity, pairing: pairing);
+    }
+    throw wrong!;
   }
 
   Future<CkTransport> _openSimulator() async {

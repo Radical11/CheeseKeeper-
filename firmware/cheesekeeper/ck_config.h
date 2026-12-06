@@ -94,6 +94,22 @@
 // Wrong passwords allowed before the device erases its secret.
 #define CK_MAX_FAILURES 10
 
+// Radio exposure. A set-up device advertises only on demand: for
+// CK_ADV_WINDOW_MS after power-up or a short BOOT press, and for
+// CK_ADV_AFTER_DISCONNECT_MS after the phone disconnects (so it can come
+// back). The rest of the time nobody nearby can see it, track it or poke at
+// its Bluetooth stack. A device that is not set up yet stays visible.
+#define CK_ADV_ON_DEMAND 1
+#define CK_ADV_WINDOW_MS 60000
+#define CK_ADV_AFTER_DISCONNECT_MS 30000
+// A fresh random (static) Bluetooth address each time it starts advertising,
+// so sightings cannot be linked. The app finds the device by its service and
+// proves it is yours by its pinned identity key, not by its address.
+#define CK_BLE_RANDOM_ADDRESS 1
+// Transmit power in dBm (-12, -9, -6, -3, 0, 3, 6, 9): less range, fewer
+// listeners. Raise it if the phone struggles to connect.
+#define CK_BLE_TX_DBM (-6)
+
 // Advertised name prefix; the last two MAC bytes are appended, e.g.
 // "CheeseKeeper-1A2B". The app finds the device by service UUID.
 #define CK_NAME_PREFIX "CheeseKeeper-"

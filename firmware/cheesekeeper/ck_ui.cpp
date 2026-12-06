@@ -561,9 +561,18 @@ void lockoutScreen(const Status& st, Canvas& c) {
 void idleScreen(const Status& st, const UiExtras& ex, Canvas& c) {
   header(c, "CheeseKeeper", "v" CK_FW_VERSION);
   centerBig(c, TOP, st.provisioned ? "READY" : "NOT SET UP");
+  char visible[32];
+  const char* waiting = "Waiting for phone.";
+  if (ex.visibleMsLeft == 0) {
+    waiting = "Press BOOT to connect.";
+  } else if (ex.visibleMsLeft > 0) {
+    snprintf(visible, sizeof(visible), "Visible for %u s",
+             static_cast<unsigned>((ex.visibleMsLeft + 999) / 1000));
+    waiting = visible;
+  }
   const char* link = st.session       ? "Phone connected."
                      : st.connected   ? "Phone connecting..."
-                     : st.provisioned ? "Waiting for phone."
+                     : st.provisioned ? waiting
                                       : "Set it up in the app.";
   char cooling[32];
   if (st.coolMsLeft > 0) {  // whole minutes: the idle screen stays still

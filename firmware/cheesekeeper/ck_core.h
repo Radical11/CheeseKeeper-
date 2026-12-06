@@ -36,7 +36,7 @@
 
 #include "ck_eth.h"
 
-#define CK_FW_VERSION "4.0.1"
+#define CK_FW_VERSION "4.1.0"
 #define CK_PROTO_VERSION 4
 
 namespace ck {

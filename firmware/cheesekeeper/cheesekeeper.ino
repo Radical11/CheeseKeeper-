@@ -21,6 +21,8 @@
 #include <Arduino.h>
 #include <BLE.h>
 #include <Preferences.h>
+#include <esp_bt.h>
+#include <esp_gap_ble_api.h>
 #include <esp_mac.h>
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
@@ -231,6 +233,75 @@ static ck::Config makeConfig() {
 }
 static ck::Device device(platform, makeConfig());
 
+// ----------------------------------------------------- radio visibility --
+//
+// A set-up device advertises only on demand (see CK_ADV_ON_DEMAND), each
+// time from a fresh random address (CK_BLE_RANDOM_ADDRESS).
+
+static bool bleReady = false;
+static bool linkUp = false;       // a phone is connected
+static bool advertising = false;
+static uint32_t advUntil = 0;     // set-up device: visible until then
+
+static void newAddress() {
+#if CK_BLE_RANDOM_ADDRESS
+  esp_bd_addr_t a;
+  if (esp_ble_gap_addr_create_static(a) == ESP_OK && esp_ble_gap_set_rand_addr(a) == ESP_OK) {
+    delay(30);  // let the controller take it before advertising starts
+    Serial.printf("[ck] new Bluetooth address %02X:%02X:%02X:%02X:%02X:%02X\n", a[0], a[1], a[2], a[3], a[4],
+                  a[5]);
+  }
+#endif
+}
+
+static void startAdvertising(const char* why) {
+  if (!bleReady || advertising || linkUp) return;
+  newAddress();
+  BTStatus st = BLE.startAdvertising();
+  advertising = static_cast<bool>(st);
+  Serial.printf("[ck] visible (%s)%s%s\n", why, st ? "" : ": ", st ? "" : st.toString());
+}
+
+static void stopAdvertising() {
+  if (!advertising) return;
+  BLE.stopAdvertising();
+  advertising = false;
+  Serial.println("[ck] hidden: press BOOT to connect");
+}
+
+// Visible for at least `ms` from now.
+static void openWindow(uint32_t now, uint32_t ms, const char* why) {
+  const uint32_t until = now + ms;
+  if (!advertising || static_cast<int32_t>(until - advUntil) > 0) advUntil = until;
+  startAdvertising(why);
+}
+
+static void updateVisibility(uint32_t now) {
+  if (!bleReady || linkUp) return;
+#if CK_ADV_ON_DEMAND
+  if (!device.provisioned()) {
+    startAdvertising("not set up");  // setup must find it without a press
+  } else if (advertising && static_cast<int32_t>(now - advUntil) >= 0) {
+    stopAdvertising();
+  }
+#else
+  startAdvertising("always");
+#endif
+}
+
+// For the screen: -1 not applicable, 0 hidden, > 0 ms left.
+static int32_t visibleMsLeft(uint32_t now) {
+#if CK_ADV_ON_DEMAND
+  if (!bleReady || linkUp || !device.provisioned()) return -1;
+  if (!advertising) return 0;
+  const int32_t left = static_cast<int32_t>(advUntil - now);
+  return left > 0 ? left : 0;
+#else
+  (void)now;
+  return -1;
+#endif
+}
+
 // ---------------------------------------------------------------- screen --
 
 static ck::Oled oled;
@@ -280,6 +351,7 @@ static void updateScreen(uint32_t now, uint32_t resetHoldLeft) {
   ex.fingerprint = fingerprint[0] ? fingerprint : nullptr;
   ex.name = bleName[0] ? bleName : nullptr;
   ex.resetHoldMsLeft = resetHoldLeft;
+  ex.visibleMsLeft = visibleMsLeft(now);
   ck::Status st = device.status();
   ck::renderScreen(st, ex, nextFrame);
   const ck::Mood mood = ck::moodFor(st, ex);
@@ -426,6 +498,7 @@ static bool pollButton(uint32_t now) {
     button.pressedAt = now;
     button.consumed = false;
     wakeScreen(now);
+    if (!linkUp) openWindow(now, CK_ADV_WINDOW_MS, "BOOT pressed");
     if (device.ledMode() == ck::LedMode::AwaitingButton) {
       device.onButtonPress();
       // A payment to a lookalike address needs the button held (the core
@@ -492,8 +565,9 @@ static bool startBle(const char* name) {
   });
   bleServer.onDisconnect([](BLEServer&, const BLEConnInfo&, uint8_t) { postEvent(bleScratch, EV_DISCONNECT); });
   bleServer.onMtuChanged([](BLEServer&, const BLEConnInfo&, uint16_t mtu) { peerMtu = mtu; });
-  // Advertising restarts by itself when the phone disconnects.
-  bleServer.advertiseOnDisconnect(true);
+  // Advertising after a disconnect is ours to restart (new address, time
+  // window): see openWindow.
+  bleServer.advertiseOnDisconnect(false);
 
   BLEService service = bleServer.createService(BLEUUID(CK_SERVICE_UUID));
   // Notify characteristics get their CCCD (0x2902) descriptor automatically.
@@ -579,8 +653,14 @@ void setup() {
     Serial.println("[ck] Bluetooth unavailable - check the board has BLE");
     return;
   }
-  BTStatus adv = BLE.startAdvertising();
-  Serial.printf("[ck] advertising as %s (%s)\n", name, adv ? "ok" : adv.toString());
+  BLE.setPower(CK_BLE_TX_DBM);
+#if CK_BLE_RANDOM_ADDRESS
+  BTStatus addr = BLE.setOwnAddressType(BTAddress::Type::Random);
+  if (!addr) Serial.printf("[ck] random address unavailable (%s)\n", addr.toString());
+#endif
+  bleReady = true;
+  Serial.printf("[ck] Bluetooth name %s, transmit power %d dBm\n", name, CK_BLE_TX_DBM);
+  openWindow(millis(), CK_ADV_WINDOW_MS, "power-up");
   flashLed(3, 120);
 }
 
@@ -594,11 +674,15 @@ void loop() {
     switch (ev.type) {
       case EV_CONNECT:
         Serial.println("[ck] phone connected");
+        linkUp = true;
+        advertising = false;  // the controller stops advertising on a connection
         device.onConnect();
         break;
       case EV_DISCONNECT:
         Serial.println("[ck] phone disconnected");
+        linkUp = false;
         device.onDisconnect();
+        openWindow(now, CK_ADV_AFTER_DISCONNECT_MS, "after disconnect");
         break;
       case EV_LINE:
         // Log only the size, never the contents.
@@ -621,6 +705,7 @@ void loop() {
   bool resetHold = pollButton(now);
   checkFactoryReset(now);
   device.tick();
+  updateVisibility(now);
   updateLed(now, resetHold);
   uint32_t held = now - button.pressedAt;
   updateScreen(now, resetHold && held < CK_FACTORY_RESET_HOLD_MS ? CK_FACTORY_RESET_HOLD_MS - held : 0);

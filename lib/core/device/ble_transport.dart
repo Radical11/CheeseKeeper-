@@ -112,23 +112,47 @@ class BleTransport implements CkTransport {
 
   static Future<void> stopScan() => FlutterBluePlus.stopScan();
 
-  /// Finds a previously paired device by its remote id.
-  static Future<BluetoothDevice?> find(String remoteId,
+  /// The CheeseKeepers advertising nearby, the one last seen at [remoteId]
+  /// first, then by signal strength.
+  ///
+  /// Firmware 4.1 advertises from a fresh random address each time (and
+  /// only for a minute after a BOOT press), and a browser's chooser gives a
+  /// new id per visit, so the address cannot identify the wallet's device.
+  /// That is safe: the session handshake requires the pinned identity key,
+  /// so the caller tries these in order until one is the paired device.
+  static Future<List<BluetoothDevice>> candidates(String remoteId,
       {Duration timeout = const Duration(seconds: 10)}) async {
-    await for (final list in scan(timeout: timeout)) {
+    final found = <String, ScanResult>{};
+    final done = Completer<void>();
+    Timer? settle;
+    final sub = scan(timeout: timeout).listen((list) {
       for (final r in list) {
-        // In a browser the user picks the device in Chrome's chooser, and its
-        // id can change between visits. Accepting the pick is safe: the
-        // session handshake still requires the pinned identity key.
-        if (kIsWeb || r.device.remoteId.str == remoteId) {
-          await stopScan();
-          return r.device;
-        }
+        found[r.device.remoteId.str] = r;
       }
-    }
-    // Android can connect to a known address without seeing an advertisement.
-    if (!kIsWeb && Platform.isAndroid) return BluetoothDevice.fromId(remoteId);
-    return null;
+      if (kIsWeb || found.containsKey(remoteId)) {
+        if (!done.isCompleted) done.complete();
+      } else if (found.isNotEmpty) {
+        // Give other devices a moment to show up, then go.
+        settle ??= Timer(const Duration(milliseconds: 1500), () {
+          if (!done.isCompleted) done.complete();
+        });
+      }
+    }, onDone: () {
+      if (!done.isCompleted) done.complete();
+    }, onError: (Object _) {
+      if (!done.isCompleted) done.complete();
+    });
+    await done.future;
+    settle?.cancel();
+    await sub.cancel();
+    if (FlutterBluePlus.isScanningNow) await stopScan();
+    final list = found.values.toList()
+      ..sort((a, b) {
+        if (a.device.remoteId.str == remoteId) return -1;
+        if (b.device.remoteId.str == remoteId) return 1;
+        return b.rssi.compareTo(a.rssi);
+      });
+    return [for (final r in list) r.device];
   }
 
   static Future<BleTransport> connect(BluetoothDevice device) async {

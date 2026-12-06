@@ -53,6 +53,9 @@ struct UiExtras {
   const char* fingerprint = nullptr;  // "1A2B-3C4D-5E6F-7A8B" (as in the app)
   const char* name = nullptr;         // Bluetooth name, e.g. "CheeseKeeper-1A2B"
   uint32_t resetHoldMsLeft = 0;       // > 0 while BOOT is held towards a reset
+  // Bluetooth visibility while no phone is connected: -1 not reported (always
+  // visible), 0 hidden until BOOT is pressed, > 0 visible for that long.
+  int32_t visibleMsLeft = -1;
 };
 
 // How long the outcome of a request ("SIGNED", "REFUSED", ...) stays up.

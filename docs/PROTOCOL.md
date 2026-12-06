@@ -189,7 +189,7 @@ Every request has a `cmd` and an integer `id`, echoed in the response.
 
 ```json
 → {"id":7,"cmd":"info"}
-← {"id":7,"ok":true,"fw":"4.0.1","proto":4,"provisioned":true,"paired":true,"failures":0,
+← {"id":7,"ok":true,"fw":"4.1.0","proto":4,"provisioned":true,"paired":true,"failures":0,
    "maxFailures":10,"lockedMs":0,"button":true,"pending":false,"session":true,"display":true,
    "coolMin":60,"share":"hardware","log":{"n":37,"head":"9f2c1a3b…"},
    "cooling":[{"to":"0x5aae…beaed","readyMs":2460000}]}

@@ -390,12 +390,14 @@ class _DevicePickerState extends State<_DevicePicker> {
             if (_error != null) _Note(_error!, error: true),
             if (BleTransport.isPlatformSupported && !_scanning && _results.isEmpty && _error == null)
               _Note(kIsWeb
-                  ? 'No CheeseKeeper chosen. Your browser should open its own Bluetooth window listing '
+                  ? 'No CheeseKeeper chosen. Press BOOT on the board first (a set-up board shows itself '
+                      'for a minute after a press). Your browser should then open its own Bluetooth window listing '
                       'CheeseKeeper-XXXX: pick it and click Pair. If no window appeared, open this page in '
                       'Chrome or Edge (embedded browsers cannot do Bluetooth), check Bluetooth is on, and '
                       'tap the refresh button.'
-                  : 'No CheeseKeeper found. Check that it is powered (LED blinks every 2 s) '
-                      'and not connected to another phone.'),
+                  : 'No CheeseKeeper found. Check that it is powered and press its BOOT button: a '
+                      'set-up device shows itself for a minute after a press. It must not be connected '
+                      'to another phone.'),
             for (final r in _results)
               Card(
                 child: ListTile(

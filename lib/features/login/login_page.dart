@@ -134,8 +134,9 @@ class _LoginPageState extends State<LoginPage> {
                 const SizedBox(height: 10),
                 Center(child: AddressPill(addr)),
                 const SizedBox(height: 10),
-                Text('Keep ${record?.deviceName ?? 'your CheeseKeeper'} switched on and nearby. '
-                    'It checks your password, not this phone.',
+                Text('Keep ${record?.deviceName ?? 'your CheeseKeeper'} switched on and nearby, and '
+                    'press its BOOT button: it shows itself for a minute after a press. It checks '
+                    'your password, not this phone.',
                     textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
                 const SizedBox(height: 24),
                 TextField(
