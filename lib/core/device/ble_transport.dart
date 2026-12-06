@@ -130,7 +130,32 @@ class BleTransport implements CkTransport {
 
   static Future<BleTransport> connect(BluetoothDevice device) async {
     await ensureReady();
-    await device.connect(timeout: const Duration(seconds: 15), mtu: null);
+    // Several Android stacks (OnePlus / OPPO among them) drop a connection
+    // started while a scan is still running: status 147
+    // (GATT_CONNECTION_TIMEOUT) after a second or two. Stop scanning first,
+    // let the radio settle, and retry a couple of times.
+    if (FlutterBluePlus.isScanningNow) {
+      await FlutterBluePlus.stopScan();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+    }
+    FlutterBluePlusException? failure;
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await device.connect(timeout: const Duration(seconds: 15), mtu: null);
+        failure = null;
+        break;
+      } on FlutterBluePlusException catch (e) {
+        failure = e;
+        try {
+          await device.disconnect();
+        } catch (_) {}
+        if (attempt < 3) await Future<void>.delayed(Duration(milliseconds: 700 * attempt));
+      }
+    }
+    if (failure != null) {
+      throw BleUnavailableException('Could not connect to the CheeseKeeper (${failure.code ?? failure.description}). '
+          'Keep it close and powered, then try again.');
+    }
     try {
       if (!kIsWeb && Platform.isAndroid) {
         try {
