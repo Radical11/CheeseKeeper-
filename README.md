@@ -54,6 +54,12 @@ Details: [docs/SECURITY.md](docs/SECURITY.md) (threat model, limits),
 [docs/NOVELTY.md](docs/NOVELTY.md) (what is standard here, and the four
 protections that are new).
 
+**Project report:** [docs/PROJECT_REPORT.md](docs/PROJECT_REPORT.md) covers the
+whole project in one place: audience and market gap, architecture and
+algorithms, development history with its failures and fixes, test and fuzzing
+results, the real Sepolia payment, 25 attack types with their status,
+limitations, targets and the roadmap to a deployable wallet.
+
 ## Wallet features
 
 - **Networks:** Sepolia testnet (default, public node), Ethereum mainnet
@@ -96,7 +102,7 @@ protections that are new).
 | `firmware/diagnostics/hw_check/` | Flash-first sketch that checks LED, button, crypto, RNG and Bluetooth on a new board |
 | `local-chain/` | Local Ethereum test chain (Ganache), a funding script and a test ERC-20 token |
 | `test/` | Crypto vectors, protocol tests (firmware core and Dart simulator), wallet logic, end-to-end payments on a local chain |
-| `docs/` | Protocol and security documentation |
+| `docs/` | Project report, protocol, security, novelty and demo documentation |
 | `tool/make_icons.dart` | Draws the Android launcher icons, favicon and web app icons from the mascot (`flutter test tool/make_icons.dart`) |
 
 ## Hardware
