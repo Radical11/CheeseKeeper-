@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
@@ -388,8 +389,13 @@ class _DevicePickerState extends State<_DevicePicker> {
               const _Note('Bluetooth is not available in this build. Run the app on Android to use a real device.'),
             if (_error != null) _Note(_error!, error: true),
             if (BleTransport.isPlatformSupported && !_scanning && _results.isEmpty && _error == null)
-              const _Note('No CheeseKeeper found. Check that it is powered (LED blinks every 2 s) '
-                  'and not connected to another phone.'),
+              _Note(kIsWeb
+                  ? 'No CheeseKeeper chosen. Your browser should open its own Bluetooth window listing '
+                      'CheeseKeeper-XXXX: pick it and click Pair. If no window appeared, open this page in '
+                      'Chrome or Edge (embedded browsers cannot do Bluetooth), check Bluetooth is on, and '
+                      'tap the refresh button.'
+                  : 'No CheeseKeeper found. Check that it is powered (LED blinks every 2 s) '
+                      'and not connected to another phone.'),
             for (final r in _results)
               Card(
                 child: ListTile(
