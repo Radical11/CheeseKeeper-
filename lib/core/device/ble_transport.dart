@@ -189,7 +189,19 @@ class BleTransport implements CkTransport {
   Future<void> _start() async {
     _notifySub = _rsp.onValueReceived.listen(_onData);
     device.cancelWhenDisconnected(_notifySub!);
-    await _rsp.setNotifyValue(true);
+    if (kIsWeb) {
+      // flutter_blue_plus_web enables notifications (startNotifications) but
+      // never reports the CCCD write the core then waits for, so the call
+      // always ends in a timeout although notifications work. Wait briefly
+      // and accept that timeout; any other failure still counts.
+      try {
+        await _rsp.setNotifyValue(true, timeout: 1);
+      } on FlutterBluePlusException catch (e) {
+        if (e.code != FbpErrorCode.timeout.index) rethrow;
+      }
+    } else {
+      await _rsp.setNotifyValue(true);
+    }
     _stateSub = device.connectionState.listen((s) {
       if (s == BluetoothConnectionState.disconnected) _markClosed();
     });
