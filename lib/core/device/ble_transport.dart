@@ -117,7 +117,10 @@ class BleTransport implements CkTransport {
       {Duration timeout = const Duration(seconds: 10)}) async {
     await for (final list in scan(timeout: timeout)) {
       for (final r in list) {
-        if (r.device.remoteId.str == remoteId) {
+        // In a browser the user picks the device in Chrome's chooser, and its
+        // id can change between visits. Accepting the pick is safe: the
+        // session handshake still requires the pinned identity key.
+        if (kIsWeb || r.device.remoteId.str == remoteId) {
           await stopScan();
           return r.device;
         }
