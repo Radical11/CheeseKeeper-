@@ -995,7 +995,11 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
       return _StepScaffold(
         hero: const Keeper(size: 140, mood: KeeperMood.alarmed),
         title: 'Wallet not created',
-        subtitle: 'Nothing was stored. Starting again gives new words: throw away any you wrote down.',
+        subtitle: _setup?.stored == true
+            ? 'Your CheeseKeeper stored the wallet but this phone could not finish. '
+                'Hold its BOOT button for 10 seconds to reset it, then start again: '
+                'that gives new words, so throw away the ones you wrote down.'
+            : 'Nothing was stored. Starting again gives new words: throw away any you wrote down.',
         actions: [
           ElevatedButton(onPressed: _start, child: const Text('Start again')),
           TextButton(onPressed: widget.onRetry, child: const Text('Change password')),

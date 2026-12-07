@@ -50,6 +50,18 @@ class WalletService {
     return WalletRecord.fromJson(jsonDecode(raw) as Map<String, dynamic>);
   }
 
+  /// A password proof right after setup. The wallet is already saved on
+  /// both sides by then; a lost link here is not an error (logging in runs
+  /// the same proof), but a device that refuses the password it was just
+  /// given is.
+  static Future<void> _checkStored(CkClient client, Uint8List authKey) async {
+    try {
+      await client.verify(authKey);
+    } on CkDeviceException catch (e) {
+      if (e.code != 'timeout' && e.code != 'disconnected') rethrow;
+    }
+  }
+
   static Future<void> saveRecord(WalletRecord record) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_recordKey, jsonEncode(record.toJson()));
@@ -119,8 +131,9 @@ class WalletService {
       if (!constantTimeEquals(devicePub, publicKey)) {
         throw CkDeviceException('crypto_error');
       }
-      onProgress?.call('Verifying…');
-      await client.verify(keys.authKey);
+      // The device holds the wallet now: keep this phone's half before
+      // anything else can fail, or a dropped link here would leave a device
+      // that no phone can open.
       final record = WalletRecord(
         address: address,
         publicKey: publicKey,
@@ -138,6 +151,8 @@ class WalletService {
       await saveRecord(record);
       await SigningLog.start(address, publicKey);
       done = true;
+      onProgress?.call('Verifying…');
+      await _checkStored(client, keys.authKey);
       return record;
     } finally {
       wipe(privateKey);
@@ -319,6 +334,9 @@ class DeviceSeedSetup {
 
   /// Every question answered right: [finish] may store the wallet.
   bool checked = false;
+
+  /// The device answered `finish`: it stored a wallet, whatever happens next.
+  bool stored = false;
   bool _closed = false;
 
   /// The user picked candidate [pick] (0 = A) on the device's screen.
@@ -344,12 +362,11 @@ class DeviceSeedSetup {
   }) async {
     onProgress?.call('Storing your wallet in the CheeseKeeper…');
     final wallet = await _client.finishGenerate(onButton: onButton);
+    stored = true;
     // MetaMask's account key must lead to the very key the device signs with.
     if (wallet.publicKey.length != 65 || !WalletService.accountMatches(wallet.account, wallet.publicKey)) {
       throw CkDeviceException('crypto_error');
     }
-    onProgress?.call('Verifying…');
-    await _client.verify(_keys.authKey);
     final address = HdWallet.addressOfPublic(wallet.publicKey);
     final record = WalletRecord(
       address: address,
@@ -366,9 +383,12 @@ class DeviceSeedSetup {
       account: wallet.account,
       seedOnDevice: true,
     );
+    // Saved before the check below: the device already holds the wallet.
     await WalletService.saveRecord(record);
     await SigningLog.start(address, wallet.publicKey);
     _closed = true;
+    onProgress?.call('Verifying…');
+    await WalletService._checkStored(_client, _keys.authKey);
     _keys.dispose();
     return record;
   }

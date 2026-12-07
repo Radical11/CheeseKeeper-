@@ -10,7 +10,7 @@ Beyond the standard hardware-wallet model it adds four protections that mainstre
 
 | Measure | Result |
 | --- | --- |
-| Automated tests | 178 passed, 0 failed, 1 skipped (needs a local chain) |
+| Automated tests | 180 passed, 0 failed, 1 skipped (needs a local chain) |
 | Protocol fuzzing (AddressSanitizer, model-checked) | 0 invariant failures over many seeds × 30,000–40,000 steps |
 | Planted-bug (mutation) detection | 7 of 7 caught (100%) |
 | App vs firmware transaction decoding | 200,000 fuzzed transactions, 0 mismatches |
@@ -153,7 +153,7 @@ The wallet went through four protocol versions in three days, each fixing weakne
 
 | Date | Change (commit) | Trial, error or finding behind it |
 | --- | --- | --- |
-| 2026-12-07 | Wallet created on the device, firmware 4.2.0 | Gap 1 below: the host made the seed. Tests that read the words off the rendered screen found two display bugs before any hardware run (a page title cut off at "OF..."; the first press after a wrong answer skipped words 1-3); the fuzz build had been broken since the colour-screen commit |
+| 2026-12-07 | Wallet created on the device, firmware 4.2.0 | Gap 1 below: the host made the seed. Tests that read the words off the rendered screen found two display bugs before any hardware run (a page title cut off at "OF..."; the first press after a wrong answer skipped words 1-3); the fuzz build had been broken since the colour-screen commit. A second security pass: the boot self-test compared only the first 4 bytes of each digest (now full digests, PBKDF2 and a BIP-32 test vector); the phone saved its wallet record only after a final check, so a link lost in between left a device no phone could open (now saved first); a new wallet-creation fuzzer, whose first leak check missed a planted leak in the very reply that created the words (fixed) |
 | 2026-12-06 | Bluetooth hardening, firmware 4.1.0 (`416bc72`) | Threat review: an always-visible device with a fixed address can be tracked and probed; now visible only after BOOT, random address, −6 dBm |
 | 2026-12-06 | First real Sepolia payment signed by the ESP32 | Funded 0.05 ETH from Google's faucet; sent 0.001 ETH; success in block 12283306 |
 | 2026-12-06 | Web Bluetooth notification workaround (`7dbc1d4`) | Chrome stalled at "setNotifyValue timed out after 15 s": the Bluetooth library's web backend never reports a step its core waits for |
@@ -178,17 +178,18 @@ Decisions that held up: a portable firmware core that runs on both the ESP32 and
 
 ## Verification results
 
-Every automated check now passes: 178 of 178 runnable tests, 7 of 7 planted bugs caught, and 0 mismatches across 200,000 fuzzed transactions; the one real bug the fuzzer found was fixed in firmware 4.0.1.
+Every automated check now passes: 180 of 180 runnable tests, 9 of 9 planted bugs caught, and 0 mismatches across 200,000 fuzzed transactions; the one real bug the fuzzer found was fixed in firmware 4.0.1.
 
 | Check | Scope | Passed | Failed | Rate |
 | --- | --- | --- | --- | --- |
-| Full test suite (`flutter test`) | 179 tests; 1 skipped without a local chain | 178 | 0 | 100% of runnable |
-| Wallet created on the device | firmware BIP-39/PBKDF2-SHA512/BIP-32 vs the app on 21 phrases; full flow, wrong answers, ordering, reconnect and timeout on both implementations | 15 | 0 | 100% |
+| Full test suite (`flutter test`) | 181 tests; 1 skipped without a local chain | 180 | 0 | 100% of runnable |
+| Wallet created on the device | firmware BIP-39/PBKDF2-SHA512/BIP-32 vs the app on 21 phrases; full flow, wrong answers, ordering, reconnect, timeout and a link lost after storing, on both implementations | 17 | 0 | 100% |
 | Protocol and security suite | 77 tests, run against the real firmware core and the app's simulator | 77 | 0 | 100% |
 | MetaMask QR layer | 32 tests incl. reference vectors from MetaMask's libraries | 32 | 0 | 100% |
 | MetaMask keyring end-to-end | 5 repeated runs × 2 device implementations | 10 | 0 | 100% (after one test fix) |
-| Planted bugs (mutation testing) | 7 deliberate security bugs in the firmware | 7 caught | 0 missed | 100% |
+| Planted bugs (mutation testing) | 9 deliberate security bugs in the firmware | 9 caught | 0 missed | 100% |
 | Protocol fuzzer (AddressSanitizer) | many seeds × 30,000–40,000 steps, with and without failing flash writes | no violation | 1 real bug, fixed | — |
+| Wallet-creation fuzzer (AddressSanitizer) | 3 seeds × 2,000 steps, with and without failing flash writes | no violation | 0 | — |
 | Transaction-parser fuzzer | 100,000–300,000 inputs per seed | no memory error | 0 | — |
 | App vs firmware decoding | 200,000 fuzzed transactions | 200,000 agree | 0 | 100% |
 | Damaged QR codes | 5,000 random corruptions | no crash | 0 | 100% |
@@ -390,4 +391,4 @@ The 164 tests (163 run, 1 skipped without a local chain) are spread over eight f
 | `tx_differential_test.dart` | 30,000 fuzzed transactions decoded identically by firmware and app | 1 |
 | `chain_integration_test.dart` | Live local chain: ETH and ERC-20 payments signed by the device | 1 (skipped without Ganache) |
 
-Outside `flutter test`: `firmware/host/fuzz.cpp` (1,184 lines; protocol and RLP fuzzers under AddressSanitizer with a model checker), `tool/metamask_compat/` (MetaMask keyring driver and vector generator), and `firmware/host/ck_sim.cpp` (the firmware core as a Windows program).
+Outside `flutter test`: `firmware/host/fuzz.cpp` (1,477 lines; protocol, wallet-creation and RLP fuzzers under AddressSanitizer with a model checker), `tool/metamask_compat/` (MetaMask keyring driver and vector generator), and `firmware/host/ck_sim.cpp` (the firmware core as a Windows program).

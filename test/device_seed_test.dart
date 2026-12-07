@@ -39,6 +39,30 @@ Uint8List _tx({int nonce = 0}) => UnsignedTx(
       1337,
     ).payload;
 
+/// A link that can be cut on demand (the requests fail as if the phone had
+/// walked out of Bluetooth range) and mended again.
+class _CuttableLink implements CkTransport {
+  _CuttableLink(this.inner);
+  final CkTransport inner;
+  bool cut = false;
+
+  @override
+  Stream<String> get lines => inner.lines;
+  @override
+  Future<void> sendLine(String line) =>
+      cut ? Future.error(CkDeviceException('disconnected')) : inner.sendLine(line);
+  @override
+  Future<void> get done => inner.done;
+  @override
+  bool get isConnected => !cut && inner.isConnected;
+  @override
+  String get name => inner.name;
+  @override
+  String get id => inner.id;
+  @override
+  Future<void> close() async {}
+}
+
 /// What a person reads on the device: the phrase pages and the quiz.
 class Screen {
   Screen(this.lines);
@@ -354,6 +378,36 @@ void seedSuite(String name, Future<DeviceHarness> Function(DeviceOptions) create
           transaction: _tx(),
           onButton: (_) => h.pressButton());
       expect(signed.signature.length, 64);
+    }, skip: skip);
+
+    test('WalletService: the link drops right after the device stores: the phone keeps the wallet',
+        () async {
+      final h = await start();
+      // A client of our own on a link the test can cut.
+      final link = _CuttableLink(h.transport);
+      final client = CkClient(link);
+      await client.hello();
+      final setup = await WalletService.startDeviceWallet(
+          client: client, password: _password, iterations: 1000);
+      final phrase = await readPhrase(h);
+      await setup.answer(await rightPick(h, phrase));
+      await setup.answer(await rightPick(h, phrase));
+      // The device has stored the wallet and answered; the link goes before
+      // the phone's own check.
+      final record = await setup.finish(
+        deviceId: 'test',
+        onButton: (_) => h.pressButton(),
+        onProgress: (step) {
+          if (step.startsWith('Verifying')) link.cut = true;
+        },
+      );
+      expect(setup.stored, isTrue);
+      expect(record.address, HdWallet.addressOf(HdWallet.privateKeyFromMnemonic(phrase.join(' '))));
+      expect((await WalletService.loadRecord())?.address, record.address);
+      // Back in range: the saved record opens the wallet.
+      link.cut = false;
+      await client.hello(pairingKey: record.pairingKey);
+      await WalletService.login(client: client, record: record, password: _password);
     }, skip: skip);
   });
 }

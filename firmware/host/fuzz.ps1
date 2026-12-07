@@ -4,7 +4,8 @@
 #   powershell -ExecutionPolicy Bypass -File firmware\host\fuzz.ps1 [-Steps N] [-Seeds '1,2,3'] [-BuildOnly]
 #
 # Each seed runs the protocol fuzzer (clean, then with random storage
-# failures) and the transaction-parser fuzzer. The app-side differential check
+# failures), the same with a screen and wallets created on the device, and the
+# transaction-parser fuzzer. The app-side differential check
 # of the parser runs in `flutter test test/tx_differential_test.dart` once
 # fuzz.exe exists. Needs the same tools as build.ps1 (Visual Studio C++,
 # ArduinoJson).
@@ -52,11 +53,16 @@ if ($BuildOnly) { exit 0 }
 $ErrorActionPreference = 'Continue'
 $failed = $false
 foreach ($s in ($Seeds -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
-    foreach ($mode in @('', 'fail')) {
-        $fuzzArgs = @('proto', "$s", "$Steps")
-        if ($mode) { $fuzzArgs += $mode }
-        & $exe $fuzzArgs 2>&1 | Select-Object -Last 2 | ForEach-Object { Write-Host "seed $s $mode : $_" }
-        if ($LASTEXITCODE -ne 0) { $failed = $true }
+    foreach ($kind in @('proto', 'seed')) {
+        foreach ($mode in @('', 'fail')) {
+            # Wallet creation runs two full BIP-39/BIP-32 derivations per new
+            # phrase under the sanitizer: a tenth of the steps.
+            $n = if ($kind -eq 'seed') { [Math]::Max(1, [int]($Steps / 10)) } else { $Steps }
+            $fuzzArgs = @($kind, "$s", "$n")
+            if ($mode) { $fuzzArgs += $mode }
+            & $exe $fuzzArgs 2>&1 | Select-Object -Last 3 | ForEach-Object { Write-Host "seed $s $kind $mode : $_" }
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+        }
     }
     & $exe rlp $s 100000 (Join-Path $out "corpus-$s.txt") 2>&1 | ForEach-Object { Write-Host "seed $s : $_" }
     if ($LASTEXITCODE -ne 0) { $failed = $true }

@@ -9,6 +9,13 @@
 //                                reboots and (with "fail") storage failures,
 //                                and check the security invariants against an
 //                                independent model after every step.
+//   fuzz seed SEED STEPS [fail]  the same with a screen: the device creates
+//                                wallets itself (generate / confirm / finish)
+//                                among the other requests; checks that the
+//                                words never leave it, that only the right
+//                                letter on the quiz screen counts, that the
+//                                stored key is the key of the words shown and
+//                                that an ended setup leaves nothing in RAM.
 //
 // Build and run: powershell -ExecutionPolicy Bypass -File firmware/host/fuzz.ps1
 // (AddressSanitizer build, so any out-of-bounds access aborts the run).
@@ -240,6 +247,7 @@ class FuzzPlatform : public HostPlatform {
 static const uint32_t UNIT = 100;      // one cooling-off "minute", ms
 static const uint32_t HOLD = 500;      // lookalike hold, ms
 static const uint32_t BTN_TIMEOUT = 3000;
+static const uint32_t SETUP_TIMEOUT = 20000;  // a wallet being created, idle
 static const uint32_t CH_TTL = 2000;
 static const uint32_t MAXF = 10;
 
@@ -345,7 +353,9 @@ struct Pending {
 
 class Fuzzer {
  public:
-  explicit Fuzzer(bool fail) {
+  explicit Fuzzer(bool fail, bool seed = false) {
+    seed_ = seed;
+    cfg_.setupTimeoutMs = SETUP_TIMEOUT;
     cfg_.buttonTimeoutMs = BTN_TIMEOUT;
     cfg_.challengeTtlMs = CH_TTL;
     cfg_.maxFailures = MAXF;
@@ -353,6 +363,7 @@ class Fuzzer {
     cfg_.coolUnitMs = UNIT;
     failMode_ = fail;
     dev_.reset(new ck::Device(p_, cfg_));
+    dev_->setDisplay(seed_);
     dev_->begin();
     dev_->onConnect();
     p_.p256Generate(pairPriv_, pairPub_);
@@ -362,6 +373,7 @@ class Fuzzer {
     ck::hexDecode("0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
                   "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",
                   walletPub_, 65);
+    memcpy(gPub_, walletPub_, 65);
     for (int i = 0; i < 6; i++) newPool_.push_back(randAddr());
   }
 
@@ -369,13 +381,27 @@ class Fuzzer {
     g_step++;
     p_.failed.clear();
     p_.failSave = (failMode_ && P(0.3)) ? 0.08 : 0;
+    replies_.clear();
+    stepOut_.clear();
+    if (reopen_) {  // a wallet was created: a fresh session with the pairing key
+      reopen_ = false;
+      open_ = false;
+      hello();
+    }
     if (!m_.provisioned && !pend_.active) {
-      g_lastAction = "provision";
-      provision();
+      if (seed_ && P(0.95)) {
+        seedStep();
+      } else {
+        g_lastAction = "provision";
+        provision();
+      }
+      if (failMode_ && !p_.failed.empty()) m_.exact = false;
+      if (seed_) seedInvariants();
       return;
     }
     uint32_t a = U(100);
-    if (a < 22) { g_lastAction = "sign"; sign(); }
+    if (seed_ && P(0.03)) { g_lastAction = "wipe"; wipe(); }  // back to creating wallets
+    else if (a < 22) { g_lastAction = "sign"; sign(); }
     else if (a < 30) { g_lastAction = "time"; advance(); }
     else if (a < 42) { g_lastAction = "button"; button(); }
     else if (a < 50) { g_lastAction = "policy"; policy(); }
@@ -397,6 +423,7 @@ class Fuzzer {
     }
     if (failMode_) CHECK(!dev_->provisioned_ || m_.provisioned || pend_.active,
                          "device provisioned behind the model's back");
+    if (seed_) seedInvariants();
     if (getenv("CK_TRACE") && m_.exact) {
       for (size_t i = 0; i < ck::COOL_SLOTS; i++) {
         const auto& ds = dev_->cool_[i];
@@ -421,6 +448,12 @@ class Fuzzer {
             (unsigned long long)coolSigs_, (unsigned long long)coolReplies_,
             (unsigned long long)polChanges_, (unsigned long long)weaken_, (unsigned long long)wipes_,
             (unsigned long long)provs_, (unsigned long long)locks_, (unsigned long long)sealed_);
+    if (seed_)
+      fprintf(stderr,
+              "seed: %llu wallets generated, %llu right and %llu wrong answers, %llu created on the "
+              "device, %llu setups timed out\n",
+              (unsigned long long)gens_, (unsigned long long)rights_, (unsigned long long)wrongs_,
+              (unsigned long long)seedProvs_, (unsigned long long)expiries_);
   }
 
  private:
@@ -522,9 +555,11 @@ class Fuzzer {
       JsonDocument in;
       CHECK(!deserializeJson(in, plain) && in.is<JsonObject>(), "sealed reply not JSON: %s",
             plain.c_str());
+      stepOut_ += plain + "\n";
       onReply(in.as<JsonObject>(), true, plain);
       return;
     }
+    stepOut_ += line + "\n";
     onReply(d.as<JsonObject>(), false, line);
   }
 
@@ -532,6 +567,7 @@ class Fuzzer {
     int32_t id = r["id"] | -1;
     bool ok = r["ok"] | false;
     std::string err = r["err"] | "";
+    if (id > 0 && sealed) replies_[id] = raw;
     if (!sealed && reqs_.count(id) && err != "bad_session" && err != "need_session") {
       CHECK(false, "plaintext reply to a sealed request: %s", raw.c_str());
     }
@@ -606,24 +642,30 @@ class Fuzzer {
     }
     // Completions (after the button) and immediate oks.
     if (!r["sig"].isNull()) { onSig(id, r, q); return; }
+    if (q.kind == "seedfinish" && r["pub"].is<const char*>()) {
+      CHECK(pend_.active && pend_.id == id && pend_.kind == "seedfinish" && pressedSince_(pend_.since),
+            "wallet created without a button press");
+      CHECK(haveWords_ && finishChecked_, "wallet stored before the backup was checked");
+      uint8_t pub[65], ap[33];
+      CHECK(ck::hexDecode(r["pub"] | "", pub, 65) && memcmp(pub, expect_.pub, 65) == 0,
+            "the stored key is not the key of the words shown");
+      CHECK(ck::hexDecode(r["account"]["pub"] | "", ap, 33) && memcmp(ap, expect_.acctPub, 33) == 0,
+            "the account key is not the words' account key");
+      CHECK(std::string(r["seed"] | "") == "device", "seed origin %s", raw.c_str());
+      CHECK(!dev_->setup_.active && dev_->origin_ == 1, "setup not ended / origin not stored");
+      memcpy(walletPub_, pub, 65);
+      memcpy(m_.A, seedA_, 32);
+      memcpy(m_.Ukey, seedU_, 32);
+      seedProvs_++;
+      provisionedModel();
+      reopen_ = true;
+      return;
+    }
     if (q.kind == "provision" && r["pub"].is<const char*>()) {
       CHECK(pend_.active && pend_.id == id && pend_.kind == "provision" && pressedSince_(pend_.since),
             "provisioned without a button press");
       provs_++;
-      m_.provisioned = true;
-      m_.coolMin = 0;
-      m_.payees.clear();
-      m_.clearSlots();
-      m_.polWait = false;
-      m_.failures = 0;
-      m_.locked = false;
-      // log genesis: keccak("ck-log-v4" || wallet pub)
-      uint8_t b[9 + 65];
-      memcpy(b, "ck-log-v4", 9);
-      memcpy(b + 9, walletPub_, 65);
-      ck::keccak256(b, sizeof(b), m_.logHead);
-      m_.logN = 0;
-      pend_ = Pending();
+      provisionedModel();
       return;
     }
     if (q.kind == "wipe" && (r["wiped"] | false)) {
@@ -651,6 +693,23 @@ class Fuzzer {
       if (m == 0) m_.clearSlots();
       return;
     }
+  }
+
+  void provisionedModel() {
+    m_.provisioned = true;
+    m_.coolMin = 0;
+    m_.payees.clear();
+    m_.clearSlots();
+    m_.polWait = false;
+    m_.failures = 0;
+    m_.locked = false;
+    // log genesis: keccak("ck-log-v4" || wallet pub)
+    uint8_t b[9 + 65];
+    memcpy(b, "ck-log-v4", 9);
+    memcpy(b + 9, walletPub_, 65);
+    ck::keccak256(b, sizeof(b), m_.logHead);
+    m_.logN = 0;
+    pend_ = Pending();
   }
 
   bool pressedSince_(uint32_t since) const {
@@ -988,6 +1047,7 @@ class Fuzzer {
   }
 
   void provision() {
+    memcpy(walletPub_, gPub_, 65);  // a wallet created on the device may have replaced it
     p_.randomBytes(m_.A, 32);
     p_.randomBytes(m_.Ukey, 32);
     if (!open_) hello();
@@ -1036,6 +1096,7 @@ class Fuzzer {
 
   void reboot() {
     dev_.reset(new ck::Device(p_, cfg_));
+    dev_->setDisplay(seed_);
     dev_->begin();
     dev_->onConnect();
     drain();
@@ -1109,13 +1170,19 @@ class Fuzzer {
 
   void garbage() {
     switch (U(15)) {
-      // Wallet creation on the device: this device has no screen, so these
-      // must all be refused without changing anything.
+      // Wallet creation on the device: refused without a screen; with one
+      // (seed mode) a hostile generate only starts the setup over.
       case 12: hostileSealed("{\"cmd\":\"generate\",\"auth\":\"" + hex(randBytes(U(40))) + "\",\"entropy\":" +
                              (P(0.5) ? "7" : "\"" + hex(randBytes(U(40))) + "\"") + "}"); break;
       case 13: hostileSealed("{\"cmd\":\"confirm\",\"q\":" + std::to_string(static_cast<int>(R() % 7) - 2) +
                              ",\"pick\":" + (P(0.5) ? std::string("\"A\"") : std::to_string(R() % 5)) + "}"); break;
-      case 14: hostileSealed("{\"cmd\":\"finish\"}"); break;
+      case 14: {  // tracked: in seed mode it may really store a checked wallet
+        Req q;
+        q.kind = "seedfinish";
+        finishChecked_ = dev_->setup_.active && dev_->setup_.answered >= ck::CHECK_WORDS;
+        sendSealed("{\"cmd\":\"finish\"}", q);
+        break;
+      }
       case 0: {  // random bytes
         Bytes b = randBytes(U(300));
         std::string s(b.begin(), b.end());
@@ -1148,6 +1215,225 @@ class Fuzzer {
     }
   }
 
+  // ---- wallet created on the device (fuzz seed) ----
+  void seedStep() {
+    if (reopen_) {
+      reopen_ = false;
+      open_ = false;
+      hello();
+    }
+    // Mostly walk the setup the way a user does (read, turn pages, answer,
+    // store), with every other request mixed in. Generating is the slow part
+    // (two full derivations under the sanitizer), so a running setup is
+    // rarely replaced.
+    const auto& s = dev_->setup_;
+    if (s.active && !pend_.active && P(0.6)) {
+      if (s.answered >= ck::CHECK_WORDS) { g_lastAction = "finish"; finish(); }
+      else if (s.page < ck::BACKUP_PAGES) { g_lastAction = "page"; pagePress(); }
+      else { g_lastAction = "confirm"; confirm(); }
+    } else {
+      uint32_t a = U(100);
+      if (a < 10 && (!s.active || P(0.1))) { g_lastAction = "generate"; generate(); }
+      else if (a < 10) { g_lastAction = "page"; pagePress(); }
+      else if (a < 36) { g_lastAction = "page"; pagePress(); }
+      else if (a < 60) { g_lastAction = "confirm"; confirm(); }
+      else if (a < 70) { g_lastAction = "finish"; finish(); }
+      else if (a < 73) { g_lastAction = "cancel"; cancel(); }
+      else if (a < 76) { g_lastAction = "disconnect"; disconnect(); }
+      else if (a < 78) { g_lastAction = "reboot"; reboot(); }
+      else if (a < 80) { g_lastAction = "hello"; hello(); }
+      else if (a < 87) { g_lastAction = "time"; seedTime(); }
+      else if (a < 91) { g_lastAction = "info"; info(); }
+      else { g_lastAction = "garbage"; garbage(); }
+    }
+    if (reopen_) {  // a fresh session with the pairing key, as the app does
+      reopen_ = false;
+      open_ = false;
+      hello();
+    }
+  }
+
+  std::string replyTo(int32_t id) const {
+    auto it = replies_.find(id);
+    return it == replies_.end() ? std::string() : it->second;
+  }
+
+  void generate() {
+    if (!open_) hello();
+    p_.randomBytes(seedA_, 32);
+    p_.randomBytes(seedU_, 32);
+    std::string ent = P(0.3) ? "" : ",\"entropy\":\"" + hex(randBytes(32)) + "\"";
+    Req q;
+    q.kind = "generate";
+    int32_t id = sendSealed("{\"cmd\":\"generate\",\"auth\":\"" + hex(seedA_, 32) + "\",\"unwrap\":\"" +
+                                hex(seedU_, 32) + "\",\"phone\":\"" + hex(pairPub_, 65) +
+                                "\",\"share\":\"hardware\"" + ent + "}",
+                            q);
+    std::string raw = replyTo(id);
+    if (raw.empty()) return;
+    JsonDocument d;
+    deserializeJson(d, raw);
+    if (!(d["ok"] | false)) {
+      CHECK(!dev_->setup_.active, "a refused generate left a setup running: %s", raw.c_str());
+      return;
+    }
+    gens_++;
+    const auto& s = dev_->setup_;
+    CHECK(s.active && ck::bip39Valid(s.words) && (d["words"] | 0) == 12,
+          "generate ok without a valid phrase");
+    CHECK(s.pos[0] < s.pos[1] && s.pos[1] < ck::MNEMONIC_WORDS, "quiz positions %u %u", s.pos[0], s.pos[1]);
+    CHECK(memcmp(s.auth, seedA_, 32) == 0 && memcmp(s.unwrap, seedU_, 32) == 0, "setup keys");
+    memcpy(words_, s.words, sizeof(words_));
+    haveWords_ = true;
+    uint8_t seed[ck::SEED_LEN];
+    ck::bip39Seed(words_, seed);
+    CHECK(ck::deriveEthAccount(p_, seed, expect_), "derive");
+    CHECK(memcmp(expect_.pub, s.account.pub, 65) == 0 && memcmp(expect_.priv, s.account.priv, 32) == 0,
+          "the setup's key is not the key of its words");
+    checkQuestion();
+  }
+
+  void checkQuestion() {
+    const auto& s = dev_->setup_;
+    if (!s.active || s.answered >= ck::CHECK_WORDS) return;
+    const uint16_t right = s.words[s.pos[s.answered]];
+    int hits = 0;
+    for (uint8_t i = 0; i < ck::CHECK_CHOICES; i++) {
+      hits += s.choices[i] == right;
+      CHECK(s.choices[i] < 2048, "candidate out of range");
+      for (uint8_t j = 0; j < i; j++) CHECK(s.choices[i] != s.choices[j], "repeated candidate");
+    }
+    CHECK(hits == 1 && s.answer < ck::CHECK_CHOICES && s.choices[s.answer] == right,
+          "the quiz does not offer the asked word exactly once");
+  }
+
+  void pagePress() {
+    const bool act = dev_->setup_.active && !pend_.active;
+    const uint8_t pre = dev_->setup_.page;
+    press();
+    release();
+    if (act && dev_->setup_.active) {
+      const uint8_t post = dev_->setup_.page;
+      CHECK(post == pre || post == (pre + 1) % (ck::BACKUP_PAGES + 1), "page %u -> %u", pre, post);
+    }
+  }
+
+  void confirm() {
+    if (!open_) hello();
+    const ck::Device::Setup pre = dev_->setup_;
+    int q = pre.answered + 1;
+    if (P(0.15)) q = static_cast<int>(U(5)) - 1;
+    int pick = P(0.6) ? pre.answer : static_cast<int>(U(4));
+    if (P(0.04)) pick = -1;
+    Req rq;
+    rq.kind = "confirm";
+    int32_t id = sendSealed("{\"cmd\":\"confirm\",\"q\":" + std::to_string(q) + ",\"pick\":" +
+                                std::to_string(pick) + "}",
+                            rq);
+    std::string raw = replyTo(id);
+    if (raw.empty()) return;
+    JsonDocument d;
+    deserializeJson(d, raw);
+    const bool ok = d["ok"] | false;
+    const std::string err = d["err"] | "";
+    const auto& s = dev_->setup_;
+    if (!pre.active) {
+      CHECK(err == "no_setup", "confirm without a setup: %s", raw.c_str());
+    } else if (pre.answered >= ck::CHECK_WORDS) {
+      CHECK(ok && (d["done"] | false), "confirm after the check: %s", raw.c_str());
+    } else if (ok) {
+      CHECK(q == pre.answered + 1 && pre.page == ck::BACKUP_PAGES && pick == pre.answer,
+            "answer accepted: q=%d (asking %u) page=%u pick=%d (right %u)", q, pre.answered + 1,
+            pre.page, pick, pre.answer);
+      CHECK(s.answered == pre.answered + 1, "a right answer was not counted");
+      rights_++;
+      checkQuestion();
+    } else if (err == "wrong_word") {
+      CHECK(q == pre.answered + 1 && pre.page == ck::BACKUP_PAGES && pick >= 0 &&
+                pick < ck::CHECK_CHOICES && pick != pre.answer,
+            "wrong_word for q=%d pick=%d (right %u)", q, pick, pre.answer);
+      CHECK(s.active && s.page == 0 && s.answered == pre.answered, "a wrong answer did not go back to the words");
+      wrongs_++;
+      checkQuestion();
+    } else {
+      CHECK(err == "stale" || err == "not_shown" || err == "bad_param", "confirm refused: %s", raw.c_str());
+      CHECK(s.answered == pre.answered && s.page == pre.page && s.answer == pre.answer,
+            "a refused answer changed the quiz");
+    }
+  }
+
+  void finish() {
+    if (!open_) hello();
+    const bool act = dev_->setup_.active;
+    finishChecked_ = act && dev_->setup_.answered >= ck::CHECK_WORDS;
+    Req q;
+    q.kind = "seedfinish";
+    int32_t id = sendSealed("{\"cmd\":\"finish\"}", q);
+    std::string raw = replyTo(id);
+    if (raw.empty()) return;
+    JsonDocument d;
+    deserializeJson(d, raw);
+    const std::string err = d["err"] | "";
+    if (!act) CHECK(err == "no_setup" || err == "busy", "finish without a setup: %s", raw.c_str());
+    else if (!finishChecked_) CHECK(err == "not_checked" || err == "busy", "finish before the check: %s", raw.c_str());
+    if (pend_.active && pend_.kind == "seedfinish" && P(0.85)) {
+      press();
+      release();
+    }
+  }
+
+  void seedTime() {
+    const bool act = dev_->setup_.active;
+    advanceBy(P(0.6) ? U(3000) : U(SETUP_TIMEOUT * 2));
+    tickDev();  // a button timeout on the last tick frees the setup to expire
+    if (act && !dev_->setup_.active) expiries_++;
+    const auto& s = dev_->setup_;
+    CHECK(!s.active || dev_->pending_ != ck::Device::Pending::None ||
+              static_cast<uint32_t>(p_.clock - s.touched) <= SETUP_TIMEOUT + 7000,
+          "a setup outlived its timeout");
+  }
+
+  // Never the words, never the key: not in a reply, not sealed, not plain.
+  void checkNoWords(const std::string& text) {
+    if (!haveWords_) return;
+    char a[9], b[9];
+    for (size_t i = 0; i + 1 < ck::MNEMONIC_WORDS; i++) {
+      ck::bip39Word(words_[i], a);
+      ck::bip39Word(words_[i + 1], b);
+      CHECK(text.find(std::string(a) + " " + b) == std::string::npos, "recovery words in the output: %.200s",
+            text.c_str());
+    }
+    CHECK(text.find(hex(expect_.priv, 32)) == std::string::npos, "the private key in the output");
+  }
+
+  void seedInvariants() {
+    // Everything the device sent this step, re-read now that the harness
+    // knows the newest words (a leak in generate's own reply counts too).
+    checkNoWords(stepOut_);
+    const auto& s = dev_->setup_;
+    if (!s.active) {
+      bool clean = s.page == 0 && s.answered == 0 && s.answer == 0 && s.share == 0;
+      for (uint16_t w : s.words) clean = clean && w == 0;
+      for (uint16_t w : s.choices) clean = clean && w == 0;
+      for (uint8_t x : s.auth) clean = clean && x == 0;
+      for (uint8_t x : s.unwrap) clean = clean && x == 0;
+      for (uint8_t x : s.account.priv) clean = clean && x == 0;
+      for (uint8_t x : s.account.acctChain) clean = clean && x == 0;
+      CHECK(clean, "an ended setup left its data in RAM");
+      return;
+    }
+    CHECK(!dev_->provisioned_, "a setup is running on a device that has a wallet");
+    CHECK(s.page <= ck::BACKUP_PAGES && s.answered <= ck::CHECK_WORDS, "setup state out of range");
+  }
+
+  bool seed_ = false, haveWords_ = false, finishChecked_ = false, reopen_ = false;
+  uint16_t words_[ck::MNEMONIC_WORDS] = {0};
+  uint8_t seedA_[32] = {0}, seedU_[32] = {0}, gPub_[65] = {0};
+  ck::EthAccount expect_ = {};
+  std::map<int32_t, std::string> replies_;
+  std::string stepOut_;  // every line from the device this step (sealed ones decrypted)
+  uint64_t gens_ = 0, rights_ = 0, wrongs_ = 0, seedProvs_ = 0, expiries_ = 0;
+
   FuzzPlatform p_;
   ck::Config cfg_;
   std::unique_ptr<ck::Device> dev_;
@@ -1175,7 +1461,7 @@ class Fuzzer {
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    fprintf(stderr, "usage: fuzz rlp SEED N OUT | fuzz proto SEED STEPS [fail]\n");
+    fprintf(stderr, "usage: fuzz rlp SEED N OUT | fuzz proto|seed SEED STEPS [fail]\n");
     return 2;
   }
   g_seed = strtoull(argv[2], nullptr, 10);
@@ -1183,7 +1469,7 @@ int main(int argc, char** argv) {
   uint64_t n = strtoull(argv[3], nullptr, 10);
   if (strcmp(argv[1], "rlp") == 0) return argc > 4 ? runRlp(n, argv[4]) : 2;
   bool fail = argc > 4 && strcmp(argv[4], "fail") == 0;
-  Fuzzer f(fail);
+  Fuzzer f(fail, strcmp(argv[1], "seed") == 0);
   for (uint64_t i = 0; i < n; i++) f.step();
   f.report();
   fprintf(stderr, "%s\n", g_failures ? "FAILED" : "OK");

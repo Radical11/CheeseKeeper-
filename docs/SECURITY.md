@@ -230,13 +230,24 @@ who can sign:
   independent model after every step (see firmware/README.md, Fuzzing); it
   found that a request waiting for the button outlived a broken session and
   was then answered in clear (fixed in 4.0.1). Seven planted bugs in the
-  protections are each caught.
+  protections are each caught. A second mode (`fuzz seed`) gives the device
+  a screen and mixes wallet creation into the same runs: no word of the
+  phrase and not the key may appear in any reply, sealed or not; only the
+  right letter counts, and only while the quiz is on the screen; the stored
+  key must be the key of the words shown; nothing is stored before the check
+  and the press; an ended setup leaves nothing in RAM. Two planted bugs (an
+  answer accepted while the words were showing, the phrase added to a reply)
+  are caught.
 - Wallet creation on the device (`test/device_seed_test.dart`): the
   firmware's BIP-39, PBKDF2-SHA512 and BIP-32 code gives the same phrase,
   seed, key and account key as the app's for 21 phrases; the whole flow
   (words read off the screen, quiz by letter, finish, sign) runs on both
-  implementations, with wrong answers, out-of-order requests, reconnects and
-  timeouts. On the ESP32 it takes 2.2 s and derives the known BIP-39 test key.
+  implementations, with wrong answers, out-of-order requests, reconnects,
+  timeouts and a link lost just after the device stores the wallet (the phone
+  saves its record first, so it can still open the wallet). On the ESP32 it
+  takes 2.2 s and derives the known BIP-39 test key. Every boot checks the
+  hashes against full published digests and derives a BIP-32 test vector
+  (master key and a hardened child).
 - The RLP parser is fuzzed separately, and the app's decoder must agree with
   it on every fuzzed transaction (`test/tx_differential_test.dart`).
 - The MetaMask path is checked against MetaMask's own keyring code

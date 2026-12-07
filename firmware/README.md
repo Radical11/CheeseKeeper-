@@ -256,8 +256,10 @@ to `DIR/tft/`; `python host/tft_to_png.py DIR/tft sheet.png` makes a sheet.
   (letters) and a BOOT press store the wallet; a dropped link, a new session,
   `cancel` or 10 minutes idle forget it (it is in RAM only).
 - At boot the device checks HMAC-SHA256 (RFC 4231), keccak-256, SHA-256,
-  SHA-512, RIPEMD-160, HMAC-SHA512 and the BIP-39 checksum, the hardware
-  RNG, AES-GCM and ECDH; on failure it never advertises.
+  SHA-512 (one and two blocks), RIPEMD-160, HMAC-SHA512 and PBKDF2-SHA512
+  against full published digests, BIP-32 test vector 1 (master key and the
+  hardened child m/0'), the BIP-39 checksum, the hardware RNG, AES-GCM and
+  ECDH; on failure it never advertises.
 - Hardening for real funds (flash encryption, secure boot):
   see [../docs/SECURITY.md](../docs/SECURITY.md).
 
@@ -301,7 +303,7 @@ python firmware\host\screens_to_png.py screens docs\screens.png
 ### Fuzzing
 
 `host/fuzz.ps1` builds the core with AddressSanitizer into
-`host/build/fuzz/fuzz.exe` (`host/fuzz.cpp`) and runs two fuzzers:
+`host/build/fuzz/fuzz.exe` (`host/fuzz.cpp`) and runs three fuzzers:
 
 - **protocol:** a phone that opens real encrypted sessions and sends random
   valid and hostile requests (wrong and replayed proofs, mutated
@@ -313,6 +315,17 @@ python firmware\host\screens_to_png.py screens docs\screens.png
   a full hold, a new payee only after its cooling-off, a weaker rule only
   after the wait, payee verdicts, the log hash chain, the lockout, and no
   answer to a sealed request ever sent in clear;
+- **wallet creation** (`fuzz seed`, a tenth of the steps): the same with a
+  screen, so the device also creates wallets itself, mostly walked through
+  the way a user does (pages, quiz, finish) with every other request mixed
+  in. It checks that no two consecutive words of the phrase and not the key
+  appear in any output, that an answer counts only if it is the right letter
+  for the current question while the quiz is on the screen, that a wrong one
+  goes back to word 1, that the stored key and account key are those of the
+  words shown, that nothing is stored before the check and a press, that a
+  setup never outlives its timeout and that an ended setup leaves nothing in
+  RAM. The created wallets then sign, change rules and get wiped like any
+  other;
 - **transactions:** mutated and generated transactions through the RLP
   parser; `flutter test test/tx_differential_test.dart` then checks that
   the app decodes every one exactly like the device.
@@ -324,4 +337,5 @@ powershell -ExecutionPolicy Bypass -File firmware\host\fuzz.ps1 -Steps 30000 -Se
 A failed check prints the seed and step to replay. Planted bugs (a short
 press signing a lookalike, half the cooling-off, weakening without the wait,
 a wrong log counter, a 19-byte payee match, a request outliving its session,
-a reusable challenge) are each caught within seconds.
+a reusable challenge, an answer accepted while the words are showing, the
+phrase added to a reply) are each caught within seconds.
