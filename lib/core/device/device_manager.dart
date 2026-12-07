@@ -96,6 +96,9 @@ class DeviceManager extends ChangeNotifier {
     final sim = SimulatedDevice(
       load: () async => prefs.getString(_simStateKey),
       save: (s) => prefs.setString(_simStateKey, s),
+      // The setup screen shows the simulator's "screen", so it can create
+      // the wallet the way a real device with a display does.
+      seedGen: true,
     );
     await sim.connect();
     return sim;

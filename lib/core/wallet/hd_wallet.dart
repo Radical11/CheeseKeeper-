@@ -46,6 +46,12 @@ class HdWallet {
 
   static String addressOf(Uint8List privateKey) => EthPrivateKey(privateKey).address.hexEip55;
 
+  /// The address of an uncompressed (0x04 || x || y) public key.
+  static String addressOfPublic(Uint8List publicKey) {
+    if (publicKey.length != 65 || publicKey[0] != 0x04) throw ArgumentError('not an uncompressed key');
+    return EthereumAddress.fromPublicKey(publicKey.sublist(1)).hexEip55;
+  }
+
   /// The public account key m/44'/60'/0' (what MetaMask needs to list this
   /// wallet's addresses). Holds no secret.
   static AccountKey accountKeyFromMnemonic(String mnemonic) {

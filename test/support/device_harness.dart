@@ -22,6 +22,8 @@ class DeviceOptions {
     this.screenDir,
     this.holdMs = 600,
     this.coolUnitMs = 60000,
+    this.display = false,
+    this.setupTimeoutMs = 600000,
   });
   final bool autoButton;
   final int buttonTimeoutMs;
@@ -40,6 +42,12 @@ class DeviceOptions {
 
   /// One cooling-off "minute" in milliseconds (tests make it short).
   final int coolUnitMs;
+
+  /// A screen is fitted (no recording): the device can create the wallet.
+  final bool display;
+
+  /// An unfinished on-device wallet is dropped after this long.
+  final int setupTimeoutMs;
 }
 
 abstract class DeviceHarness {
@@ -52,6 +60,9 @@ abstract class DeviceHarness {
   Future<void> buttonUp();
   Future<void> holdButtonForReset();
   Future<void> reboot();
+
+  /// The text lines the device's screen shows now (as a person reads it).
+  Future<List<String>> screen();
   Future<void> close();
 
   /// The pairing key of the phone this device was provisioned with (set by
@@ -115,10 +126,17 @@ class ProcessTransport implements CkTransport {
   @override
   String get name => 'Firmware core (PC)';
 
+  // One write at a time (stdin refuses a write while a flush is pending).
+  Future<void> _sending = Future.value();
+
   @override
-  Future<void> sendLine(String line) async {
-    _process.stdin.writeln(line);
-    await _process.stdin.flush();
+  Future<void> sendLine(String line) {
+    final f = _sending.then((_) async {
+      _process.stdin.writeln(line);
+      await _process.stdin.flush();
+    });
+    _sending = f.catchError((_) {});
+    return f;
   }
 
   Future<void> control(String cmd) => sendLine(cmd);
@@ -150,6 +168,8 @@ class FirmwareSimHarness extends DeviceHarness {
       if (o.screenDir != null) ...['--screen-dir', o.screenDir!],
       '--hold-ms', '${o.holdMs}',
       '--cool-unit', '${o.coolUnitMs}',
+      if (o.display) '--display',
+      '--setup-timeout', '${o.setupTimeoutMs}',
     ]);
     final h = FirmwareSimHarness._(t, CkClient(t));
     await h.client.hello();
@@ -171,6 +191,15 @@ class FirmwareSimHarness extends DeviceHarness {
   Future<void> holdButtonForReset() async {
     await _t.control('!hold');
     await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+
+  @override
+  Future<List<String>> screen() async {
+    // ck_sim answers in clear text; the client ignores it inside a session.
+    final line = _t.lines.firstWhere((l) => l.startsWith('{"screen":'));
+    await _t.control('!screen');
+    final j = jsonDecode(await line.timeout(const Duration(seconds: 5))) as Map<String, dynamic>;
+    return [for (final l in j['screen'] as List) l as String];
   }
 
   @override
@@ -217,7 +246,14 @@ class DartSimHarness extends DeviceHarness {
         fastLockout: _options.fastLockout,
         holdTime: Duration(milliseconds: _options.holdMs),
         coolUnit: Duration(milliseconds: _options.coolUnitMs),
+        display: _options.display,
+        setupTimeout: Duration(milliseconds: _options.setupTimeoutMs),
       );
+
+  SimulatedDevice get device => _device;
+
+  @override
+  Future<List<String>> screen() async => _device.screenLines;
 
   @override
   CkClient get client => _client;

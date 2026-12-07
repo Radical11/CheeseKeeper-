@@ -22,6 +22,7 @@ const char* const KEY_PAYEES = "payees";  // payee list, AES-GCM (see payeeKey)
 const char* const KEY_LOG = "log";        // signing log: count (LE32) || head (32)
 const char* const KEY_POLICY = "policy";  // cooling-off minutes (LE32)
 const char* const KEY_SHARE = "share";    // 1 byte: phone key share in use (informational)
+const char* const KEY_ORIGIN = "origin";  // 1 byte: 1 = seed created on this device
 
 // Domain-separation labels. Must match lib/core/crypto/ck_crypto.dart.
 const char* const LABEL_VERIFY = "ck-verify-v3";
@@ -36,6 +37,7 @@ const char* const LABEL_MSG_AAD = "ck-msg-v3";
 const char* const LABEL_POLICY = "ck-policy-v4";
 const char* const LABEL_PAYEES = "ck-payees-v4";
 const char* const LABEL_LOG = "ck-log-v4";
+const char* const LABEL_SEED = "ck-seed-v4";
 const uint8_t DIR_PD[4] = {'c', 'k', 'p', 'd'};  // phone -> device nonce prefix
 const uint8_t DIR_DP[4] = {'c', 'k', 'd', 'p'};  // device -> phone nonce prefix
 
@@ -80,6 +82,14 @@ const char* payeeName(Payee p) {
 
 const char* shareName(uint8_t s) {
   return s == 2 ? "hardware" : s == 1 ? "software" : "none";
+}
+
+// The phone share kind as stored: 0 none, 1 software, 2 hardware; -1 unknown.
+int parseShare(const char* share) {
+  if (share[0] == 0 || strcmp(share, "none") == 0) return 0;
+  if (strcmp(share, "software") == 0) return 1;
+  if (strcmp(share, "hardware") == 0) return 2;
+  return -1;
 }
 
 int hexNibble(char c) {
@@ -273,7 +283,8 @@ bool selfTest(Platform& p) {
   secureZero(z1, sizeof(z1));
   secureZero(z2, sizeof(z2));
   secureZero(r1, sizeof(r1));
-  return ok;
+  // Hashes and phrase checksum used to create a wallet on the device.
+  return ok && hdSelfTest();
 }
 
 // ----------------------------------------------------------------- device --
@@ -319,6 +330,8 @@ bool Device::begin() {
     if (coolMinutes_ > COOL_MAX_MIN) coolMinutes_ = COOL_MAX_MIN;
     uint8_t s = 0;
     share_ = p_.storeLoad(KEY_SHARE, &s, 1) && s <= 2 ? s : 0;
+    uint8_t o = 0;
+    origin_ = p_.storeLoad(KEY_ORIGIN, &o, 1) && o == 1 ? 1 : 0;
     if (p_.storeLoad(KEY_LOG, b, sizeof(b))) {
       logCount_ = getU32le(b);
       memcpy(logHead_, b + 4, 32);
@@ -382,6 +395,20 @@ Status Device::status() const {
       st.policyTo = pendingMinutes_;
     }
   }
+  if (pending_ == Pending::None && setup_.active) {
+    if (setup_.page < BACKUP_PAGES) {
+      st.prompt = Prompt::Backup;
+      st.words = setup_.words;
+      st.backupPage = setup_.page;
+    } else {
+      st.prompt = Prompt::Check;
+      st.checkNum = static_cast<uint8_t>(setup_.answered + 1);
+      if (setup_.answered < CHECK_WORDS) {
+        st.checkPos = static_cast<uint8_t>(setup_.pos[setup_.answered] + 1);
+        st.choices = setup_.choices;
+      }
+    }
+  }
   st.notice = notice_;
   st.noticeAgeMs = now - noticeAt_;
   st.coolMinutes = coolMinutes_;
@@ -418,6 +445,7 @@ LedMode Device::ledMode() const {
 
 void Device::onConnect() {
   connected_ = true;
+  endSetup();
   closeSession();
   clearChallenge();
   if (pending_ != Pending::None) note("cancelled");
@@ -426,6 +454,7 @@ void Device::onConnect() {
 
 void Device::onDisconnect() {
   connected_ = false;
+  endSetup();
   closeSession();
   clearChallenge();
   if (pending_ != Pending::None) note("cancelled");
@@ -453,6 +482,13 @@ void Device::tick() {
     replySealed_ = true;  // pending requests always came in sealed
     sendError(id, "button_timeout");
   }
+  // A phrase nobody looked at for a long while is dropped (nothing was
+  // stored yet: the user starts again with new words).
+  if (setup_.active && pending_ == Pending::None &&
+      timeReached(now, setup_.touched + cfg_.setupTimeoutMs)) {
+    endSetup();
+    note("setup_expired");
+  }
   // Cooling-off requests not followed up within the window lapse.
   for (CoolSlot& s : cool_) {
     if (s.used && timeReached(now, s.since + coolDelayMs() + coolWindowMs())) s.used = false;
@@ -463,7 +499,21 @@ void Device::tick() {
 }
 
 void Device::onButtonPress() {
-  if (pending_ == Pending::None) return;
+  if (pending_ == Pending::None) {
+    // Creating a wallet: BOOT turns the pages of the phrase; after the last
+    // one comes the quiz, and from the quiz BOOT goes back to the words.
+    if (setup_.active && setup_.answered < CHECK_WORDS) {
+      const uint32_t now = p_.nowMs();
+      // After a wrong answer the first press only dismisses "WRONG" and shows
+      // words 1-3 (which the message was covering).
+      const bool wrongShown = notice_ != nullptr && strcmp(notice_, "wrong_word") == 0 &&
+                              now - noticeAt_ < WRONG_NOTICE_MS;
+      if (!wrongShown) setup_.page = static_cast<uint8_t>((setup_.page + 1) % (BACKUP_PAGES + 1));
+      setup_.touched = now;
+      notice_ = nullptr;
+    }
+    return;
+  }
   // A payment to an address that imitates a known payee is signed only if
   // the user holds the button down (tick() completes it): a reflex press
   // does nothing.
@@ -481,6 +531,7 @@ void Device::onButtonPress() {
 void Device::onButtonRelease() { buttonDown_ = false; }
 
 bool Device::factoryReset() {
+  endSetup();
   clearPending();
   clearChallenge();
   bool ok = p_.storeErase();
@@ -498,6 +549,7 @@ bool Device::factoryReset() {
   logCount_ = 0;
   secureZero(logHead_, sizeof(logHead_));
   share_ = 0;
+  origin_ = 0;
   forgetPayees();
   // A reset device is a new device: phones paired with the old identity
   // will refuse to talk to it until they are paired again.
@@ -524,6 +576,7 @@ void Device::clearPending() {
   secureZero(pendingLike_, sizeof(pendingLike_));
   pendingMinutes_ = 0;
   pendingShare_ = 0;
+  pendingFromSetup_ = false;
   buttonDown_ = false;
   forgetPayees();
 }
@@ -532,6 +585,7 @@ void Device::clearPending() {
 // asked for: a pending request is never completed (or answered in clear)
 // outside the session it came from.
 void Device::dropSession() {
+  endSetup();
   closeSession();
   clearChallenge();
   if (pending_ != Pending::None) note("cancelled");
@@ -621,6 +675,15 @@ void Device::dispatch(const char* line, size_t len, bool sealed) {
   if (strcmp(cmd, "cancel") == 0) return cmdCancel(id);
   if (pending_ != Pending::None) return sendError(id, "busy");
 
+  if (strcmp(cmd, "generate") == 0) {
+    return cmdGenerate(id, doc["auth"] | "", doc["unwrap"] | "", doc["phone"] | "",
+                       doc["share"] | "", doc["entropy"] | "");
+  }
+  if (strcmp(cmd, "confirm") == 0) {
+    return cmdConfirm(id, doc["q"].is<int32_t>() ? doc["q"].as<int32_t>() : -1,
+                      doc["pick"].is<int32_t>() ? doc["pick"].as<int32_t>() : -1);
+  }
+  if (strcmp(cmd, "finish") == 0) return cmdFinish(id);
   if (strcmp(cmd, "provision") == 0) {
     return cmdProvision(id, doc["auth"] | "", doc["unwrap"] | "", doc["key"] | "",
                         doc["pub"] | "", doc["phone"] | "", doc["share"] | "");
@@ -644,6 +707,7 @@ void Device::cmdHello(int32_t id, const char* epkHex) {
   if (!hexDecode(epkHex, peer, PUB_LEN) || peer[0] != 0x04) return sendError(id, "bad_param");
 
   // A new session replaces the old one and anything it had in flight.
+  endSetup();
   closeSession();
   clearChallenge();
   if (pending_ != Pending::None) note("cancelled");
@@ -694,6 +758,7 @@ void Device::cmdHello(int32_t id, const char* epkHex) {
   doc["provisioned"] = provisioned_;
   doc["paired"] = paired;
   doc["display"] = display_;
+  doc["seedgen"] = display_;  // can create the wallet itself (needs a screen)
   doc["epk"] = epk;
   doc["idk"] = idk;
   doc["conf"] = confHex;
@@ -726,11 +791,18 @@ void Device::cmdInfo(int32_t id) {
   doc["pending"] = pending_ != Pending::None;
   doc["session"] = session_;
   doc["display"] = display_;
+  doc["seedgen"] = display_;
+  if (session_ && replySealed_ && setup_.active) {
+    doc["setup"] = setup_.page < BACKUP_PAGES ? "words"
+                   : setup_.answered < CHECK_WORDS ? "check"
+                                                   : "checked";
+  }
   // The rest only to the paired phone, inside the session (a plaintext info
   // is visible to anyone in radio range).
   if (session_ && replySealed_ && provisioned_) {
     doc["coolMin"] = coolMinutes_;
     doc["share"] = shareName(share_);
+    doc["seed"] = origin_ ? "device" : "phone";
     char head[65];
     hexEncode(logHead_, sizeof(logHead_), head);
     JsonObject log = doc["log"].to<JsonObject>();
@@ -762,6 +834,7 @@ void Device::cmdProvision(int32_t id, const char* authHex, const char* unwrapHex
                           const char* keyHex, const char* pubHex, const char* phoneHex,
                           const char* share) {
   if (provisioned_) return sendError(id, "already_provisioned");
+  if (setup_.active) return sendError(id, "busy");
   uint8_t probe[KEY_LEN];
   // The phone's pairing key must be a valid P-256 point (ECDH rejects others).
   bool ok = hexDecode(authHex, pendingAuth_, KEY_LEN) &&
@@ -778,16 +851,173 @@ void Device::cmdProvision(int32_t id, const char* authHex, const char* unwrapHex
   // Whether the app mixes a phone-held secret into the password keys. The
   // device cannot check it; it reports it back so another phone knows it
   // cannot unlock this wallet with the password alone.
-  if (share[0] == 0 || strcmp(share, "none") == 0) {
-    pendingShare_ = 0;
-  } else if (strcmp(share, "software") == 0) {
-    pendingShare_ = 1;
-  } else if (strcmp(share, "hardware") == 0) {
-    pendingShare_ = 2;
-  } else {
+  const int kind = parseShare(share);
+  if (kind < 0) {
     clearPending();
     return sendError(id, "bad_param");
   }
+  pendingShare_ = static_cast<uint8_t>(kind);
+  startPending(Pending::Provision, id);
+}
+
+// ------------------------------------------------- wallet made on the device --
+//
+// generate -> the phrase on the screen, BOOT turns the pages -> quiz: the
+// screen shows "word #n?" with three candidates A/B/C and the phone sends
+// back only the letter (confirm) -> finish -> the usual pairing prompt and
+// BOOT press -> stored like a provisioned key. The phrase never leaves the
+// device: not over Bluetooth, not on the serial console.
+
+uint32_t Device::randomBelow(uint32_t n) {
+  const uint32_t limit = 0xffffffffu - (0xffffffffu % n);  // no modulo bias
+  uint32_t r;
+  do {
+    uint8_t b[4];
+    p_.randomBytes(b, sizeof(b));
+    r = getU32le(b);
+  } while (r >= limit);
+  return r % n;
+}
+
+void Device::endSetup() { secureZero(&setup_, sizeof(setup_)); }
+
+// Three candidates for the current question, the right one at a random place.
+void Device::newQuestion() {
+  const uint16_t right = setup_.words[setup_.pos[setup_.answered]];
+  setup_.answer = static_cast<uint8_t>(randomBelow(CHECK_CHOICES));
+  for (uint8_t i = 0; i < CHECK_CHOICES; i++) {
+    if (i == setup_.answer) {
+      setup_.choices[i] = right;
+      continue;
+    }
+    uint16_t w;
+    bool taken;
+    do {
+      w = static_cast<uint16_t>(randomBelow(2048));
+      taken = w == right;
+      for (uint8_t j = 0; j < i; j++) taken = taken || setup_.choices[j] == w;
+    } while (taken);
+    setup_.choices[i] = w;
+  }
+}
+
+void Device::cmdGenerate(int32_t id, const char* authHex, const char* unwrapHex,
+                         const char* phoneHex, const char* share, const char* entropyHex) {
+  if (provisioned_) return sendError(id, "already_provisioned");
+  // The words can only be shown on the device's own screen.
+  if (!display_) return sendError(id, "no_display");
+  endSetup();  // a new request starts over with new words
+  Setup& s = setup_;
+  uint8_t probe[KEY_LEN], extra[32];
+  size_t extraLen = 0;
+  const int kind = parseShare(share);
+  bool ok = kind >= 0 && hexDecode(authHex, s.auth, KEY_LEN) &&
+            hexDecode(unwrapHex, s.unwrap, KEY_LEN) && hexDecode(phoneHex, s.phone, PUB_LEN) &&
+            s.phone[0] == 0x04 && p_.p256Ecdh(idPriv_, idPub_, s.phone, probe);
+  if (ok && entropyHex[0]) {
+    ok = strlen(entropyHex) == 64 && hexDecode(entropyHex, extra, sizeof(extra));
+    extraLen = sizeof(extra);
+  }
+  secureZero(probe, sizeof(probe));
+  if (!ok) {
+    secureZero(extra, sizeof(extra));
+    endSetup();
+    return sendError(id, "bad_param");
+  }
+  s.share = static_cast<uint8_t>(kind);
+
+  // 128 bits from the device's hardware generator. The phone may add its own
+  // randomness: mixed in with HMAC keyed by the device's draw, it cannot make
+  // the result predictable, and it helps if the device's generator is weak.
+  uint8_t dev[32], mixed[32], seed[SEED_LEN];
+  p_.randomBytes(dev, sizeof(dev));
+  ok = labelMac(p_, dev, sizeof(dev), LABEL_SEED, extra, extraLen, nullptr, 0, mixed);
+  if (ok) {
+    bip39FromEntropy(mixed, s.words);
+    bip39Seed(s.words, seed);
+    ok = deriveEthAccount(p_, seed, s.account);
+  }
+  secureZero(dev, sizeof(dev));
+  secureZero(mixed, sizeof(mixed));
+  secureZero(seed, sizeof(seed));
+  secureZero(extra, sizeof(extra));
+  if (!ok) {
+    endSetup();
+    return sendError(id, "crypto_error");
+  }
+  s.pos[0] = static_cast<uint8_t>(randomBelow(MNEMONIC_WORDS));
+  do {
+    s.pos[1] = static_cast<uint8_t>(randomBelow(MNEMONIC_WORDS));
+  } while (s.pos[1] == s.pos[0]);
+  if (s.pos[1] < s.pos[0]) {
+    uint8_t t = s.pos[0];
+    s.pos[0] = s.pos[1];
+    s.pos[1] = t;
+  }
+  s.active = true;
+  s.page = 0;
+  s.answered = 0;
+  s.touched = p_.nowMs();
+  newQuestion();
+  notice_ = nullptr;
+
+  JsonDocument doc;
+  if (id >= 0) doc["id"] = id;
+  doc["ok"] = true;
+  doc["words"] = MNEMONIC_WORDS;
+  doc["pages"] = BACKUP_PAGES;
+  doc["checks"] = CHECK_WORDS;
+  doc["choices"] = CHECK_CHOICES;
+  char out[160];
+  serializeJson(doc, out, sizeof(out));
+  emit(out);
+}
+
+// The user picked candidate `pick` (0 = A) for quiz question `question`.
+void Device::cmdConfirm(int32_t id, int32_t question, int32_t pick) {
+  if (!setup_.active) return sendError(id, "no_setup");
+  JsonDocument doc;
+  if (id >= 0) doc["id"] = id;
+  doc["ok"] = true;
+  char out[96];
+  if (setup_.answered >= CHECK_WORDS) {
+    doc["done"] = true;
+    serializeJson(doc, out, sizeof(out));
+    return emit(out);
+  }
+  if (question != setup_.answered + 1) return sendError(id, "stale");
+  // The letters mean something only while the device shows them.
+  if (setup_.page != BACKUP_PAGES) return sendError(id, "not_shown");
+  if (pick < 0 || pick >= CHECK_CHOICES) return sendError(id, "bad_param");
+  setup_.touched = p_.nowMs();
+  if (static_cast<uint8_t>(pick) != setup_.answer) {
+    // Back to the words, and the same question later with new candidates.
+    setup_.page = 0;
+    newQuestion();
+    note("wrong_word");
+    return sendError(id, "wrong_word");
+  }
+  setup_.answered++;
+  const bool done = setup_.answered >= CHECK_WORDS;
+  if (!done) newQuestion();
+  doc["done"] = done;
+  if (!done) doc["next"] = setup_.answered + 1;
+  serializeJson(doc, out, sizeof(out));
+  emit(out);
+}
+
+// Backup checked: store the wallet after the usual pairing prompt.
+void Device::cmdFinish(int32_t id) {
+  if (!setup_.active) return sendError(id, "no_setup");
+  if (setup_.answered < CHECK_WORDS) return sendError(id, "not_checked");
+  memcpy(pendingAuth_, setup_.auth, KEY_LEN);
+  memcpy(pendingUnwrap_, setup_.unwrap, KEY_LEN);
+  memcpy(pendingKey_, setup_.account.priv, KEY_LEN);
+  memcpy(pendingPub_, setup_.account.pub, PUB_LEN);
+  memcpy(pendingPhone_, setup_.phone, PUB_LEN);
+  pendingShare_ = setup_.share;
+  pendingFromSetup_ = true;
+  setup_.touched = p_.nowMs();
   startPending(Pending::Provision, id);
 }
 
@@ -1018,7 +1248,13 @@ void Device::startPending(Pending kind, int32_t id) {
 }
 
 void Device::cmdCancel(int32_t id) {
-  if (pending_ == Pending::None) return sendOk(id);
+  if (pending_ == Pending::None) {
+    if (setup_.active) {
+      endSetup();
+      note("cancelled");
+    }
+    return sendOk(id);
+  }
   int32_t pid = pendingId_;
   clearPending();
   note("cancelled");
@@ -1035,6 +1271,8 @@ void Device::completePending() {
   doc["ok"] = true;
 
   if (kind == Pending::Provision) {
+    const bool fromSetup = pendingFromSetup_;
+    uint8_t origin = fromSetup ? 1 : 0;
     uint8_t secret[KEY_LEN], wrapKey[KEY_LEN], wrapped[WRAPPED_LEN];
     uint8_t aad[16 + PUB_LEN];
     size_t aadLabel = strlen(LABEL_WKEY_AAD);
@@ -1061,7 +1299,8 @@ void Device::completePending() {
          p_.storeSave(KEY_PHONE, pendingPhone_, PUB_LEN) &&
          p_.storeSave(KEY_LOG, logRec, sizeof(logRec)) &&
          p_.storeSave(KEY_POLICY, policy, sizeof(policy)) &&
-         p_.storeSave(KEY_SHARE, &pendingShare_, 1) && clearFailures();
+         p_.storeSave(KEY_SHARE, &pendingShare_, 1) && p_.storeSave(KEY_ORIGIN, &origin, 1) &&
+         clearFailures();
     secureZero(secret, sizeof(secret));
     if (!ok) {
       clearPending();
@@ -1074,10 +1313,24 @@ void Device::completePending() {
     memcpy(phonePub_, pendingPhone_, PUB_LEN);
     coolMinutes_ = 0;
     share_ = pendingShare_;
+    origin_ = origin;
     provisioned_ = true;
     char pubHex[PUB_LEN * 2 + 1];
     hexEncode(walletPub_, PUB_LEN, pubHex);
     doc["pub"] = pubHex;
+    if (fromSetup) {
+      // The public account key MetaMask needs (no secret in it).
+      char acct[67], cc[65];
+      hexEncode(setup_.account.acctPub, sizeof(setup_.account.acctPub), acct);
+      hexEncode(setup_.account.acctChain, sizeof(setup_.account.acctChain), cc);
+      JsonObject a = doc["account"].to<JsonObject>();
+      a["pub"] = acct;
+      a["cc"] = cc;
+      a["pfp"] = setup_.account.parentFp;
+      a["mfp"] = setup_.account.masterFp;
+      doc["seed"] = "device";
+      endSetup();
+    }
     clearPending();
     note("paired");
     serializeJson(doc, out, sizeof(out));

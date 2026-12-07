@@ -48,7 +48,7 @@ $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 
 $out = Join-Path $build 'ck_sim.exe'
 $cmd = "`"$vcvars`" >nul && cl /nologo /std:c++17 /EHsc /O2 /W3 /DNOMINMAX " +
-       "/I`"$core`" /I`"$ajsonInclude`" `"$here\ck_sim.cpp`" `"$core\ck_core.cpp`" `"$core\ck_eth.cpp`" `"$core\ck_ui.cpp`" `"$core\ck_tftui.cpp`" " +
+       "/I`"$core`" /I`"$ajsonInclude`" `"$here\ck_sim.cpp`" `"$core\ck_core.cpp`" `"$core\ck_eth.cpp`" `"$core\ck_hd.cpp`" `"$core\ck_ui.cpp`" `"$core\ck_tftui.cpp`" " +
        "/Fo`"$build\\`" /Fe`"$out`" bcrypt.lib"
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "compile failed ($LASTEXITCODE)" }

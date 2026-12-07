@@ -10,6 +10,7 @@ import 'package:web3dart/crypto.dart' show keccak256;
 
 import '../chain/tx_policy.dart';
 import '../crypto/ck_crypto.dart';
+import '../qr/eth_qr.dart';
 
 /// Protocol version this app speaks.
 const int ckProtocolVersion = 4;
@@ -48,6 +49,9 @@ class DeviceInfo {
         requiresButton = j['button'] as bool? ?? true,
         session = j['session'] as bool? ?? false,
         display = j['display'] as bool? ?? false,
+        seedGen = j['seedgen'] as bool? ?? false,
+        seedOrigin = j['seed'] as String?,
+        setupStage = j['setup'] as String?,
         coolMinutes = j['coolMin'] as int?,
         share = j['share'] as String?,
         log = j['log'] is Map<String, dynamic> ? SigningLogState.fromJson(j['log']) : null,
@@ -71,7 +75,17 @@ class DeviceInfo {
   /// The device has its own screen (OLED): it shows each request there.
   final bool display;
 
+  /// The device can create a wallet itself (firmware 4.2+ with a screen).
+  final bool seedGen;
+
+  /// A wallet being created on the device: 'words' (phrase on screen),
+  /// 'check' (quiz) or 'checked'. Null otherwise.
+  final String? setupStage;
+
   // Only reported inside the encrypted session, for a provisioned device:
+
+  /// Where the recovery phrase was made: 'device' or 'phone'.
+  final String? seedOrigin;
 
   /// Cooling-off for first payments to new payees, in minutes (0 = off).
   final int? coolMinutes;
@@ -142,7 +156,7 @@ class ButtonRequest {
 /// Result of the session handshake.
 class HelloInfo {
   HelloInfo(this.firmware, this.protocol, this.provisioned, this.identity,
-      {this.paired = false, this.sessionOpen = true, this.display = false});
+      {this.paired = false, this.sessionOpen = true, this.display = false, this.seedGen = false});
   final String firmware;
   final int protocol;
   final bool provisioned;
@@ -159,6 +173,10 @@ class HelloInfo {
 
   /// The device has its own screen (OLED).
   final bool display;
+
+  /// The device can create the wallet itself: the recovery phrase is made
+  /// and shown only on the device (firmware 4.2+ with a screen).
+  final bool seedGen;
 
   String get fingerprint => identityFingerprint(identity);
 }
@@ -250,6 +268,22 @@ class CkDeviceException implements Exception {
         return 'The CheeseKeeper could not complete the cryptographic operation.';
       case 'bad_param':
         return 'The CheeseKeeper rejected the request (invalid data).';
+      case 'no_display':
+        return 'This CheeseKeeper has no screen, so it cannot show a recovery phrase. '
+            'Create the wallet on this phone instead.';
+      case 'no_setup':
+        return 'The CheeseKeeper is no longer creating a wallet (it was disconnected, '
+            'or it waited too long). Nothing was stored: start again for new words.';
+      case 'not_shown':
+        return 'The CheeseKeeper is not showing the question. Press its BOOT button until '
+            'it asks "WORD #… ?".';
+      case 'wrong_word':
+        return 'That is not the right word. The CheeseKeeper shows your words again: '
+            'check your paper against them, then press BOOT through to the question.';
+      case 'stale':
+        return 'The question changed. Look at the CheeseKeeper\'s screen and answer again.';
+      case 'not_checked':
+        return 'Answer the backup questions first.';
       default:
         return 'CheeseKeeper error: $code';
     }
@@ -257,6 +291,29 @@ class CkDeviceException implements Exception {
 
   @override
   String toString() => message;
+}
+
+/// A wallet creation the device has started (see [CkClient.generate]).
+class GenerateStart {
+  GenerateStart({required this.words, required this.pages, required this.checks, required this.choices});
+
+  /// Words in the phrase, screen pages they take, backup questions asked
+  /// and candidates per question.
+  final int words;
+  final int pages;
+  final int checks;
+  final int choices;
+}
+
+/// The public side of a wallet the device created.
+class DeviceWallet {
+  DeviceWallet(this.publicKey, this.account);
+
+  /// Uncompressed secp256k1 public key of m/44'/60'/0'/0/0.
+  final Uint8List publicKey;
+
+  /// m/44'/60'/0' for MetaMask.
+  final AccountKey account;
 }
 
 /// A signature from the device plus the transaction as the device read it.
@@ -407,13 +464,13 @@ class CkClient {
   }
 
   Future<Map<String, dynamic>> _request(Map<String, dynamic> body,
-      {void Function(int timeoutMs)? onPending, bool plain = false}) async {
+      {void Function(int timeoutMs)? onPending, bool plain = false, Duration? wait}) async {
     if (_closed || !transport.isConnected) throw CkDeviceException('disconnected');
     final session = _session;
     if (!plain && session == null) throw CkDeviceException('need_session');
     final id = _nextId++;
     final out = _Outstanding(Completer<Map<String, dynamic>>(), onPending, plain: plain);
-    out.timer = Timer(timeout, () => _fail(id, CkDeviceException('timeout')));
+    out.timer = Timer(wait ?? timeout, () => _fail(id, CkDeviceException('timeout')));
     _outstanding[id] = out;
     final json = jsonEncode({'id': id, ...body});
     try {
@@ -458,9 +515,10 @@ class CkClient {
       final provisioned = r['provisioned'] as bool? ?? false;
       final fw = r['fw'] as String? ?? '?';
       final display = r['display'] as bool? ?? false;
+      final seedGen = r['seedgen'] as bool? ?? false;
       if (paired && pairingKey == null) {
         _hello = HelloInfo(fw, proto, provisioned, identity,
-            paired: true, sessionOpen: false, display: display);
+            paired: true, sessionOpen: false, display: display, seedGen: seedGen);
         return _hello!;
       }
       try {
@@ -476,7 +534,8 @@ class CkClient {
       } on FormatException {
         throw CkDeviceException('handshake_failed');
       }
-      _hello = HelloInfo(fw, proto, provisioned, identity, paired: paired, display: display);
+      _hello = HelloInfo(fw, proto, provisioned, identity,
+          paired: paired, display: display, seedGen: seedGen);
       return _hello!;
     } finally {
       eph.dispose();
@@ -517,6 +576,69 @@ class CkClient {
       if (share != null) 'share': share,
     }, onPending: onButton);
     return fromHex(r['pub'] as String);
+  }
+
+  /// Has an empty device create the wallet itself (firmware 4.2+, needs its
+  /// screen). The device makes the 12-word phrase from its own random
+  /// generator (mixed with [entropy] from this phone, which cannot make it
+  /// predictable), derives the key and shows the words on its screen only.
+  /// The user pages through them with BOOT, then answers [confirmWord]
+  /// questions; [finishGenerate] stores the wallet. The phone never sees a
+  /// word. [authKey], [unwrapKey], [phonePairingKey] and [share] are as for
+  /// [provision].
+  Future<GenerateStart> generate({
+    required Uint8List authKey,
+    required Uint8List unwrapKey,
+    required Uint8List phonePairingKey,
+    String? share,
+    Uint8List? entropy,
+  }) async {
+    final r = await _request({
+      'cmd': 'generate',
+      'auth': toHex(authKey),
+      'unwrap': toHex(unwrapKey),
+      'phone': toHex(phonePairingKey),
+      if (share != null) 'share': share,
+      if (entropy != null) 'entropy': toHex(entropy),
+    }, wait: const Duration(seconds: 30)); // PBKDF2-SHA512 on the ESP32
+    return GenerateStart(
+      words: r['words'] as int? ?? 12,
+      pages: r['pages'] as int? ?? 4,
+      checks: r['checks'] as int? ?? 2,
+      choices: r['choices'] as int? ?? 3,
+    );
+  }
+
+  /// Answers backup question [question] (1-based) with the candidate the
+  /// user picked on the device's screen (0 = A, 1 = B, ...). Only the letter
+  /// travels. Returns true once every question is answered; a wrong answer
+  /// throws `wrong_word` (the device shows the words again).
+  Future<bool> confirmWord(int question, int pick) async {
+    final r = await _request({'cmd': 'confirm', 'q': question, 'pick': pick});
+    return r['done'] as bool? ?? false;
+  }
+
+  /// Stores the wallet the device created (after the pairing prompt and a
+  /// button press). Returns its public key and the account key MetaMask
+  /// needs.
+  Future<DeviceWallet> finishGenerate({void Function(int timeoutMs)? onButton}) async {
+    final r = await _request({'cmd': 'finish'}, onPending: onButton);
+    try {
+      final a = r['account'] as Map<String, dynamic>;
+      return DeviceWallet(
+        fromHex(r['pub'] as String),
+        AccountKey(
+          publicKey: fromHex(a['pub'] as String),
+          chainCode: fromHex(a['cc'] as String),
+          parentFingerprint: a['pfp'] as int,
+          masterFingerprint: a['mfp'] as int,
+        ),
+      );
+    } on CkDeviceException {
+      rethrow;
+    } catch (_) {
+      throw CkDeviceException('crypto_error');
+    }
   }
 
   Future<Uint8List> _challenge() async {

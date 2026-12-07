@@ -266,6 +266,10 @@ Mood moodFor(const Status& st, const UiExtras& ex) {
     case Prompt::Pair:
     case Prompt::Policy:
       return Mood::Watching;
+    case Prompt::Backup:
+      return Mood::Shy;  // the Keeper does not peek at your words
+    case Prompt::Check:
+      return Mood::Thinking;
     case Prompt::None:
       break;
   }

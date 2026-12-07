@@ -50,6 +50,7 @@ const String labelPayees = 'ck-payees-v4';
 const String labelLog = 'ck-log-v4';
 const String labelShareIn = 'ck-share-in-v4';
 const String labelShare = 'ck-share-v4';
+const String labelSeed = 'ck-seed-v4';
 
 /// PBKDF2 iterations for new wallets (OWASP 2023 guidance for
 /// PBKDF2-HMAC-SHA256). Stored with each wallet, so it can change later.
@@ -487,6 +488,7 @@ class WalletRecord {
     this.share,
     this.shareAlias,
     this.account,
+    this.seedOnDevice = false,
   });
 
   static const int version = 4;
@@ -511,6 +513,10 @@ class WalletRecord {
   /// recovery phrase; null for an imported private key or an older setup).
   final AccountKey? account;
 
+  /// The recovery phrase was created on the CheeseKeeper and shown only on
+  /// its screen: no phone ever saw it (firmware 4.2+).
+  final bool seedOnDevice;
+
   String get deviceFingerprint => identityFingerprint(deviceIdentity);
 
   WalletRecord copyWith({String? deviceId, String? deviceName, AccountKey? account}) => WalletRecord(
@@ -526,6 +532,7 @@ class WalletRecord {
         share: share,
         shareAlias: shareAlias,
         account: account ?? this.account,
+        seedOnDevice: seedOnDevice,
       );
 
   Map<String, dynamic> toJson() => {
@@ -543,6 +550,7 @@ class WalletRecord {
         if (share != null) 'share': share,
         if (shareAlias != null) 'shareAlias': shareAlias,
         if (account != null) 'account': account!.toJson(),
+        if (seedOnDevice) 'seedOnDevice': true,
       };
 
   factory WalletRecord.fromJson(Map<String, dynamic> json) {
@@ -565,6 +573,7 @@ class WalletRecord {
       share: json['share'] as String?,
       shareAlias: json['shareAlias'] as String?,
       account: json['account'] == null ? null : AccountKey.fromJson(json['account'] as Map<String, dynamic>),
+      seedOnDevice: json['seedOnDevice'] as bool? ?? false,
     );
   }
 }

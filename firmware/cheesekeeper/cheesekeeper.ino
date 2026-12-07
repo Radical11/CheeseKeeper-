@@ -171,6 +171,16 @@ class Esp32Platform : public ck::Platform {
     return ok;
   }
 
+  // For a wallet created on the device (BIP-32 derivation).
+  bool k1Public(const uint8_t priv[32], uint8_t pub[65]) override {
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    if (!importKey(K1, 256, PSA_KEY_USAGE_SIGN_HASH, K1_ALG, priv, 32, &key)) return false;
+    size_t len = 0;
+    bool ok = psa_export_public_key(key, pub, 65, &len) == PSA_SUCCESS && len == 65;
+    psa_destroy_key(key);
+    return ok;
+  }
+
   bool k1Sign(const uint8_t priv[32], const uint8_t*, const uint8_t hash[32], uint8_t sig[64]) override {
     mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
     if (!importKey(K1, 256, PSA_KEY_USAGE_SIGN_HASH, K1_ALG, priv, 32, &key)) return false;
@@ -506,6 +516,12 @@ static bool pollButton(uint32_t now) {
       Serial.println(device.holding() ? "[ck] button: holding (lookalike payee)"
                                       : "[ck] button: confirmed");
       button.consumed = true;
+    } else if (device.creating()) {
+      // A new wallet's phrase is on the screen: BOOT turns the page. (Never
+      // log the words themselves.)
+      device.onButtonPress();
+      Serial.println("[ck] button: next page");
+      button.consumed = true;
     }
   } else {  // released
     if (device.holding()) Serial.println("[ck] button: released early, not signed");
@@ -648,6 +664,23 @@ void setup() {
   Serial.printf("[ck] self-test ok; provisioned=%s failures=%u\n",
                 device.provisioned() ? "yes" : "no", (unsigned)device.failures());
   printFingerprint();
+#ifdef CK_BENCH_SEED
+  // Bench build only (-DCK_BENCH_SEED): how long creating a wallet takes on
+  // this chip, with the public BIP-39 test phrase "abandon ... about".
+  {
+    uint8_t ent[16] = {0}, seed[ck::SEED_LEN];
+    uint16_t words[ck::MNEMONIC_WORDS];
+    ck::bip39FromEntropy(ent, words);
+    uint32_t t0 = millis();
+    ck::bip39Seed(words, seed);
+    uint32_t t1 = millis();
+    ck::EthAccount a;
+    bool ok = ck::deriveEthAccount(platform, seed, a);
+    uint32_t t2 = millis();
+    Serial.printf("[bench] BIP-39 seed %lu ms, BIP-32 path %lu ms, ok=%d, key %02x%02x.. (want 1ab4..)\n",
+                  (unsigned long)(t1 - t0), (unsigned long)(t2 - t1), ok, a.priv[0], a.priv[1]);
+  }
+#endif
 
   if (!bleOk) {
     Serial.println("[ck] Bluetooth unavailable - check the board has BLE");

@@ -1,6 +1,9 @@
 # CheeseKeeper firmware
 
-Arduino firmware for the ESP32 hardware signer (firmware 4.1.0, protocol 4). The wallet's
+Arduino firmware for the ESP32 hardware signer (firmware 4.2.0, protocol 4). With a
+screen fitted, the device creates the wallet itself: it makes the BIP-39
+recovery phrase, shows it only on its screen and derives the key (BIP-32
+m/44'/60'/0'/0/0), so the phone never sees either. The wallet's
 private key is stored on the device, encrypted under a key that needs the
 user's password and a random secret that never leaves the device. The phone
 talks to it over an encrypted Bluetooth LE session that, once paired, only
@@ -67,7 +70,7 @@ arduino-cli monitor -p COM5 -c baudrate=115200
 Serial output at boot:
 
 ```
-=== CheeseKeeper firmware 4.1.0 ===
+=== CheeseKeeper firmware 4.2.0 ===
 [ck] colour screen enabled (ILI9341: SCK 18, MOSI 23, CS 5, DC 16, RST 17, LED 4)
 [ck] self-test ok; provisioned=no failures=0
 [ck] device fingerprint E375-4D60-BD32-5038
@@ -208,6 +211,10 @@ to `DIR/tft/`; `python host/tft_to_png.py DIR/tft sheet.png` makes a sheet.
   cooling-off rule, or erasing. A press at any other time does nothing. If
   the LED blinks fast and you did not just start one of those in the app, do
   not press.
+- **Short press while the screen shows `WORDS 1-3/12` (creating a
+  wallet):** shows the next three words; after word 12 the quiz
+  (`WORD #n ?`, then tap the letter in the app), and from the quiz back to
+  word 1.
 - **Hold for 5 s while the screen says `LOOKALIKE!`:** signs a payment to an
   address that imitates one you paid. Letting go early does not sign.
 - **Hold for 10 s:** factory reset: erases the wallet key, the device secret,
@@ -242,7 +249,14 @@ to `DIR/tft/`; `python host/tft_to_png.py DIR/tft sheet.png` makes a sheet.
   chosen delay; shortening the delay waits too. Pending waits live in RAM.
 - Signing log: `head = keccak256("ck-log-v4" ‖ head ‖ n ‖ hash)` is written
   to flash before each signature is released.
-- At boot the device checks HMAC-SHA256 (RFC 4231), keccak-256, the hardware
+- Creating a wallet (`generate`): 128 bits from the hardware RNG (the
+  phone's optional 32 bytes are HMAC-mixed in and cannot steer it), BIP-39
+  words, PBKDF2-HMAC-SHA512 seed, BIP-32 key; about 2.2 s on an ESP32. The
+  words are drawn only on the screen, never sent or printed. Two quiz answers
+  (letters) and a BOOT press store the wallet; a dropped link, a new session,
+  `cancel` or 10 minutes idle forget it (it is in RAM only).
+- At boot the device checks HMAC-SHA256 (RFC 4231), keccak-256, SHA-256,
+  SHA-512, RIPEMD-160, HMAC-SHA512 and the BIP-39 checksum, the hardware
   RNG, AES-GCM and ECDH; on failure it never advertises.
 - Hardening for real funds (flash encryption, secure boot):
   see [../docs/SECURITY.md](../docs/SECURITY.md).

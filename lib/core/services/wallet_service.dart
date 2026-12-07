@@ -146,6 +146,44 @@ class WalletService {
     }
   }
 
+  /// Starts a wallet that the CheeseKeeper creates itself (firmware 4.2+
+  /// with a screen): the recovery phrase is made by the device and shown
+  /// only on its screen. Continue with [DeviceSeedSetup.answer] for each
+  /// backup question and [DeviceSeedSetup.finish].
+  static Future<DeviceSeedSetup> startDeviceWallet({
+    required CkClient client,
+    required String password,
+    int iterations = defaultKdfIterations,
+    void Function(String step)? onProgress,
+  }) async {
+    final hello = client.helloInfo;
+    if (hello == null || !client.hasSession) throw CkDeviceException('need_session');
+    onProgress?.call("Creating this phone's key share…");
+    final share = await PhoneShare.create();
+    final salt = randomBytes(16);
+    PasswordKeys? keys;
+    final pairing = p256Generate();
+    try {
+      onProgress?.call('Deriving keys from your password…');
+      keys = await PasswordKeys.derive(password, salt, iterations, share: share.mac);
+      onProgress?.call('Your CheeseKeeper is making your recovery phrase…');
+      final start = await client.generate(
+        authKey: keys.authKey,
+        unwrapKey: keys.unwrapKey,
+        phonePairingKey: pairing.publicKey,
+        share: share.kind,
+        // Mixed in by the device; it cannot make the phrase predictable.
+        entropy: randomBytes(32),
+      );
+      return DeviceSeedSetup._(client, keys, share, pairing, salt, iterations, start, hello.identity);
+    } catch (_) {
+      keys?.dispose();
+      pairing.dispose();
+      await share.delete();
+      rethrow;
+    }
+  }
+
   /// Login: the device checks the password (nothing is released).
   static Future<void> login({
     required CkClient client,
@@ -257,5 +295,93 @@ class WalletService {
     final ok = HdWallet.addressOf(pk) == record.address;
     wipe(pk);
     return ok;
+  }
+}
+
+/// A wallet the CheeseKeeper is creating (see [WalletService.startDeviceWallet]).
+/// The phone holds only the password keys, its share and its pairing key;
+/// the recovery phrase stays on the device's screen.
+class DeviceSeedSetup {
+  DeviceSeedSetup._(this._client, this._keys, this._share, this._pairing, this._salt, this._iterations,
+      this.start, this._identity);
+
+  final CkClient _client;
+  final PasswordKeys _keys;
+  final PhoneShare _share;
+  final P256KeyPair _pairing;
+  final Uint8List _salt;
+  final int _iterations;
+  final Uint8List _identity;
+  final GenerateStart start;
+
+  /// The backup question being asked (1-based).
+  int question = 1;
+
+  /// Every question answered right: [finish] may store the wallet.
+  bool checked = false;
+  bool _closed = false;
+
+  /// The user picked candidate [pick] (0 = A) on the device's screen.
+  /// Returns true when the backup check is complete. Throws `wrong_word`
+  /// (the device goes back to the words) or `not_shown`.
+  Future<bool> answer(int pick) async {
+    final done = await _client.confirmWord(question, pick);
+    if (done) {
+      checked = true;
+    } else {
+      question++;
+    }
+    return done;
+  }
+
+  /// Stores the wallet on the device (pairing prompt + button press) and
+  /// on this phone. On `button_timeout` it can be called again.
+  Future<WalletRecord> finish({
+    required String deviceId,
+    String? deviceName,
+    void Function(String step)? onProgress,
+    void Function(int timeoutMs)? onButton,
+  }) async {
+    onProgress?.call('Storing your wallet in the CheeseKeeper…');
+    final wallet = await _client.finishGenerate(onButton: onButton);
+    // MetaMask's account key must lead to the very key the device signs with.
+    if (wallet.publicKey.length != 65 || !WalletService.accountMatches(wallet.account, wallet.publicKey)) {
+      throw CkDeviceException('crypto_error');
+    }
+    onProgress?.call('Verifying…');
+    await _client.verify(_keys.authKey);
+    final address = HdWallet.addressOfPublic(wallet.publicKey);
+    final record = WalletRecord(
+      address: address,
+      publicKey: wallet.publicKey,
+      salt: _salt,
+      iterations: _iterations,
+      deviceId: deviceId,
+      deviceIdentity: _identity,
+      pairingKey: _pairing,
+      deviceName: deviceName,
+      hasMnemonic: true,
+      share: _share.kind,
+      shareAlias: _share.ref,
+      account: wallet.account,
+      seedOnDevice: true,
+    );
+    await WalletService.saveRecord(record);
+    await SigningLog.start(address, wallet.publicKey);
+    _closed = true;
+    _keys.dispose();
+    return record;
+  }
+
+  /// Gives up: the device drops the phrase (nothing was stored).
+  Future<void> cancel() async {
+    if (_closed) return;
+    _closed = true;
+    try {
+      await _client.cancel();
+    } catch (_) {}
+    _keys.dispose();
+    _pairing.dispose();
+    await _share.delete();
   }
 }

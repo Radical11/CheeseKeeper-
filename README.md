@@ -16,7 +16,11 @@ signature.
   physical press of the device's BOOT button, and the device signs only plain
   ETH and token transfers it can read: no approvals, permits or other
   contract calls (the usual wallet-drainer tricks).
-- A 12-word recovery phrase (BIP39, MetaMask/Ledger compatible) restores
+- **The device creates the wallet** (firmware 4.2, with its screen): it
+  makes the 12-word recovery phrase from its own random generator and shows
+  it only on its screen; you check your paper copy by tapping A, B or C. The
+  phone never sees the phrase or the key, not even during setup.
+- The 12-word recovery phrase (BIP39, MetaMask/Ledger compatible) restores
   everything if you lose both.
 - **Works with MetaMask** as a QR hardware wallet (the same ERC-4527
   protocol Keystone uses): MetaMask holds no key, every MetaMask payment is
@@ -161,10 +165,15 @@ Bluetooth LE, or run `flutter run` with the phone connected.
 
 1. *Get started* → *Find device* → pick `CheeseKeeper-XXXX`. Compare the
    fingerprint shown with the ID on the device's screen (or serial console).
-2. Create a new wallet (or restore a recovery phrase / import a key), write
-   down and confirm the 12 words, choose a password.
-3. *Move key into device* → **press BOOT** when the LED blinks fast. The key
-   is now in the device; the phone keeps only the address.
+2. Choose *Create on your CheeseKeeper* (offered when the device has a
+   screen), then a password. The device shows your 12 words three at a time:
+   write them down, pressing BOOT for the next three. After word 12 it asks
+   for two of them with three candidates: tap the matching letter in the app.
+   Then **press BOOT** to store the wallet. The phone keeps only the address.
+
+   Without a screen: create the wallet on the phone (or restore a recovery
+   phrase / import a key), write down and confirm the 12 words, choose a
+   password, *Move key into device* → **press BOOT** when the LED blinks fast.
 
 ### 4. Get test ETH and send
 

@@ -7,13 +7,20 @@
 // core (compiled for the PC), which keeps the two in step.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
+import 'package:bip39/bip39.dart' as bip39;
+// The BIP-39 English list itself (the package does not export it).
+// ignore: implementation_imports
+import 'package:bip39/src/wordlists/english.dart' as bip39_words;
 import 'package:pointycastle/export.dart' show InvalidCipherTextException;
 import 'package:web3dart/crypto.dart' as eth;
 
 import '../chain/tx_policy.dart';
 import '../crypto/ck_crypto.dart';
+import '../qr/eth_qr.dart';
+import '../wallet/hd_wallet.dart';
 import 'ck_protocol.dart';
 
 typedef SimStateLoad = Future<String?> Function();
@@ -31,11 +38,20 @@ class SimulatedDevice implements CkTransport {
     this.fastLockout = false,
     this.holdTime = const Duration(seconds: 5),
     this.coolUnit = const Duration(minutes: 1),
-  })  : _load = load,
+    this.display = false,
+    bool? seedGen,
+    this.setupTimeout = const Duration(minutes: 10),
+  })  : seedGen = seedGen ?? display,
+        _load = load,
         _save = save;
 
   static const String simulatorId = 'simulator';
-  static const String firmware = '4.1.0-sim';
+  static const String firmware = '4.2.0-sim';
+  static const int backupPerPage = 3;
+  static const int backupPages = 4;
+  static const int checkWords = 2;
+  static const int checkChoices = 3;
+  static const Duration noticeTime = Duration(seconds: 5);
   static const int payeeMax = 64;
   static const int coolSlots = 4;
   static const int coolMaxMinutes = 1440;
@@ -59,6 +75,16 @@ class SimulatedDevice implements CkTransport {
   /// One cooling-off "minute" (tests shorten it).
   final Duration coolUnit;
 
+  /// Reports a screen (OLED/TFT) like a real device with one fitted.
+  final bool display;
+
+  /// Can create the wallet itself. The in-app simulator shows its "screen"
+  /// ([screenLines]) in the app, so it offers this without [display].
+  final bool seedGen;
+
+  /// A phrase nobody looked at for this long is dropped.
+  final Duration setupTimeout;
+
   final _out = StreamController<String>.broadcast();
   final _done = Completer<void>();
   bool _connected = false;
@@ -77,6 +103,7 @@ class SimulatedDevice implements CkTransport {
   int _share = 0; // 0 none, 1 software, 2 hardware
   int _logCount = 0;
   Uint8List _logHead = Uint8List(32);
+  int _origin = 0; // 1: the phrase was made on this device
 
   DateTime _lockUntil = DateTime.fromMillisecondsSinceEpoch(0);
   SecureSession? _session;
@@ -94,6 +121,13 @@ class SimulatedDevice implements CkTransport {
   Uint8List? _pendingLike;
   int _pendingMinutes = 0;
   int _pendingShare = 0;
+  bool _pendingFromSetup = false;
+
+  // A wallet being created on the device (RAM only).
+  _Setup? _setup;
+  String? _notice;
+  DateTime? _noticeAt;
+  final _screen = StreamController<void>.broadcast();
 
   // Cooling-off requests (RAM only, like the device: a reboot restarts them).
   final List<(Uint8List, DateTime)> _cool = [];
@@ -118,6 +152,51 @@ class SimulatedDevice implements CkTransport {
 
   bool get awaitingButton => _pendingKind != null;
 
+  /// Creating a wallet: the BOOT button turns the pages of the phrase.
+  bool get creating {
+    _expireSetup();
+    return _setup != null;
+  }
+
+  /// Fires when [screenLines] may have changed.
+  Stream<void> get screenChanges => _screen.stream;
+
+  /// What the device's screen would show while it creates a wallet, as text
+  /// lines in the firmware's layout (the phrase, then the quiz); empty when
+  /// there is nothing of that kind to show.
+  List<String> get screenLines {
+    _expireSetup();
+    final notice = _notice, at = _noticeAt;
+    if (notice != null && at != null && DateTime.now().difference(at) < noticeTime) {
+      if (notice == 'wrong_word') {
+        return ['CheeseKeeper', 'WRONG', 'Not that one. Press BOOT and read your words again.'];
+      }
+      if (notice == 'setup_expired') {
+        return ['CheeseKeeper', 'TIMED OUT', 'Setup took too long: nothing was stored. Start again.'];
+      }
+    }
+    final st = _setup;
+    if (st == null || _pendingKind != null) return const [];
+    if (st.page < backupPages) {
+      final first = st.page * backupPerPage + 1;
+      return [
+        'WORDS $first-${first + backupPerPage - 1}/12 BOOT>',
+        for (var n = first; n < first + backupPerPage; n++) ...[
+          n.toString().padLeft(2),
+          bip39_words.WORDLIST[st.words[n - 1]],
+        ],
+      ];
+    }
+    if (st.answered >= checkWords) {
+      return ['BACKUP CHECKED', 'GOOD', 'Keep the paper safe and offline. Finish in the app.'];
+    }
+    return [
+      'WORD #${st.pos[st.answered] + 1} ? ${st.answered + 1}/$checkWords',
+      for (var i = 0; i < checkChoices; i++)
+        '${String.fromCharCode(65 + i)} ${bip39_words.WORDLIST[st.choices[i]]}',
+    ];
+  }
+
   /// The pending payment goes to a lookalike address (needs a hold).
   bool get needsHold => _pendingKind == 'sign' && _pendingPayee == 'lookalike';
 
@@ -127,16 +206,19 @@ class SimulatedDevice implements CkTransport {
       _started = true;
     }
     _connected = true;
+    _endSetup();
   }
 
   @override
   Future<void> close() async {
     _connected = false;
+    _endSetup();
     _clearPending();
     _closeSession();
     _challenge = null;
     if (!_done.isCompleted) _done.complete();
     await _out.close();
+    await _screen.close();
   }
 
   /// Simulates a short press of the confirmation button (enough for
@@ -154,7 +236,22 @@ class SimulatedDevice implements CkTransport {
 
   /// The button goes down: confirms at once, or (lookalike) starts the hold.
   void buttonDown() {
-    if (_pendingKind == null) return;
+    if (_pendingKind == null) {
+      // Creating a wallet: BOOT turns the pages; after the last one comes
+      // the quiz, and from the quiz BOOT goes back to the words.
+      final st = _setup;
+      if (creating && st != null && st.answered < checkWords) {
+        // After a wrong answer the first press only dismisses "WRONG".
+        final at = _noticeAt;
+        final wrongShown =
+            _notice == 'wrong_word' && at != null && DateTime.now().difference(at) < noticeTime;
+        if (!wrongShown) st.page = (st.page + 1) % (backupPages + 1);
+        st.touched = DateTime.now();
+        _notice = null;
+        _changed();
+      }
+      return;
+    }
     if (needsHold) {
       _hold ??= Timer(holdTime, () {
         _hold = null;
@@ -190,6 +287,7 @@ class SimulatedDevice implements CkTransport {
   }
 
   Future<void> _reset() async {
+    _endSetup();
     _clearPending();
     _challenge = null;
     _auth = null;
@@ -203,6 +301,7 @@ class SimulatedDevice implements CkTransport {
     _share = 0;
     _logCount = 0;
     _logHead = Uint8List(32);
+    _origin = 0;
     _cool.clear();
     _policyWait = null;
     _lockUntil = DateTime.fromMillisecondsSinceEpoch(0);
@@ -225,6 +324,7 @@ class SimulatedDevice implements CkTransport {
     _payeesBlob = hex('payees');
     _coolMinutes = m['policy'] as int? ?? 0;
     _share = m['share'] as int? ?? 0;
+    _origin = m['origin'] as int? ?? 0;
     final log = hex('loghead');
     if (_provisioned) {
       if (log != null) {
@@ -257,6 +357,7 @@ class SimulatedDevice implements CkTransport {
       if (_payeesBlob != null) 'payees': toHex(_payeesBlob!),
       'policy': _coolMinutes,
       'share': _share,
+      'origin': _origin,
       if (_provisioned) 'logn': _logCount,
       if (_provisioned) 'loghead': toHex(_logHead),
       'idpriv': toHex(_identity.privateKey),
@@ -407,6 +508,7 @@ class SimulatedDevice implements CkTransport {
     final id = req['id'] is int ? req['id'] as int : -1;
     final cmd = req['cmd'] as String? ?? '';
     _expireCooling();
+    _expireSetup();
 
     if (cmd == 'info') {
       final lockedMs = _lockUntil.difference(DateTime.now()).inMilliseconds;
@@ -422,10 +524,18 @@ class SimulatedDevice implements CkTransport {
         'button': requireButton,
         'pending': _pendingKind != null,
         'session': _session != null,
-        'display': false,
+        'display': display,
+        'seedgen': seedGen,
+        if (sealed && _session != null && _setup != null)
+          'setup': _setup!.page < backupPages
+              ? 'words'
+              : _setup!.answered < checkWords
+                  ? 'check'
+                  : 'checked',
         if (private) ...{
           'coolMin': _coolMinutes,
           'share': _shareName(_share),
+          'seed': _origin == 1 ? 'device' : 'phone',
           'log': _logJson(),
           'cooling': [
             for (final e in _cool) {'to': '0x${toHex(e.$1)}', 'readyMs': _coolLeftMs(e.$2)},
@@ -439,7 +549,13 @@ class SimulatedDevice implements CkTransport {
     if (!sealed) return _error(id, 'need_session');
 
     if (cmd == 'cancel') {
-      if (_pendingKind == null) return _ok(id);
+      if (_pendingKind == null) {
+        if (_setup != null) {
+          _endSetup();
+          _note('cancelled');
+        }
+        return _ok(id);
+      }
       final pid = _pendingId;
       _clearPending();
       _error(pid, 'cancelled');
@@ -458,8 +574,30 @@ class SimulatedDevice implements CkTransport {
     }
 
     switch (cmd) {
+      case 'generate':
+        return _generate(id, req, hex);
+      case 'confirm':
+        return _confirm(id, req['q'], req['pick']);
+      case 'finish':
+        final st = _setup;
+        if (st == null) return _error(id, 'no_setup');
+        if (st.answered < checkWords) return _error(id, 'not_checked');
+        _pending = {
+          'auth': Uint8List.fromList(st.auth),
+          'unwrap': Uint8List.fromList(st.unwrap),
+          'key': Uint8List.fromList(st.priv),
+          'pub': Uint8List.fromList(st.pub),
+          'phone': Uint8List.fromList(st.phone),
+        };
+        _pendingShare = st.share;
+        _pendingFromSetup = true;
+        st.touched = DateTime.now();
+        _startPending('provision', id);
+        _changed();
+        return;
       case 'provision':
         if (_provisioned) return _error(id, 'already_provisioned');
+        if (_setup != null) return _error(id, 'busy');
         final auth = hex('auth', 32), unwrap = hex('unwrap', 32), key = hex('key', 32);
         final pub = hex('pub', 65), phone = hex('phone', 65);
         if (auth == null || unwrap == null || key == null || pub == null || phone == null) {
@@ -600,6 +738,128 @@ class SimulatedDevice implements CkTransport {
     return _startPending('sign', id);
   }
 
+  // ----------------------------------------------- wallet made on device --
+
+  void _changed() {
+    if (!_screen.isClosed) _screen.add(null);
+  }
+
+  void _note(String code) {
+    _notice = code;
+    _noticeAt = DateTime.now();
+    _changed();
+  }
+
+  void _endSetup() {
+    final st = _setup;
+    if (st == null) return;
+    for (final b in [st.auth, st.unwrap, st.phone, st.priv]) {
+      wipe(b);
+    }
+    st.words.fillRange(0, st.words.length, 0);
+    _setup = null;
+    _changed();
+  }
+
+  void _expireSetup() {
+    final st = _setup;
+    if (st != null && _pendingKind == null && DateTime.now().difference(st.touched) >= setupTimeout) {
+      _endSetup();
+      _note('setup_expired');
+    }
+  }
+
+  static final _rng = Random.secure();
+
+  void _newQuestion(_Setup st) {
+    final right = st.words[st.pos[st.answered]];
+    st.answer = _rng.nextInt(checkChoices);
+    for (var i = 0; i < checkChoices; i++) {
+      if (i == st.answer) {
+        st.choices[i] = right;
+        continue;
+      }
+      int w;
+      do {
+        w = _rng.nextInt(2048);
+      } while (w == right || st.choices.sublist(0, i).contains(w));
+      st.choices[i] = w;
+    }
+  }
+
+  void _generate(int id, Map<String, dynamic> req, Uint8List? Function(String, int) hex) {
+    if (_provisioned) return _error(id, 'already_provisioned');
+    if (!seedGen) return _error(id, 'no_display');
+    _endSetup(); // a new request starts over with new words
+    final auth = hex('auth', 32), unwrap = hex('unwrap', 32), phone = hex('phone', 65);
+    if (auth == null || unwrap == null || phone == null) return _error(id, 'bad_param');
+    try {
+      p256Ecdh(_identity.privateKey, phone); // must be a valid P-256 point
+    } catch (_) {
+      return _error(id, 'bad_param');
+    }
+    final share = req['share'] ?? 'none';
+    const shares = {'none': 0, 'software': 1, 'hardware': 2};
+    if (share is! String || !shares.containsKey(share)) return _error(id, 'bad_param');
+    Uint8List extra = Uint8List(0);
+    if (req['entropy'] != null) {
+      final e = hex('entropy', 32);
+      if (e == null) return _error(id, 'bad_param');
+      extra = e;
+    }
+    // As on the device: its own 32 random bytes, HMAC-mixed with the phone's.
+    final dev = randomBytes(32);
+    final mixed = labelledMac(dev, labelSeed, extra);
+    final mnemonic = bip39.entropyToMnemonic(toHex(mixed.sublist(0, 16)));
+    wipe(dev);
+    wipe(mixed);
+    final priv = HdWallet.privateKeyFromMnemonic(mnemonic);
+    final st = _Setup(
+      words: [for (final w in mnemonic.split(' ')) bip39_words.WORDLIST.indexOf(w)],
+      auth: auth,
+      unwrap: unwrap,
+      phone: phone,
+      share: shares[share]!,
+      priv: priv,
+      pub: ethPublicKey(priv),
+      account: HdWallet.accountKeyFromMnemonic(mnemonic),
+    );
+    final a = _rng.nextInt(12);
+    int b;
+    do {
+      b = _rng.nextInt(12);
+    } while (b == a);
+    st.pos = a < b ? [a, b] : [b, a];
+    _newQuestion(st);
+    _setup = st;
+    _notice = null;
+    _changed();
+    _ok(id, {'words': 12, 'pages': backupPages, 'checks': checkWords, 'choices': checkChoices});
+  }
+
+  void _confirm(int id, Object? q, Object? pick) {
+    final st = _setup;
+    if (st == null) return _error(id, 'no_setup');
+    if (st.answered >= checkWords) return _ok(id, {'done': true});
+    if (q is! int || q != st.answered + 1) return _error(id, 'stale');
+    // The letters mean something only while the device shows them.
+    if (st.page != backupPages) return _error(id, 'not_shown');
+    if (pick is! int || pick < 0 || pick >= checkChoices) return _error(id, 'bad_param');
+    st.touched = DateTime.now();
+    if (pick != st.answer) {
+      // Back to the words, and the same question later with new candidates.
+      st.page = 0;
+      _newQuestion(st);
+      _note('wrong_word');
+      return _error(id, 'wrong_word');
+    }
+    st.answered++;
+    final done = st.answered >= checkWords;
+    if (!done) _newQuestion(st);
+    _changed();
+    _ok(id, {'done': done, if (!done) 'next': st.answered + 1});
+  }
+
   void _hello(int id, Object? epkHex) {
     Uint8List peer;
     try {
@@ -608,6 +868,7 @@ class SimulatedDevice implements CkTransport {
     } catch (_) {
       return _error(id, 'bad_param');
     }
+    _endSetup();
     _closeSession();
     _challenge = null;
     _clearPending();
@@ -626,7 +887,8 @@ class SimulatedDevice implements CkTransport {
         'fw': firmware,
         'provisioned': _provisioned,
         'paired': paired,
-        'display': false,
+        'display': display,
+        'seedgen': seedGen,
         'epk': toHex(eph.publicKey),
         'idk': toHex(_identity.publicKey),
         'conf': toHex(conf),
@@ -746,6 +1008,7 @@ class SimulatedDevice implements CkTransport {
     final payee = _pendingPayee;
     final minutes = _pendingMinutes;
     final share = _pendingShare;
+    final fromSetup = _pendingFromSetup;
     _clearPending(wipeData: false);
     switch (kind) {
       case 'wipe':
@@ -767,10 +1030,19 @@ class SimulatedDevice implements CkTransport {
         _share = share;
         _logCount = 0;
         _logHead = logGenesis(_walletPub!);
+        _origin = fromSetup ? 1 : 0;
         await _persist();
         wipe(p['key']);
         wipe(p['unwrap']);
-        _ok(id, {'pub': toHex(_walletPub!)});
+        final account = _setup?.account;
+        if (fromSetup) _endSetup();
+        _ok(id, {
+          'pub': toHex(_walletPub!),
+          if (fromSetup && account != null) ...{
+            'account': account.toJson(),
+            'seed': 'device',
+          },
+        });
       case 'policy':
         _coolMinutes = minutes;
         _policyWait = null;
@@ -822,6 +1094,7 @@ class SimulatedDevice implements CkTransport {
     _pendingLike = null;
     _pendingMinutes = 0;
     _pendingShare = 0;
+    _pendingFromSetup = false;
     if (wipeData) {
       for (final v in _pending.values) {
         if (!identical(v, _auth) && !identical(v, _phone)) wipe(v);
@@ -829,4 +1102,29 @@ class SimulatedDevice implements CkTransport {
     }
     _pending = {};
   }
+}
+
+/// A wallet the simulated device is creating (RAM only, like the firmware).
+class _Setup {
+  _Setup({
+    required this.words,
+    required this.auth,
+    required this.unwrap,
+    required this.phone,
+    required this.share,
+    required this.priv,
+    required this.pub,
+    required this.account,
+  }) : touched = DateTime.now();
+
+  final List<int> words; // 12 BIP-39 word indices
+  final Uint8List auth, unwrap, phone, priv, pub;
+  final int share;
+  final AccountKey account;
+  int page = 0; // 0-3 words, 4 quiz
+  int answered = 0;
+  List<int> pos = [0, 1]; // the two words asked for (0-based)
+  final List<int> choices = [0, 0, 0];
+  int answer = 0;
+  DateTime touched;
 }

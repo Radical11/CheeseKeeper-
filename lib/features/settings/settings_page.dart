@@ -311,6 +311,22 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
       const SigningLogAlert(),
       const Divider(height: 28),
+      // Where the recovery phrase was made.
+      if (record != null)
+        DetailRow(
+          'Recovery phrase made on',
+          record.seedOnDevice || info?.seedOrigin == 'device'
+              ? 'the CheeseKeeper'
+              : record.hasMnemonic
+                  ? 'this phone'
+                  : 'none (imported key)',
+          sub: record.seedOnDevice || info?.seedOrigin == 'device'
+              ? 'The device made the phrase and showed it only on its screen: this phone never saw it.'
+              : 'The phrase passed through this phone once. Restoring it onto a CheeseKeeper with a '
+                  'screen does not change that; for a phrase no phone has seen, create a new wallet '
+                  'on the device and move your funds.',
+        ),
+      const Divider(height: 28),
       // Phone key share.
       if (share == null)
         const DetailRow('Phone key share', 'none',

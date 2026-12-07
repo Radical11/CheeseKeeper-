@@ -8,6 +8,9 @@
 //               [--fast-lockout]   (lockout delays divided by 10, for tests)
 //               [--hold-ms MS]     (BOOT hold that overrides a lookalike warning)
 //               [--cool-unit MS]   (length of one cooling-off "minute", for tests)
+//               [--setup-timeout MS] (drop an unfinished on-device wallet)
+//               [--display]        (act as if a screen is fitted, no recording)
+//               [--derive HEX32]   (print the wallet of 16 bytes of entropy, exit)
 //               [--screen-dir DIR] (act as if an OLED is fitted: every new
 //                                   frame goes to DIR/screen-NNN.pbm, its
 //                                   text to DIR/screens.txt)
@@ -19,6 +22,7 @@
 //   !release     let it go
 //   !hold        hold the button long enough for a factory reset
 //   !disconnect  drop the "Bluetooth" connection (and reconnect)
+//   !screen      print {"screen":[...]}: the text the screen shows now
 //   !reboot      power-cycle the device (state reloads from --state)
 //   !quit        exit
 #define _CRT_SECURE_NO_WARNINGS  // fopen for the screen images
@@ -40,7 +44,9 @@
 #include <thread>
 
 #include "ck_core.h"
+#include "ck_hd.h"
 #include "ck_tftui.h"
+#include "k1_host.h"
 #include "ck_ui.h"
 
 #ifndef _WIN32
@@ -178,6 +184,10 @@ class HostPlatform : public ck::Platform {
     return BCRYPT_SUCCESS(st) && cb == 64;
   }
 
+  bool k1Public(const uint8_t priv[32], uint8_t pub[65]) override {
+    return k1host::publicKey(priv, pub);
+  }
+
   uint32_t nowMs() override {
     return static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - boot_).count());
@@ -295,6 +305,8 @@ struct Options {
   ck::Config config;
   std::string screenDir;
   std::string samplesDir;
+  bool display = false;      // act as if a screen is fitted (no recording)
+  std::string deriveHex;     // --derive: print the wallet of this entropy and exit
 };
 
 // ------------------------------------------------------------------ screen --
@@ -351,6 +363,59 @@ void appendText(const std::string& dir, const std::string& name, const ck::Canva
   fprintf(f, "== %s\n", name.c_str());
   for (int i = 0; i < c.lines; i++) fprintf(f, "%s\n", c.text[i]);
   fclose(f);
+}
+
+std::string jsonString(const char* s) {
+  std::string o = "\"";
+  for (; *s; s++) {
+    if (*s == '"' || *s == '\\') o += '\\';
+    o += *s;
+  }
+  return o + "\"";
+}
+
+// {"screen":["line", ...]}: what the screen shows now (tests only; the
+// ESP32 has no such command).
+std::string screenJson(const ck::Device& d) {
+  std::string fp = fingerprintOf(d.identityPub());
+  ck::UiExtras ex;
+  ex.fingerprint = fp.c_str();
+  auto c = std::make_unique<ck::Canvas>();
+  ck::renderScreen(d.status(), ex, *c);
+  std::string o = "{\"screen\":[";
+  for (int i = 0; i < c->lines; i++) {
+    if (i) o += ",";
+    o += jsonString(c->text[i]);
+  }
+  return o + "]}";
+}
+
+// --derive HEX: the phrase, wallet key and account key the device makes
+// from 16 bytes of entropy, for the differential test against the app's
+// BIP-39/BIP-32 code.
+int deriveMode(HostPlatform& p, const std::string& hex) {
+  uint8_t ent[16];
+  if (hex.size() != 32 || !ck::hexDecode(hex.c_str(), ent, sizeof(ent))) return 2;
+  uint16_t words[ck::MNEMONIC_WORDS];
+  ck::bip39FromEntropy(ent, words);
+  char sentence[ck::MNEMONIC_MAX];
+  ck::bip39Sentence(words, sentence);
+  uint8_t seed[ck::SEED_LEN];
+  ck::bip39Seed(words, seed);
+  ck::EthAccount a;
+  if (!ck::deriveEthAccount(p, seed, a)) return 1;
+  char priv[65], pub[131], acct[67], cc[65], seedHex[129];
+  ck::hexEncode(a.priv, 32, priv);
+  ck::hexEncode(a.pub, 65, pub);
+  ck::hexEncode(a.acctPub, 33, acct);
+  ck::hexEncode(a.acctChain, 32, cc);
+  ck::hexEncode(seed, 64, seedHex);
+  printf("{\"words\":\"%s\",\"seed\":\"%s\",\"priv\":\"%s\",\"pub\":\"%s\",\"acct\":\"%s\","
+         "\"cc\":\"%s\",\"pfp\":%lu,\"mfp\":%lu,\"valid\":%s,\"selftest\":%s}\n",
+         sentence, seedHex, priv, pub, acct, cc, static_cast<unsigned long>(a.parentFp),
+         static_cast<unsigned long>(a.masterFp), ck::bip39Valid(words) ? "true" : "false",
+         ck::hdSelfTest() ? "true" : "false");
+  return 0;
 }
 
 // Records every distinct frame the device would put on its screen.
@@ -578,6 +643,33 @@ int renderSamples(const std::string& dir) {
   fault.faulted = true;
   shot("24-fault", fault, ex);
 
+  // A wallet created on the device: the phrase, then the quiz. (The BIP-39
+  // test phrase "abandon ... about", never a real one.)
+  uint8_t zeroEntropy[16] = {0};
+  uint16_t words[ck::MNEMONIC_WORDS];
+  ck::bip39FromEntropy(zeroEntropy, words);
+  ck::Status backup;
+  backup.connected = backup.session = true;
+  backup.prompt = ck::Prompt::Backup;
+  backup.words = words;
+  shot("25-backup-words", backup, ex);
+  backup.backupPage = 3;
+  shot("26-backup-words-4", backup, ex);
+  ck::Status check = backup;
+  check.prompt = ck::Prompt::Check;
+  check.checkNum = 1;
+  check.checkPos = 12;
+  static const uint16_t choices[3] = {1300, 3, 77};
+  check.choices = choices;
+  shot("27-backup-check", check, ex);
+  check.checkNum = 3;
+  check.choices = nullptr;
+  shot("28-backup-checked", check, ex);
+  ck::Status wrong = backup;
+  wrong.backupPage = 0;
+  wrong.notice = "wrong_word";
+  shot("29-backup-wrong", wrong, ex);
+
   // Lookalike rule: 3 + 3 matching end digits (or 8 together) flag; equal or
   // unrelated addresses do not.
   struct Look {
@@ -638,10 +730,16 @@ bool parseArgs(int argc, char** argv, Options& o) {
       o.config.holdMs = static_cast<uint32_t>(v);
     } else if (a == "--cool-unit" && next(v)) {
       o.config.coolUnitMs = static_cast<uint32_t>(v);
+    } else if (a == "--setup-timeout" && next(v)) {
+      o.config.setupTimeoutMs = static_cast<uint32_t>(v);
     } else if (a == "--screen-dir" && i + 1 < argc) {
       o.screenDir = argv[++i];
     } else if (a == "--render-samples" && i + 1 < argc) {
       o.samplesDir = argv[++i];
+    } else if (a == "--display") {
+      o.display = true;
+    } else if (a == "--derive" && i + 1 < argc) {
+      o.deriveHex = argv[++i];
     } else {
       fprintf(stderr, "unknown or incomplete argument: %s\n", a.c_str());
       return false;
@@ -658,10 +756,11 @@ int main(int argc, char** argv) {
   if (!opt.samplesDir.empty()) return renderSamples(opt.samplesDir);
 
   HostPlatform platform(opt.statePath);
+  if (!opt.deriveHex.empty()) return deriveMode(platform, opt.deriveHex);
   auto device = std::make_unique<ck::Device>(platform, opt.config);
-  const bool screen = !opt.screenDir.empty();
+  const bool screen = !opt.screenDir.empty() || opt.display;
   std::unique_ptr<ScreenRecorder> recorder;
-  if (screen) recorder = std::make_unique<ScreenRecorder>(opt.screenDir);
+  if (!opt.screenDir.empty()) recorder = std::make_unique<ScreenRecorder>(opt.screenDir);
   device->setDisplay(screen);
   if (!device->begin()) {
     fprintf(stderr, "ck_sim: self-test failed\n");
@@ -709,6 +808,8 @@ int main(int argc, char** argv) {
         device->onConnect();
         device->note("erased");
         fprintf(stderr, "ck_sim: factory reset by button hold\n");
+      } else if (line == "!screen") {
+        platform.sendLine(screenJson(*device).c_str());
       } else if (line == "!disconnect") {
         device->onDisconnect();
         device->onConnect();

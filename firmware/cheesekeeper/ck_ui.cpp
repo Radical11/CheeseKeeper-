@@ -476,6 +476,48 @@ void eraseScreen(const Status& st, Canvas& c) {
   footer(c, "BOOT = erase", "wait=no");
 }
 
+void message(Canvas& c, const char* title, const char* big, const char* body);
+
+// The new recovery phrase, three words a page in large letters. Only ever
+// drawn here: the phrase is not sent to the phone or the serial console.
+void backupScreen(const Status& st, Canvas& c) {
+  char title[24];
+  const unsigned first = st.backupPage * BACKUP_PER_PAGE + 1;
+  snprintf(title, sizeof(title), "WORDS %u-%u/%u", first, first + BACKUP_PER_PAGE - 1,
+           static_cast<unsigned>(MNEMONIC_WORDS));
+  header(c, title, "BOOT>");
+  for (unsigned i = 0; i < BACKUP_PER_PAGE; i++) {
+    const unsigned n = first + i;
+    const int y = 12 + 15 * static_cast<int>(i);
+    char num[4], word[9];
+    snprintf(num, sizeof(num), "%2u", n);
+    c.print(0, y + 4, num);
+    bip39Word(st.words[n - 1], word);
+    c.printBig(16, y, word);
+  }
+}
+
+// The backup quiz: the phone sends back only the letter, never the word.
+void checkScreen(const Status& st, Canvas& c) {
+  if (st.choices == nullptr) {
+    message(c, "BACKUP CHECKED", "GOOD",
+            "Keep the paper safe and offline. Finish in the app.");
+    return;
+  }
+  char title[24], right[8];
+  snprintf(title, sizeof(title), "WORD #%u ?", static_cast<unsigned>(st.checkPos));
+  snprintf(right, sizeof(right), "%u/%u", static_cast<unsigned>(st.checkNum),
+           static_cast<unsigned>(CHECK_WORDS));
+  header(c, title, right);
+  for (unsigned i = 0; i < CHECK_CHOICES; i++) {
+    const int y = 12 + 15 * static_cast<int>(i);
+    char line[16], word[9];
+    bip39Word(st.choices[i], word);
+    snprintf(line, sizeof(line), "%c %s", static_cast<char>('A' + i), word);
+    c.printBig(0, y, line);
+  }
+}
+
 struct NoticeText {
   const char* code;
   const char* big;
@@ -490,6 +532,8 @@ const NoticeText NOTICES[] = {
     {"policy_set", "CHANGED", nullptr},
     {"paired", "PAIRED", "The wallet is set up. Only your phone can talk to this device."},
     {"erased", "ERASED", "The wallet key is gone from this device."},
+    {"wrong_word", "WRONG", "Not that one. Press BOOT and read your words again."},
+    {"setup_expired", "TIMED OUT", "Setup took too long: nothing was stored. Start again."},
     {"wiped", "ERASED", "Too many wrong passwords: the wallet key is gone."},
     {"button_timeout", "TIMED OUT", "No button press. Nothing was signed or changed."},
     {"cancelled", "CANCELLED", "The phone withdrew the request. Nothing was signed."},
@@ -628,6 +672,17 @@ void renderScreen(const Status& st, const UiExtras& ex, Canvas& c) {
       return eraseScreen(st, c);
     case Prompt::Policy:
       return policyScreen(st, c);
+    case Prompt::Backup:
+      if (st.words) {
+        // A wrong quiz answer sent the user back here: say so first.
+        if (st.notice != nullptr && st.noticeAgeMs < NOTICE_MS && strcmp(st.notice, "wrong_word") == 0) {
+          break;
+        }
+        return backupScreen(st, c);
+      }
+      break;
+    case Prompt::Check:
+      return checkScreen(st, c);
     case Prompt::None:
       break;
   }

@@ -18,12 +18,20 @@ how to harden it. Wire-level details are in [PROTOCOL.md](PROTOCOL.md).
 | Password | your head | Turned into `A` and the unwrap key `U` with PBKDF2-SHA256, 600 000 iterations, mixed with the phone key share |
 | Phone key share `K` | Android Keystore (StrongBox or TEE) | HMAC key that never leaves the phone's secure hardware; works only while the phone is unlocked. Software fallback where there is no keystore |
 | Wallet record | phone (app-private storage, backups off) | Address, public key, salt, iteration count, pinned device identity, the phone's pairing private key, the name of the share key. **No wallet secret** |
-| Recovery phrase | paper, offline | BIP39, path `m/44'/60'/0'/0/0`. Restores everything |
+| Recovery phrase | paper, offline | BIP39, path `m/44'/60'/0'/0/0`. Restores everything. Created on the device (firmware 4.2 with a screen), it was only ever on the device's screen |
 
-The phone handles the wallet private key only during setup (generated or
-imported, sent to the device inside the encrypted session, then wiped from
-memory) and when you check your recovery phrase (it derives the address,
-compares, and wipes).
+**Created on the device (recommended, firmware 4.2 with a screen):** the
+CheeseKeeper makes the recovery phrase from its own hardware random generator,
+shows it only on its screen, checks your paper copy with two questions whose
+answers are letters (A/B/C), derives the key and stores it. The phone never
+holds the phrase or the private key, not even during setup, so malware on the
+phone at setup time learns nothing it could use later.
+
+**Created on the phone, restored or imported:** the phone handles the private
+key during setup (sent to the device inside the encrypted session, then wiped
+from memory). The phone also handles a phrase whenever you check it in
+Settings (it derives the address, compares, and wipes). Settings shows which
+kind of wallet you have.
 
 ## What an attacker needs, case by case
 
@@ -40,10 +48,19 @@ compares, and wipes).
 | Radio eavesdropper | Sees only the `hello` handshake and AES-GCM ciphertext. Session keys need the device's identity key (and, once paired, the phone's pairing key); proofs are single-use and bound to the action and the transaction |
 | Active radio attacker (impostor device) | Before pairing: could pose as your device. Compare the fingerprint the app shows with the ID on the device's screen (the pairing prompt shows it) or serial console. After pairing: refused (`wrong_device`) because its identity key differs |
 | Active radio attacker (fake phone) | Before pairing: could pair first (you would notice: your own pairing then fails with `already_provisioned`). After pairing: cannot open a session, so cannot guess passwords or trigger the self-wipe |
+| Malware on the phone at setup time | Phone-made wallet: it sees the phrase and owns the wallet forever, whatever the device does later. Device-made wallet: it sees only the public key and the letters you tap, which mean nothing without the screen |
 | The recovery phrase | Everything. Keep it offline |
 
 ## Design choices
 
+- **The device makes the wallet.** With a screen, the seed comes from the
+  ESP32's hardware random generator; the phone's 32 random bytes are mixed in
+  with HMAC keyed by the device's draw, so they cannot steer the result. The
+  BIP-39/BIP-32 code is checked against the app's at every boot (hash and
+  checksum test vectors) and in the tests against random phrases. The quiz
+  sends letters, not words, and the letters only count while the question is
+  on the screen. Nothing is stored until the backup is checked and BOOT is
+  pressed; an abandoned setup is forgotten (RAM only).
 - **The key never leaves the device after setup.** The phone sends the
   device the unsigned transaction; the device returns an ECDSA signature.
   The phone checks that the signature recovers to the wallet address before
@@ -153,26 +170,32 @@ apart.
    published fault-injection attacks have extracted eFuse keys from some
    ESP32 revisions. Use a long password regardless.
 3. **Pairing is trust on first use.** If you skip the fingerprint check, an
-   impostor present at pairing time could receive your key.
-4. **The pairing key is in app storage, not the Android Keystore.** It only
+   impostor present at pairing time could receive your key (a phone-made
+   wallet) or pose as the device that "made" your wallet. Check the ID on the
+   screen before pressing BOOT.
+4. **A phrase made on the phone stays phone-made.** Restoring it onto the
+   device does not undo that the phone once held it. For a phrase no phone has
+   seen, create a new wallet on the device and move your funds. A device
+   without a screen can only use phone-made or restored wallets.
+5. **The pairing key is in app storage, not the Android Keystore.** It only
    decides which phone may talk to the device; the password, the phone key
    share and the button are still required. The share is in the keystore;
    on platforms without one (web, desktop) it falls back to app storage and
    the settings page says so.
-5. **Losing the phone means a fresh setup.** The share key cannot be copied
+6. **Losing the phone means a fresh setup.** The share key cannot be copied
    to a new phone. Restore from the recovery phrase onto a new phone and a
    factory-reset (or new) device.
-6. **Cooling-off state is in RAM.** A reboot forgets which payments were
+7. **Cooling-off state is in RAM.** A reboot forgets which payments were
    waiting; that only makes them start waiting again. The policy itself is
    in flash.
-7. **The simulator is not secure.** Debug builds (and web demo builds made
+8. **The simulator is not secure.** Debug builds (and web demo builds made
    with `--dart-define=CK_ALLOW_SIMULATOR=true`) offer a "Simulated
    CheeseKeeper" that runs inside the app. Release phone builds do not.
-8. **RPC privacy.** The node you use (a public node by default) sees your
+9. **RPC privacy.** The node you use (a public node by default) sees your
    address and IP. Plain `http://` is allowed only for this machine and
    private LAN addresses (for a local dev chain); everything else must use
    `https://`. Android permits cleartext traffic for that reason.
-9. **No audit, no warranty.** Start on Sepolia or a local chain. The app warns
+10. **No audit, no warranty.** Start on Sepolia or a local chain. The app warns
    before switching to Ethereum mainnet.
 
 ## MetaMask (QR hardware wallet)
@@ -208,6 +231,12 @@ who can sign:
   found that a request waiting for the button outlived a broken session and
   was then answered in clear (fixed in 4.0.1). Seven planted bugs in the
   protections are each caught.
+- Wallet creation on the device (`test/device_seed_test.dart`): the
+  firmware's BIP-39, PBKDF2-SHA512 and BIP-32 code gives the same phrase,
+  seed, key and account key as the app's for 21 phrases; the whole flow
+  (words read off the screen, quiz by letter, finish, sign) runs on both
+  implementations, with wrong answers, out-of-order requests, reconnects and
+  timeouts. On the ESP32 it takes 2.2 s and derives the known BIP-39 test key.
 - The RLP parser is fuzzed separately, and the app's decoder must agree with
   it on every fuzzed transaction (`test/tx_differential_test.dart`).
 - The MetaMask path is checked against MetaMask's own keyring code

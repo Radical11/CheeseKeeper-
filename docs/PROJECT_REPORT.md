@@ -10,16 +10,16 @@ Beyond the standard hardware-wallet model it adds four protections that mainstre
 
 | Measure | Result |
 | --- | --- |
-| Automated tests | 163 passed, 0 failed, 1 skipped (needs a local chain) |
+| Automated tests | 178 passed, 0 failed, 1 skipped (needs a local chain) |
 | Protocol fuzzing (AddressSanitizer, model-checked) | 0 invariant failures over many seeds × 30,000–40,000 steps |
 | Planted-bug (mutation) detection | 7 of 7 caught (100%) |
 | App vs firmware transaction decoding | 200,000 fuzzed transactions, 0 mismatches |
 | MetaMask keyring end-to-end | 5 of 5 repeated runs passed, on both device implementations |
 | Real bugs found and fixed | 7 (1 by fuzzing, 6 on real hardware) |
-| Firmware size, classic ESP32 (Huge APP partition) | 41% of flash |
+| Firmware size, classic ESP32 (Huge APP partition) | 42% of flash |
 | Code | about 10,600 lines Dart app, 4,800 lines C/C++ firmware, 2,600 lines tests |
 
-Status: a functional prototype for test networks. It is not audited, flash encryption and secure boot are not yet enabled, and the wallet seed is still created on the phone or laptop; the security analysis and roadmap below set out what a deployable version needs.
+Status: a functional prototype for test networks. Since firmware 4.2 the board creates the wallet itself: the 12 words appear only on its screen and the phone or laptop never sees them. It is not audited, and flash encryption and secure boot are not yet enabled; the security analysis and roadmap below set out what a deployable version needs.
 
 ## Target audience and market gap
 
@@ -117,12 +117,19 @@ The device stores A, S and the wrapped key; it never stores the password, P, P' 
 3. A transcript hash and HKDF-SHA256 give 96 bytes: two AES-256-GCM keys and a confirmation key; both sides prove they hold them.
 4. Every message is AES-256-GCM with a sequence number in the nonce; a wrong number or failed tag ends the session and cancels any waiting request.
 
-**Setup (today)**
+**Setup: wallet created on the device (firmware 4.2, board with a screen)**
 
 1. The app connects, opens the session and shows the device ID; the user compares it with the board's screen.
-2. The app creates the 12-word phrase, derives the key at m/44'/60'/0'/0/0 and the public account key at m/44'/60'/0'.
-3. The user sets a password; the app derives P, P' (with the phone key share), A and U.
-4. The app sends the key, A, U and its pairing public key inside the session; the device creates S, wraps and stores the key, and waits for a BOOT press; the app then wipes its copy.
+2. The user sets a password; the app derives P, P' (with the phone key share), A and U, and sends A, U, its pairing public key and 32 random bytes (`generate`).
+3. The device draws 32 bytes from its hardware RNG, mixes in the app's bytes with HMAC keyed by its own draw, and turns the first 16 bytes into 12 BIP-39 words; PBKDF2-HMAC-SHA512 and BIP-32 give the key at m/44'/60'/0'/0/0 and the public account key at m/44'/60'/0' (2.2 s on the ESP32).
+4. The screen shows the words three at a time (BOOT turns the page), then asks for two of them with three candidates each; the user taps the letter in the app, and only the letter is sent (`confirm`).
+5. After the BOOT press (`finish`) the device creates S and stores the wrapped key as below; the app receives only the public key and account key.
+
+**Setup: wallet created on the host (boards without a screen, restore, import)**
+
+1. The app creates (or takes) the 12-word phrase, derives the key and the public account key.
+2. The user sets a password; the app derives P, P', A and U.
+3. The app sends the key, A, U and its pairing public key inside the session; the device creates S, wraps and stores the key, and waits for a BOOT press; the app then wipes its copy.
 
 **Signing a payment**
 
@@ -146,6 +153,7 @@ The wallet went through four protocol versions in three days, each fixing weakne
 
 | Date | Change (commit) | Trial, error or finding behind it |
 | --- | --- | --- |
+| 2026-12-07 | Wallet created on the device, firmware 4.2.0 | Gap 1 below: the host made the seed. Tests that read the words off the rendered screen found two display bugs before any hardware run (a page title cut off at "OF..."; the first press after a wrong answer skipped words 1-3); the fuzz build had been broken since the colour-screen commit |
 | 2026-12-06 | Bluetooth hardening, firmware 4.1.0 (`416bc72`) | Threat review: an always-visible device with a fixed address can be tracked and probed; now visible only after BOOT, random address, −6 dBm |
 | 2026-12-06 | First real Sepolia payment signed by the ESP32 | Funded 0.05 ETH from Google's faucet; sent 0.001 ETH; success in block 12283306 |
 | 2026-12-06 | Web Bluetooth notification workaround (`7dbc1d4`) | Chrome stalled at "setNotifyValue timed out after 15 s": the Bluetooth library's web backend never reports a step its core waits for |
@@ -170,11 +178,12 @@ Decisions that held up: a portable firmware core that runs on both the ESP32 and
 
 ## Verification results
 
-Every automated check now passes: 163 of 163 runnable tests, 7 of 7 planted bugs caught, and 0 mismatches across 200,000 fuzzed transactions; the one real bug the fuzzer found was fixed in firmware 4.0.1.
+Every automated check now passes: 178 of 178 runnable tests, 7 of 7 planted bugs caught, and 0 mismatches across 200,000 fuzzed transactions; the one real bug the fuzzer found was fixed in firmware 4.0.1.
 
 | Check | Scope | Passed | Failed | Rate |
 | --- | --- | --- | --- | --- |
-| Full test suite (`flutter test`) | 164 tests; 1 skipped without a local chain | 163 | 0 | 100% of runnable |
+| Full test suite (`flutter test`) | 179 tests; 1 skipped without a local chain | 178 | 0 | 100% of runnable |
+| Wallet created on the device | firmware BIP-39/PBKDF2-SHA512/BIP-32 vs the app on 21 phrases; full flow, wrong answers, ordering, reconnect and timeout on both implementations | 15 | 0 | 100% |
 | Protocol and security suite | 77 tests, run against the real firmware core and the app's simulator | 77 | 0 | 100% |
 | MetaMask QR layer | 32 tests incl. reference vectors from MetaMask's libraries | 32 | 0 | 100% |
 | MetaMask keyring end-to-end | 5 repeated runs × 2 device implementations | 10 | 0 | 100% (after one test fix) |
@@ -183,7 +192,7 @@ Every automated check now passes: 163 of 163 runnable tests, 7 of 7 planted bugs
 | Transaction-parser fuzzer | 100,000–300,000 inputs per seed | no memory error | 0 | — |
 | App vs firmware decoding | 200,000 fuzzed transactions | 200,000 agree | 0 | 100% |
 | Damaged QR codes | 5,000 random corruptions | no crash | 0 | 100% |
-| Firmware builds | ESP32 (Huge APP 41%, default 97–98%), ESP32-S3 60%, ESP32-C3 65% | 4 | 0 | 100% |
+| Firmware builds | ESP32 (Huge APP 42%, default 97–98% before 4.2), ESP32-S3 60%, ESP32-C3 65% | 4 | 0 | 100% |
 
 ![Automated tests grew from 40 to 163 across eight milestones](report/tests-by-milestone.png)
 
@@ -208,6 +217,7 @@ On real hardware the device itself worked once one firmware bug was fixed; the v
 | Faucet funding (Google Cloud Web3) | Pass: 0.05 Sepolia ETH | Sent by Claude in Chrome on the user's request |
 | Payment signed by the ESP32 | Pass: 0.001 ETH, EIP-1559, success in block 12283306 | User entered the password and pressed BOOT |
 | Firmware 4.1.0 flash | Pass: wallet kept, random address, −6 dBm, laptop session opened | The board hiding itself after 60 s is not yet observed, because a session stayed open during the test |
+| Firmware 4.2.0 flash | Pass: self-test (now with SHA-512, RIPEMD-160, HMAC-SHA512 and BIP-39 vectors), wallet kept | A bench build derived the BIP-39 test phrase's key on the chip: seed 655 ms, BIP-32 path 1,551 ms, key correct. Creating a wallet on the board itself needs the board reset first (BOOT held 10 s) |
 
 **On-chain evidence (Sepolia):**
 
@@ -219,20 +229,20 @@ Not yet run on hardware: the MetaMask QR flow end to end (tested against MetaMas
 
 ## Security analysis: gaps and attack types
 
-Of 25 attack types reviewed, 8 (32%) are mitigated, 10 (40%) partly mitigated and 7 (28%) open; the open ones that matter are a compromised host during setup, firmware replacement by someone with brief physical access, and reading the board's unencrypted flash.
+Of 25 attack types reviewed, 9 (36%) are mitigated, 10 (40%) partly mitigated and 6 (24%) open; the open ones that matter are firmware replacement by someone with brief physical access and reading the board's unencrypted flash.
 
-The root cause of the worst gaps is architectural: the phone or laptop generates the recovery phrase and private key at setup, and the ESP32 is a general-purpose chip with flash encryption and secure boot not yet enabled. Percentages are a count over this list, not a probability of attack.
+The worst gap, the phone or laptop generating the recovery phrase and private key at setup, is closed by firmware 4.2 for wallets created on the board. What remains is the chip itself: the ESP32 is a general-purpose chip with flash encryption and secure boot not yet enabled. Percentages are a count over this list, not a probability of attack.
 
 | # | Attack | Attacker needs | Status today | Severity | Fix |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Malware reads the seed or key during setup | Malware on the phone or laptop at setup time | Open | Critical | Generate the seed on the device and show it on its screen |
+| 1 | Malware reads the seed or key during setup | Malware on the phone or laptop at setup time | Mitigated (firmware 4.2): the board makes the seed and shows it only on its screen; still open if the user creates or restores the wallet on the host | — | — |
 | 2 | Firmware swapped ("evil maid"): fake firmware keeps the stored data and steals the key at the next signing | Two minutes with the board and a USB cable | Open | Critical | Secure boot v2, flash encryption, USB download mode disabled |
 | 3 | Flash dump, then offline password guessing | The board; plus the laptop profile, or a weak password | Open | High | Flash and NVS encryption; secure element; strong passphrase; hardware key share |
 | 4 | Browser extension or profile copy reads the laptop wallet's storage | A malicious extension, or the Chrome profile | Open (laptop build) | High | Keep secrets out of browser storage; use the Android app for real funds |
 | 5 | Power analysis or voltage glitching on the ESP32 | The board and lab equipment | Open | High | Secure element (ATECC608B or OPTIGA Trust M) |
 | 6 | Debug build: data read over USB debugging, screenshots allowed | The unlocked demo phone and a cable | Open (demo build) | Medium | Release builds only |
 | 7 | Jamming or holding the only Bluetooth connection | A radio nearby | Open (accepted) | Low | None needed: cannot make it sign |
-| 8 | Fake board picked during setup | A lookalike device nearby at setup | Partly: user must compare the ID on both screens | High | On-device seed removes what a fake board could steal |
+| 8 | Fake board picked during setup | A lookalike device nearby at setup | Partly: user must compare the ID on both screens; a fake board that "creates" the wallet could pick a seed its owner knows | High | Device attestation (a maker-signed identity key) |
 | 9 | Keylogger captures the password | Malware on the host | Partly: also needs board, key share and BOOT | Medium | PIN entry on the device's touchscreen |
 | 10 | Huge network fee slipped into a payment | Malware on the host | Partly: fee shown only on a later screen page | Medium | Fee cap and fee on the first page |
 | 11 | Lookalike (address-poisoning) recipient | Scam address in your history | Partly: caught only for addresses this device paid before | Medium | Larger payee memory; contact names |
@@ -288,11 +298,11 @@ CheeseKeeper is safe for test networks today and not yet for meaningful mainnet 
 
 ## Feasible targets
 
-Seven targets bring CheeseKeeper to the security baseline of a standard hardware wallet, and the first three close the critical gaps with existing parts plus a $1–$2 chip. Effort figures are estimates for one developer.
+Seven targets bring CheeseKeeper to the security baseline of a standard hardware wallet. The first, a seed created on the device, is done (firmware 4.2); the next two close the remaining critical gaps with existing parts plus a $1–$2 chip. Effort figures are estimates for one developer.
 
 | Target | Baseline a standard hardware wallet sets | CheeseKeeper today | Feasible next step | Estimated effort |
 | --- | --- | --- | --- | --- |
-| Seed created on the device | The phrase never touches the host | Created on the phone or laptop | Generate with the ESP32 hardware RNG; show the 12 words on the TFT; the app becomes watch-only | 1–2 weeks |
+| Seed created on the device | The phrase never touches the host | **Done (firmware 4.2):** ESP32 hardware RNG, words shown only on the TFT/OLED, backup quiz by letter | Make it the only option on boards with a screen; device attestation against fake boards | Done |
 | Secure boot and flash encryption | Firmware verified at boot; storage encrypted | Off | Enable Secure Boot v2, flash and NVS encryption, secure download mode, JTAG off | 2–3 days, plus a spare board |
 | Secure element | Secret and retry counter in tamper-resistant silicon | None | ATECC608B over I2C holds the device secret and enforces the wrong-PIN limit | 2–3 weeks |
 | PIN entered on the device | Host never sees the PIN | Password typed on the host | PIN pad on the TFT's touch controller (XPT2046, already on the screen board); keep the phone key share as a second factor | 1–2 weeks |

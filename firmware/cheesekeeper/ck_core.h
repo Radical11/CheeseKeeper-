@@ -29,14 +29,21 @@
 //    cannot go unnoticed;
 //  * phone key share: the app can mix a secret held by the phone's secure
 //    hardware into the password keys (the device only records that it did).
+//
+// Firmware 4.2 lets a device with a screen create the wallet itself
+// (`generate`): the recovery phrase comes from its own random generator, is
+// shown only on its own screen, and the backup is checked with a quiz whose
+// answers are letters (A/B/C) typed on the phone - so the phone never learns
+// a single word. See ck_hd.h for the derivation.
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include "ck_eth.h"
+#include "ck_hd.h"
 
-#define CK_FW_VERSION "4.1.0"
+#define CK_FW_VERSION "4.2.0"
 #define CK_PROTO_VERSION 4
 
 namespace ck {
@@ -53,6 +60,11 @@ constexpr size_t MAX_OUT = 1024;      // longest response line (after sealing)
 constexpr size_t PAYEE_MAX = 64;      // recipients the device remembers (most recent first)
 constexpr size_t COOL_SLOTS = 4;      // new payees cooling off at the same time
 constexpr uint32_t COOL_MAX_MIN = 1440;  // longest cooling-off delay (24 h)
+constexpr uint8_t BACKUP_PER_PAGE = 3;   // recovery words on one screen page
+constexpr uint8_t BACKUP_PAGES = MNEMONIC_WORDS / BACKUP_PER_PAGE;
+constexpr uint8_t CHECK_WORDS = 2;       // words the backup quiz asks for
+constexpr uint8_t CHECK_CHOICES = 3;     // candidates per question (A, B, C)
+constexpr uint32_t WRONG_NOTICE_MS = 5000;  // = NOTICE_MS (ck_ui.h)
 
 // How a payment's recipient relates to the device's own payee list.
 enum class Payee : uint8_t {
@@ -108,6 +120,13 @@ class Platform {
   virtual bool k1Check(const uint8_t priv[KEY_LEN], const uint8_t pub[PUB_LEN]) = 0;
   virtual bool k1Sign(const uint8_t priv[KEY_LEN], const uint8_t pub[PUB_LEN],
                       const uint8_t hash[32], uint8_t sig[64]) = 0;
+  // The uncompressed public key (04||X||Y) of a secp256k1 private key. Only
+  // needed to create a wallet on the device (`generate`).
+  virtual bool k1Public(const uint8_t priv[KEY_LEN], uint8_t pub[PUB_LEN]) {
+    (void)priv;
+    (void)pub;
+    return false;
+  }
 
   // Monotonic milliseconds since boot (may wrap).
   virtual uint32_t nowMs() = 0;
@@ -124,7 +143,8 @@ class Platform {
 };
 
 // What a confirmation prompt is about (see Device::status()).
-enum class Prompt : uint8_t { None, Pair, Sign, Erase, Policy };
+// Backup: the new recovery phrase, page by page; Check: the backup quiz.
+enum class Prompt : uint8_t { None, Pair, Sign, Erase, Policy, Backup, Check };
 
 // Snapshot of the device state for its own screen (ck_ui.h). Everything in
 // it comes from the device itself, never from text the phone sent.
@@ -157,6 +177,14 @@ struct Status {
   uint32_t logCount = 0;
   const uint8_t* logHead = nullptr;
   bool phoneShare = false;        // the password keys include a phone-held secret
+  // Prompt::Backup: the 12 word indices and the page shown (0..BACKUP_PAGES-1).
+  const uint16_t* words = nullptr;
+  uint8_t backupPage = 0;
+  // Prompt::Check: question checkNum of CHECK_WORDS (checkNum > CHECK_WORDS:
+  // all answered), the word number asked for (1-based) and the candidates.
+  uint8_t checkNum = 0;
+  uint8_t checkPos = 0;
+  const uint16_t* choices = nullptr;
 };
 
 struct Config {
@@ -167,6 +195,7 @@ struct Config {
   bool fastLockout = false;         // tests only: lockout delays divided by 10
   uint32_t holdMs = 5000;           // BOOT hold that overrides a lookalike warning
   uint32_t coolUnitMs = 60000;      // one cooling-off "minute" (tests shorten it)
+  uint32_t setupTimeoutMs = 600000; // a phrase being backed up is dropped after this idle time
 };
 
 // Lockout delay after `failures` consecutive wrong passwords:
@@ -222,12 +251,33 @@ class Device {
   // The platform found a screen: reported to the phone in info/hello, so the
   // app can tell the user where to read the transaction.
   void setDisplay(bool present) { display_ = present; }
+  // A new wallet is being created on the device (phrase shown or quiz on).
+  bool creating() const { return setup_.active; }
   // Record an outcome for the screen (also used by the platform, e.g. after a
   // factory reset by button hold).
   void note(const char* code);
 
  private:
   enum class Pending : uint8_t { None, Provision, Sign, Wipe, Policy };
+
+  // A wallet being created on the device: the phrase while the user writes
+  // it down and takes the quiz (RAM only; gone on disconnect, reboot or
+  // after Config::setupTimeoutMs idle).
+  struct Setup {
+    bool active = false;
+    uint16_t words[MNEMONIC_WORDS] = {0};
+    uint8_t page = 0;              // 0..BACKUP_PAGES-1 words, BACKUP_PAGES quiz
+    uint8_t answered = 0;          // quiz questions answered right
+    uint8_t pos[CHECK_WORDS] = {0};       // 0-based word numbers asked for
+    uint16_t choices[CHECK_CHOICES] = {0};
+    uint8_t answer = 0;            // index of the right word in choices
+    uint32_t touched = 0;          // last button press or answer
+    uint8_t auth[KEY_LEN] = {0};
+    uint8_t unwrap[KEY_LEN] = {0};
+    uint8_t phone[PUB_LEN] = {0};
+    uint8_t share = 0;
+    EthAccount account = {};
+  };
 
   // A request waiting out the cooling-off delay (RAM only: the ESP32 has no
   // clock that survives power-off, so a reboot starts the wait again).
@@ -248,6 +298,13 @@ class Device {
   void cmdWipe(int32_t id, const char* proofHex);
   void cmdPolicy(int32_t id, const char* proofHex, int32_t minutes);
   void cmdCancel(int32_t id);
+  void cmdGenerate(int32_t id, const char* authHex, const char* unwrapHex, const char* phoneHex,
+                   const char* share, const char* entropyHex);
+  void cmdConfirm(int32_t id, int32_t question, int32_t pick);
+  void cmdFinish(int32_t id);
+  void newQuestion();
+  uint32_t randomBelow(uint32_t n);
+  void endSetup();
 
   // Common password-proof path. On success returns true (failure counter
   // cleared); otherwise it has already replied.
@@ -363,6 +420,10 @@ class Device {
   uint8_t logHead_[32] = {0};
 
   uint8_t share_ = 0;             // see pendingShare_
+  uint8_t origin_ = 0;            // 1: the seed was created on this device
+
+  Setup setup_;
+  bool pendingFromSetup_ = false; // Pending::Provision finishes a `generate`
 };
 
 // The transaction as JSON for the phone: {"type":2,"chain":"1","nonce":"0",

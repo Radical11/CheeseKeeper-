@@ -1108,7 +1108,14 @@ class Fuzzer {
   }
 
   void garbage() {
-    switch (U(12)) {
+    switch (U(15)) {
+      // Wallet creation on the device: this device has no screen, so these
+      // must all be refused without changing anything.
+      case 12: hostileSealed("{\"cmd\":\"generate\",\"auth\":\"" + hex(randBytes(U(40))) + "\",\"entropy\":" +
+                             (P(0.5) ? "7" : "\"" + hex(randBytes(U(40))) + "\"") + "}"); break;
+      case 13: hostileSealed("{\"cmd\":\"confirm\",\"q\":" + std::to_string(static_cast<int>(R() % 7) - 2) +
+                             ",\"pick\":" + (P(0.5) ? std::string("\"A\"") : std::to_string(R() % 5)) + "}"); break;
+      case 14: hostileSealed("{\"cmd\":\"finish\"}"); break;
       case 0: {  // random bytes
         Bytes b = randBytes(U(300));
         std::string s(b.begin(), b.end());

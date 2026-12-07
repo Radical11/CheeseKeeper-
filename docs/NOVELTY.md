@@ -158,9 +158,10 @@ Settings when the device signed something it did not ask for.
 
 Device-generated seeds shown on the screen, duress PINs, multisig, Shamir
 backups, passkey / P-256 smart accounts and MPC between phone and device all
-exist in shipping products. They may still be worth doing (device-side seed
-generation would remove the "setup happens on the phone" weakness in
-[SECURITY.md](SECURITY.md)), but not as a novelty claim.
+exist in shipping products. They may still be worth doing, but not as a
+novelty claim. Device-side seed generation is now built (firmware 4.2): it
+removes the "setup happens on the phone" weakness described in
+[SECURITY.md](SECURITY.md).
 
 ## Together
 

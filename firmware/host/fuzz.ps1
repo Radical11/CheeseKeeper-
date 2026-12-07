@@ -38,7 +38,7 @@ if (-not $vs) { throw 'Visual Studio C++ tools not found' }
 $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 $exe = Join-Path $out 'fuzz.exe'
 $cmd = "`"$vcvars`" >nul && cl /nologo /std:c++17 /EHsc /O1 /Zi /W3 /DNOMINMAX /fsanitize=address " +
-       "/I`"$Core`" /I`"$here`" /I`"$ajson`" `"$here\fuzz.cpp`" `"$Core\ck_core.cpp`" `"$Core\ck_eth.cpp`" `"$Core\ck_ui.cpp`" " +
+       "/I`"$Core`" /I`"$here`" /I`"$ajson`" `"$here\fuzz.cpp`" `"$Core\ck_core.cpp`" `"$Core\ck_eth.cpp`" `"$Core\ck_hd.cpp`" `"$Core\ck_ui.cpp`" `"$Core\ck_tftui.cpp`" " +
        "/Fo`"$out\\`" /Fd`"$out\\`" /Fe`"$exe`" bcrypt.lib"
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "compile failed ($LASTEXITCODE)" }

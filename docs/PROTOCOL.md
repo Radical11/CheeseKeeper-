@@ -7,8 +7,10 @@ exercise it. The in-app simulator (`lib/core/device/simulated_device.dart`)
 implements it too.
 
 In one paragraph: the phone opens an encrypted, mutually authenticated session
-with `hello`. Inside it, the phone hands the wallet's private key and its own
-pairing public key to the device once (`provision`); the device stores the
+with `hello`. Inside it, either the device creates the wallet itself and shows
+its recovery phrase only on its own screen (`generate`, `confirm`, `finish`,
+firmware 4.2), or the phone hands over a private key it made or restored
+(`provision`). Either way the phone gives its pairing public key; the device stores the
 wallet key encrypted under a key that needs both the password and a
 device-only secret, and from then on opens sessions only for that phone. The
 key never leaves the device. Each payment is a `sign` request carrying a
@@ -22,6 +24,10 @@ and flags new and lookalike recipients itself; it can hold back first
 payments to new recipients (cooling-off); it keeps a hash-chained log of
 everything it signed; and the password keys can include a secret held in the
 phone's secure hardware.
+
+Firmware 4.2 (same protocol number, announced by `seedgen` in `hello` and
+`info`) lets a device with a screen create the wallet: the phone never sees
+the recovery phrase or the key. See [Wallet created on the device](#wallet-created-on-the-device).
 
 ## What changed from version 3
 
@@ -180,6 +186,9 @@ Every request has a `cmd` and an integer `id`, echoed in the response.
 | `info` | – | no | status (below); plaintext or sealed |
 | `hello` | `epk` | no | handshake (above); plaintext |
 | `provision` | `auth` = A, `unwrap` = U, `key` = wallet private key (32 bytes), `pub` = its secp256k1 public key (65 bytes), `phone` = the phone's P-256 pairing public key (65 bytes), `share` = `hardware` / `software` / `none` (optional) | yes | `pub` |
+| `generate` | `auth`, `unwrap`, `phone`, `share` as for `provision`; `entropy` = 32 bytes from the phone (optional) | no | `words` 12, `pages` 4, `checks` 2, `choices` 3 |
+| `confirm` | `q` = question number (1, 2), `pick` = 0 for A, 1 for B, 2 for C | no | `done`, `next` |
+| `finish` | – | yes | `pub`, `account` {`pub`, `cc`, `pfp`, `mfp`}, `seed`: `device` |
 | `challenge` | – | no | `nonce`: hex(16) |
 | `verify` | `proof` | no | `{"ok":true}` (login) |
 | `sign` | `proof`, `unwrap` = U, `tx` = the unsigned transaction (hex, ≤ 400 bytes) | yes (held for a lookalike) | `sig`: hex(64) = r ‖ s, `tx`: the device's reading (below), `payee`, `log` |
@@ -189,14 +198,18 @@ Every request has a `cmd` and an integer `id`, echoed in the response.
 
 ```json
 → {"id":7,"cmd":"info"}
-← {"id":7,"ok":true,"fw":"4.1.0","proto":4,"provisioned":true,"paired":true,"failures":0,
+← {"id":7,"ok":true,"fw":"4.2.0","proto":4,"provisioned":true,"paired":true,"failures":0,
    "maxFailures":10,"lockedMs":0,"button":true,"pending":false,"session":true,"display":true,
-   "coolMin":60,"share":"hardware","log":{"n":37,"head":"9f2c1a3b…"},
+   "seedgen":true,"coolMin":60,"share":"hardware","seed":"device","log":{"n":37,"head":"9f2c1a3b…"},
    "cooling":[{"to":"0x5aae…beaed","readyMs":2460000}]}
 ```
 
-`coolMin`, `share`, `log` and `cooling` are only sent inside the session, by
-a provisioned device. `cooling` lists recipients waiting out the cooling-off
+`seedgen` (firmware 4.2+) says the device can create the wallet itself (it
+has a screen). `coolMin`, `share`, `seed` (where the recovery phrase was
+made: `device` or `phone`), `log` and `cooling` are only sent inside the
+session, by a provisioned device. While a wallet is being created, a sealed
+`info` also carries `setup`: `words` (phrase on screen), `check` (quiz) or
+`checked`. `cooling` lists recipients waiting out the cooling-off
 delay (`readyMs` 0: send again now) and a pending weaker policy (`coolMin`
 instead of `to`).
 
@@ -218,6 +231,47 @@ The phone then wipes its copy of the private key. It keeps only the
 public key, salt, iteration count, device id, pinned identity key and its own
 pairing key. The record holds no wallet secret; the pairing key only lets this
 phone open sessions.
+
+### Wallet created on the device
+
+Firmware 4.2 with a screen. The recovery phrase never leaves the device: not
+over Bluetooth, not on the serial console. The phone only learns the public
+key and the public account key.
+
+1. `generate` (only on an empty device; `no_display` without a screen). The
+   device draws 32 bytes from its hardware generator and mixes in the
+   phone's optional `entropy`:
+
+   ```
+   E      = first 16 bytes of HMAC(device random 32, "ck-seed-v4" ‖ phone entropy)
+   phrase = BIP-39(E)                                  (12 English words)
+   seed   = PBKDF2-HMAC-SHA512(phrase, "mnemonic", 2048)
+   key    = BIP-32 m/44'/60'/0'/0/0;  account key = m/44'/60'/0' (public part)
+   ```
+
+   Keyed by the device's own draw, the phone's bytes cannot make `E`
+   predictable; they only help if the device's generator were weak. It takes
+   about 2.2 s on an ESP32 (PBKDF2 0.7 s, BIP-32 1.5 s). The device also picks
+   two word positions to ask about. All of this is in RAM only.
+2. The screen shows the words three at a time (`WORDS 1-3/12`); each BOOT
+   press shows the next three. After word 12 it asks `WORD #n ?` with three
+   candidates, A, B and C, the right one at a random place. From the question
+   BOOT goes back to word 1.
+3. `confirm {q, pick}`: the phone sends only the letter the user tapped. It
+   is accepted only while the question is on the screen (`not_shown`
+   otherwise) and only for the current question (`stale`). A wrong letter
+   answers `wrong_word` and sends the screen back to the words (the first
+   press clears the "WRONG" message); the same position is asked later with
+   new candidates. After two right answers, `done: true`.
+4. `finish` (`not_checked` before that): the usual pairing prompt and BOOT
+   press, then the device stores everything exactly as `provision` does and
+   answers `pub`, `account` and `seed: "device"`. The app checks that the
+   account key leads to `pub`.
+
+The setup is dropped, and nothing is stored, when the link drops, a new
+`hello` arrives, `cancel` is sent with nothing pending, the device is reset,
+or ten minutes pass without a button press or answer (`setup_expired` on the
+screen). `provision` answers `busy` while a setup runs.
 
 ### Proofs
 
@@ -390,6 +444,7 @@ forgets the paired phone.
 | `bad_tx`, `unsupported_tx` | the transaction was refused (see the table above) |
 | `cooling_off` | the request waits out the cooling-off delay; `retryMs`, `coolMin`, `payee` |
 | `busy`, `button_timeout`, `cancelled` | button flow |
+| `no_display`, `no_setup`, `not_shown`, `stale`, `wrong_word`, `not_checked` | wallet created on the device (above) |
 | `storage_error`, `crypto_error`, `fault` | device problem (flash, crypto, failed self-test) |
 
 The app adds `wrong_device` (identity key differs from the pinned one),
