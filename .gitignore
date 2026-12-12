@@ -52,3 +52,10 @@ app.dSYM/
 # Sensitive files - add your own here
 # .env
 # secrets.json
+# Local build outputs
+firmware/host/build/
+.flutter-plugins-dependencies
+.dart_tool/
+local-chain/node_modules/
+.DS_Store
+tool/metamask_compat/node_modules/
