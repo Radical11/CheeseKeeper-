@@ -28,11 +28,11 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show compute;
 import 'package:pointycastle/export.dart';
 import 'package:web3dart/crypto.dart' as eth;
 
 import '../qr/eth_qr.dart' show AccountKey;
+import 'pbkdf2.dart';
 
 const String labelAuth = 'ck-auth-v3';
 const String labelUnwrap = 'ck-unwrap-v3';
@@ -217,9 +217,12 @@ class PasswordKeys {
   final Uint8List unwrapKey;
 
   static Uint8List _pbkdf2(String password, Uint8List salt, int iterations) {
-    final kdf = PBKDF2KeyDerivator(HMac(SHA256Digest(), 64))
-      ..init(Pbkdf2Parameters(salt, iterations, 32));
-    return kdf.process(Uint8List.fromList(utf8.encode(password)));
+    final bytes = Uint8List.fromList(utf8.encode(password));
+    try {
+      return pbkdf2Sha256Sync(bytes, salt, iterations, 32);
+    } finally {
+      wipe(bytes);
+    }
   }
 
   static PasswordKeys _fromP(Uint8List p) =>
@@ -243,12 +246,18 @@ class PasswordKeys {
     }
   }
 
-  /// Runs PBKDF2 on a background isolate so the UI stays responsive, then
-  /// (with a phone key share) has the phone's secure hardware mix in its
-  /// secret.
+  /// Runs PBKDF2 off the UI thread (a background isolate, or WebCrypto in a
+  /// browser), then (with a phone key share) has the phone's secure hardware
+  /// mix in its secret.
   static Future<PasswordKeys> derive(String password, Uint8List salt, int iterations,
       {Future<Uint8List> Function(Uint8List input)? share}) async {
-    final p = await compute(_pbkdf2Isolate, [password, salt, iterations]);
+    final bytes = Uint8List.fromList(utf8.encode(password));
+    final Uint8List p;
+    try {
+      p = await pbkdf2Sha256(bytes, salt, iterations, 32);
+    } finally {
+      wipe(bytes);
+    }
     try {
       if (share == null) return _fromP(p);
       final input = labelledMac(p, labelShareIn);
@@ -263,9 +272,6 @@ class PasswordKeys {
       wipe(p);
     }
   }
-
-  static Uint8List _pbkdf2Isolate(List<Object> args) =>
-      _pbkdf2(args[0] as String, args[1] as Uint8List, args[2] as int);
 
   void dispose() {
     wipe(authKey);

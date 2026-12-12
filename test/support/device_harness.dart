@@ -59,6 +59,9 @@ abstract class DeviceHarness {
   Future<void> buttonDown();
   Future<void> buttonUp();
   Future<void> holdButtonForReset();
+
+  /// The touch screen's NO button.
+  Future<void> refuse();
   Future<void> reboot();
 
   /// The text lines the device's screen shows now (as a person reads it).
@@ -188,6 +191,8 @@ class FirmwareSimHarness extends DeviceHarness {
   @override
   Future<void> buttonUp() => _t.control('!release');
   @override
+  Future<void> refuse() => _t.control('!refuse');
+  @override
   Future<void> holdButtonForReset() async {
     await _t.control('!hold');
     await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -265,6 +270,8 @@ class DartSimHarness extends DeviceHarness {
   Future<void> buttonDown() async => _device.buttonDown();
   @override
   Future<void> buttonUp() async => _device.buttonUp();
+  @override
+  Future<void> refuse() async => _device.refuse();
   @override
   Future<void> holdButtonForReset() => _device.factoryReset();
 

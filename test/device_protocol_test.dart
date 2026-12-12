@@ -186,7 +186,7 @@ void screenSuite({String? skip}) {
       await expectLater(
           TestWallet('wrong horse 2').sign(h.client, ethTx()), deviceError('bad_proof'));
       s = await screens('DENIED');
-      expect(s, contains('9 more and the key is'));
+      expect(s, contains('9 more tries, then it'));
     }, skip: skip);
   });
 }
@@ -421,8 +421,8 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
     });
 
     test('a long transaction (two keccak blocks, 256-bit values) is hashed right', () async {
-      final h = await start();
-      await wallet.provision(h);
+      final h = await start(const DeviceOptions());
+      await wallet.provision(h, onButton: (_) => h.pressButton());
       final t = UnsignedTx(
         Transaction(
           to: tokenContract,
@@ -436,7 +436,12 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
         1 << 40,
       ).payload;
       expect(t.length, greaterThan(136), reason: 'must span two keccak blocks');
-      final signed = await wallet.sign(h.client, t);
+      // A fee this size is far above normal: the button has to be held.
+      final signed = await wallet.sign(h.client, t, onButton: (_) async {
+        await h.buttonDown();
+        await Future<void>.delayed(const Duration(milliseconds: 900));
+        await h.buttonUp();
+      });
       DeviceSigner.recoverable(eth.keccak256(t), signed.signature, wallet.publicKey);
       expect(signed.summary, parseUnsignedTx(t));
     });
@@ -541,6 +546,22 @@ void protocolSuite(String name, HarnessFactory create, {String? skip}) {
       await h.pressButton();
       await p;
       await expectLater(wallet.sign(h.client, tx), deviceError('button_timeout'));
+    });
+
+    test('NO on the touch screen refuses the request at once, and the next one works', () async {
+      final h = await start();
+      await wallet.provision(h);
+      final asked = Completer<void>();
+      final refused = expectLater(
+          wallet.sign(h.client, tx, onButton: (_) => asked.complete()), deviceError('user_refused'));
+      await asked.future.timeout(const Duration(seconds: 5));
+      await h.refuse();
+      await refused;
+      final again = Completer<void>();
+      final p = wallet.sign(h.client, tx, onButton: (_) => again.complete());
+      await again.future.timeout(const Duration(seconds: 5));
+      await h.pressButton();
+      expect((await p).signature, isNotEmpty);
     });
 
     test('other commands are refused while a button press is pending; cancel aborts', () async {

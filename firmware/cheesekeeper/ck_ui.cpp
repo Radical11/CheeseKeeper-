@@ -21,12 +21,21 @@ const uint8_t* glyph(char ch) {
 
 void Canvas::clear() {
   memset(px, 0, sizeof(px));
+  memset(style, 0, sizeof(style));
   memset(text, 0, sizeof(text));
   lines = 0;
   lastY_ = -1000;
 }
 
-bool Canvas::operator==(const Canvas& o) const { return memcmp(px, o.px, sizeof(px)) == 0; }
+bool Canvas::operator==(const Canvas& o) const {
+  return memcmp(px, o.px, sizeof(px)) == 0 && memcmp(style, o.style, sizeof(style)) == 0;
+}
+
+void Canvas::setStyle(int y0, int y1, RowStyle s) {
+  if (y0 < 0) y0 = 0;
+  if (y1 > SCREEN_H) y1 = SCREEN_H;
+  for (int y = y0; y < y1; y++) style[y] = static_cast<uint8_t>(s);
+}
 
 void Canvas::setPixel(int x, int y, bool on) {
   if (x < 0 || x >= SCREEN_W || y < 0 || y >= SCREEN_H) return;
@@ -79,6 +88,7 @@ void Canvas::print(int x, int y, const char* s, bool invert) {
 
 void Canvas::printBig(int x, int y, const char* s) {
   note(y, s);
+  setStyle(y, y + 16, RowStyle::Accent);
   for (; *s && x < SCREEN_W; s++, x += 12) {
     const uint8_t* g = glyph(*s);
     for (int col = 0; col < 5; col++) {
@@ -166,6 +176,7 @@ void fit(const char* s, size_t cols, char* out) {
 // Lit title bar: text on the left, a short value (countdown) on the right.
 void header(Canvas& c, const char* left, const char* right) {
   c.fillRect(0, 0, SCREEN_W, BAR_H);
+  c.setStyle(0, BAR_H, RowStyle::Bar);
   size_t cols = SCREEN_COLS;
   if (right && *right) cols -= strlen(right) + 1;
   char buf[SCREEN_COLS + 1];
@@ -176,6 +187,7 @@ void header(Canvas& c, const char* left, const char* right) {
 
 // The button hint at the bottom of a prompt.
 void footer(Canvas& c, const char* left, const char* right) {
+  c.setStyle(RULE_Y, SCREEN_H, RowStyle::Foot);
   for (int x = 0; x < SCREEN_W; x += 2) c.setPixel(x, RULE_Y, true);
   c.print(0, FOOT_Y, left);
   if (right && *right) c.print(SCREEN_W - textWidth(right), FOOT_Y, right);
@@ -358,6 +370,26 @@ void detailsPage(const TxSummary& tx, Canvas& c) {
   }
 }
 
+// A fee far above a normal payment (isHighFee): the fee, large, first.
+void highFeePage(const TxSummary& tx, Canvas& c) {
+  const char* coin = knownChainName(tx.chainId) != nullptr ? "ETH" : "coin";
+  char fee[96], line[SCREEN_COLS + 32];
+  formatUnits(tx.maxFee, 18, fee);
+  if (roundUpDecimal(fee, 10 - 1 - strlen(coin))) {
+    snprintf(line, sizeof(line), "%s %s", fee, coin);
+    centerBig(c, TOP, line);
+  } else {
+    formatUnits(tx.maxFee, 18, fee);
+    if (roundUpDecimal(fee, SCREEN_COLS - 1 - strlen(coin))) {
+      snprintf(line, sizeof(line), "%s %s", fee, coin);
+    } else {
+      snprintf(line, sizeof(line), "fee: see console");
+    }
+    center(c, TOP + 4, line);
+  }
+  paragraph(c, TOP + 19, 3, "Network fee far above a normal payment: mistake or scam?");
+}
+
 // A recipient this device has never paid.
 void newPayeePage(Canvas& c) {
   centerBig(c, TOP, "NEW PAYEE");
@@ -385,32 +417,61 @@ void lookalikeComparePage(const Status& st, Canvas& c) {
   addressGroups(c, 20, 36, before);
 }
 
-void signScreen(const Status& st, Canvas& c) {
+// With a touch panel the screen has its own NO and OK buttons, so the
+// footers name both ways to say yes and leave "wait=no" to the NO button.
+void signScreen(const Status& st, bool touch, Canvas& c) {
   const TxSummary& tx = *st.tx;
   char chainBuf[32], left[48], right[8], foot[8];
   countdown(st.promptMsLeft, right);
   const char* chain = chainShort(tx.chainId, chainBuf);
+  const char* yes = touch ? "tap SIGN or BOOT" : "BOOT = sign";
+  const char* no = touch ? "" : "wait=no";
+
+  char hold[24];
+  snprintf(hold, sizeof(hold), touch ? "hold HOLD or BOOT %us" : "HOLD BOOT %us",
+           static_cast<unsigned>((st.holdMs + 999) / 1000));
+  if (st.holdMs > 0 && st.holdMsLeft > 0) {
+    header(c, st.payee == Payee::Lookalike ? "LOOKALIKE!" : "HIGH FEE!", right);
+    char big[16];
+    snprintf(big, sizeof(big), "HOLD %us", static_cast<unsigned>((st.holdMsLeft + 999) / 1000));
+    centerBig(c, TOP + 2, big);
+    paragraph(c, TOP + 21, 3,
+              touch ? "Keep holding to sign anyway. Let go to stop." : "Keep holding BOOT to sign anyway. Let go to stop.");
+    return;
+  }
 
   if (st.payee == Payee::Lookalike) {
     header(c, "LOOKALIKE!", right);
-    if (st.holdMsLeft > 0) {
-      char big[16];
-      snprintf(big, sizeof(big), "HOLD %us", static_cast<unsigned>((st.holdMsLeft + 999) / 1000));
-      centerBig(c, TOP + 2, big);
-      paragraph(c, TOP + 21, 3, "Keep holding BOOT to sign anyway. Let go to stop.");
-      return;
-    }
-    // warning, both addresses, amount, details
-    const int page = static_cast<int>((st.promptElapsedMs / PAGE_MS) % 4);
+    // warning, both addresses, amount, details (and the fee, if high)
+    const int page = static_cast<int>((st.promptElapsedMs / PAGE_MS) % (st.highFee ? 5 : 4));
     switch (page) {
       case 0: lookalikeWarningPage(st, c); break;
       case 1: return lookalikeComparePage(st, c);  // full height, no footer
       case 2: amountPage(tx, c); break;
-      default: detailsPage(tx, c); break;
+      case 3: detailsPage(tx, c); break;
+      default: highFeePage(tx, c); break;
     }
-    char hold[24];
-    snprintf(hold, sizeof(hold), "HOLD BOOT %us", static_cast<unsigned>((st.holdMs + 999) / 1000));
-    footer(c, hold, "wait=no");
+    footer(c, hold, no);
+    return;
+  }
+
+  if (st.highFee) {
+    // The fee first, then what is paid and to whom (a new payee says so).
+    snprintf(left, sizeof(left), "HIGH FEE! %s", chain);
+    header(c, left, right);
+    const bool isNew = st.payee == Payee::New;
+    const int pages = isNew ? 4 : 3;
+    const int page = static_cast<int>((st.promptElapsedMs / PAGE_MS) % pages);
+    if (page == 0) {
+      highFeePage(tx, c);
+    } else if (page == 1) {
+      amountPage(tx, c);
+    } else if (isNew && page == 2) {
+      newPayeePage(c);
+    } else {
+      detailsPage(tx, c);
+    }
+    footer(c, hold, no);
     return;
   }
 
@@ -426,7 +487,7 @@ void signScreen(const Status& st, Canvas& c) {
       detailsPage(tx, c);
     }
     snprintf(foot, sizeof(foot), "%d/3", page + 1);
-    footer(c, "BOOT = sign", foot);
+    footer(c, yes, foot);
     return;
   }
 
@@ -438,10 +499,10 @@ void signScreen(const Status& st, Canvas& c) {
   } else {
     detailsPage(tx, c);
   }
-  footer(c, "BOOT = sign", page == 0 ? "1/2" : "2/2");
+  footer(c, yes, page == 0 ? "1/2" : "2/2");
 }
 
-void policyScreen(const Status& st, Canvas& c) {
+void policyScreen(const Status& st, bool touch, Canvas& c) {
   char right[8], from[12], to[12], big[32];
   countdown(st.promptMsLeft, right);
   header(c, "CHANGE RULE?", right);
@@ -454,7 +515,7 @@ void policyScreen(const Status& st, Canvas& c) {
   } else {
     center(c, TOP + 2 * LINE + 10, big);
   }
-  footer(c, "BOOT = change", "wait=no");
+  footer(c, touch ? "tap OK or BOOT" : "BOOT = change", touch ? "" : "wait=no");
 }
 
 void pairScreen(const Status& st, const UiExtras& ex, Canvas& c) {
@@ -463,29 +524,40 @@ void pairScreen(const Status& st, const UiExtras& ex, Canvas& c) {
   header(c, "PAIR WITH PHONE?", right);
   paragraph(c, TOP, 3, "Set up a wallet on this device? The app must show this ID:");
   center(c, TOP + 3 * LINE + 3, ex.fingerprint ? ex.fingerprint : "?");
-  footer(c, "BOOT = pair", "wait=no");
+  footer(c, ex.touch ? "tap PAIR or BOOT" : "BOOT = pair", ex.touch ? "" : "wait=no");
 }
 
-void eraseScreen(const Status& st, Canvas& c) {
+// `show`: the wallet's own address, to compare with the app's receive page.
+void addressScreen(const Status& st, bool touch, Canvas& c) {
+  char right[8], addr[43];
+  countdown(st.promptMsLeft, right);
+  header(c, "RECEIVE ADDRESS", right);
+  checksumAddress(st.address, addr);
+  addressGroups(c, 8, TOP + 2, addr);
+  paragraph(c, TOP + 3 * LINE + 6, 1, "Same in the app?");
+  footer(c, touch ? "tap DONE or BOOT" : "BOOT = done", "");
+}
+
+void eraseScreen(const Status& st, bool touch, Canvas& c) {
   char right[8];
   countdown(st.promptMsLeft, right);
   header(c, "ERASE WALLET?", right);
   paragraph(c, TOP, 5,
             "Deletes the wallet key from this device. Only your recovery phrase can bring "
             "the funds back.");
-  footer(c, "BOOT = erase", "wait=no");
+  footer(c, touch ? "tap ERASE or BOOT" : "BOOT = erase", touch ? "" : "wait=no");
 }
 
 void message(Canvas& c, const char* title, const char* big, const char* body);
 
 // The new recovery phrase, three words a page in large letters. Only ever
 // drawn here: the phrase is not sent to the phone or the serial console.
-void backupScreen(const Status& st, Canvas& c) {
+void backupScreen(const Status& st, bool touch, Canvas& c) {
   char title[24];
   const unsigned first = st.backupPage * BACKUP_PER_PAGE + 1;
   snprintf(title, sizeof(title), "WORDS %u-%u/%u", first, first + BACKUP_PER_PAGE - 1,
            static_cast<unsigned>(MNEMONIC_WORDS));
-  header(c, title, "BOOT>");
+  header(c, title, touch ? "NEXT>" : "BOOT>");
   for (unsigned i = 0; i < BACKUP_PER_PAGE; i++) {
     const unsigned n = first + i;
     const int y = 12 + 15 * static_cast<int>(i);
@@ -537,6 +609,7 @@ const NoticeText NOTICES[] = {
     {"wiped", "ERASED", "Too many wrong passwords: the wallet key is gone."},
     {"button_timeout", "TIMED OUT", "No button press. Nothing was signed or changed."},
     {"cancelled", "CANCELLED", "The phone withdrew the request. Nothing was signed."},
+    {"user_refused", "SAID NO", "You said no here. Nothing was signed or changed."},
     {"unsupported_tx", "REFUSED", "Only plain ETH and token transfers are signed."},
     {"bad_tx", "REFUSED", "The transaction was malformed."},
     {"bad_proof", "DENIED", nullptr},  // body depends on the counter
@@ -586,7 +659,7 @@ bool noticeScreen(const Status& st, Canvas& c) {
     }
   } else {  // bad_proof
     uint32_t left = st.maxFailures > st.failures ? st.maxFailures - st.failures : 0;
-    snprintf(body, sizeof(body), "Wrong password.\n%u more and the key is erased.",
+    snprintf(body, sizeof(body), "Oops, wrong password.\n%u more tries, then it wipes itself.",
              static_cast<unsigned>(left));
   }
   message(c, "CheeseKeeper", n->big, body);
@@ -596,7 +669,7 @@ bool noticeScreen(const Status& st, Canvas& c) {
 void lockoutScreen(const Status& st, Canvas& c) {
   char body[96];
   uint32_t s = (st.lockedMs + 999) / 1000;
-  snprintf(body, sizeof(body), "Try again in %u:%02u\n%u wrong passwords.\nErased at %u.",
+  snprintf(body, sizeof(body), "Try again in %u:%02u\n%u wrong passwords.\nWipes itself at %u.",
            static_cast<unsigned>(s / 60), static_cast<unsigned>(s % 60),
            static_cast<unsigned>(st.failures), static_cast<unsigned>(st.maxFailures));
   message(c, "CheeseKeeper", "LOCKED", body);
@@ -604,11 +677,11 @@ void lockoutScreen(const Status& st, Canvas& c) {
 
 void idleScreen(const Status& st, const UiExtras& ex, Canvas& c) {
   header(c, "CheeseKeeper", "v" CK_FW_VERSION);
-  centerBig(c, TOP, st.provisioned ? "READY" : "NOT SET UP");
+  centerBig(c, TOP, st.provisioned ? "READY" : "HELLO!");
   char visible[32];
   const char* waiting = "Waiting for phone.";
   if (ex.visibleMsLeft == 0) {
-    waiting = "Press BOOT to connect.";
+    waiting = ex.touch ? "Tap me or press BOOT." : "Press BOOT to connect.";
   } else if (ex.visibleMsLeft > 0) {
     snprintf(visible, sizeof(visible), "Visible for %u s",
              static_cast<unsigned>((ex.visibleMsLeft + 999) / 1000));
@@ -617,7 +690,7 @@ void idleScreen(const Status& st, const UiExtras& ex, Canvas& c) {
   const char* link = st.session       ? "Phone connected."
                      : st.connected   ? "Phone connecting..."
                      : st.provisioned ? waiting
-                                      : "Set it up in the app.";
+                                      : "Set me up in the app.";
   char cooling[32];
   if (st.coolMsLeft > 0) {  // whole minutes: the idle screen stays still
     snprintf(cooling, sizeof(cooling), "Cooling off: %u min",
@@ -664,25 +737,28 @@ void renderScreen(const Status& st, const UiExtras& ex, Canvas& c) {
   }
   switch (st.prompt) {
     case Prompt::Sign:
-      if (st.tx) return signScreen(st, c);
+      if (st.tx) return signScreen(st, ex.touch, c);
       break;
     case Prompt::Pair:
       return pairScreen(st, ex, c);
     case Prompt::Erase:
-      return eraseScreen(st, c);
+      return eraseScreen(st, ex.touch, c);
     case Prompt::Policy:
-      return policyScreen(st, c);
+      return policyScreen(st, ex.touch, c);
     case Prompt::Backup:
       if (st.words) {
         // A wrong quiz answer sent the user back here: say so first.
         if (st.notice != nullptr && st.noticeAgeMs < NOTICE_MS && strcmp(st.notice, "wrong_word") == 0) {
           break;
         }
-        return backupScreen(st, c);
+        return backupScreen(st, ex.touch, c);
       }
       break;
     case Prompt::Check:
       return checkScreen(st, c);
+    case Prompt::Address:
+      if (st.address) return addressScreen(st, ex.touch, c);
+      break;
     case Prompt::None:
       break;
   }

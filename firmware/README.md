@@ -140,7 +140,7 @@ What appears when:
 
 | Screen | When |
 |---|---|
-| `READY` / `NOT SET UP`, device ID, Bluetooth name | Idle. The ID is the fingerprint the app shows |
+| `READY` / `HELLO!` (not set up), device ID, Bluetooth name | Idle. The ID is the fingerprint the app shows |
 | `PAIR WITH PHONE?` + device ID | The app asks to store a wallet key. Press BOOT only if the app shows the same ID |
 | `SIGN? <network>`: amount, full address, then fee and nonce | A payment to a payee this device paid before waits for BOOT; countdown top right |
 | `NEW PAYEE <network>`: amount and address, `NEW PAYEE` page, then fee and nonce | First payment to this address from this device: check every group |
@@ -177,7 +177,11 @@ or a wrong password, and cheers in green when a signature goes out.
 | SCK | D18 |
 | LED | D4 (backlight) |
 | SDO (MISO) | not connected |
-| T_CLK, T_CS, T_DIN, T_DO, T_IRQ | not connected (touch is not used) |
+| T_CLK | D32 (touch, optional) |
+| T_CS | D33 (touch) |
+| T_DIN | D25 (touch) |
+| T_DO | D26 (touch) |
+| T_IRQ | D27 (touch) |
 | SD_* (second header) | not connected |
 
 Without MISO the firmware cannot detect the module, so it is switched on in
@@ -191,7 +195,45 @@ minutes with nothing to show.
 ![The colour screen](../docs/screens-tft.png)
 
 `ck_sim --render-samples DIR` also writes the colour version of every screen
-to `DIR/tft/`; `python host/tft_to_png.py DIR/tft sheet.png` makes a sheet.
+to `DIR/tft/` (with touch buttons) and `DIR/tft-boot/` (without);
+`python host/tft_to_png.py DIR/tft sheet.png` makes a sheet.
+
+#### Touch (optional)
+
+The module's touch panel turns the sides of the screen into big buttons:
+**NO** on the left, **OK / SIGN / PAIR / ERASE / DONE / NEXT** on the right,
+next to the Keeper. It needs five more wires, in the module's order, to five
+pins in a row on the DevKit's left header (no other wire changes):
+
+![Touch wiring](../docs/touch-wiring.svg)
+
+On the first start with the wires in place the screen says **TOUCH SETUP**:
+tap the middle of each of the three crosses, then the fourth one that checks
+the result. The calibration is kept in its own storage, so a factory reset
+does not ask again. To redo it, keep a finger on the screen while plugging
+the USB cable in. If nobody taps, touch stays off (BOOT works as before) and
+the device does not ask again until you do that. The serial console says
+`touch panel found` or `no touch panel answered`.
+
+What a touch can and cannot do:
+
+- A tap counts when the finger comes up **inside the same button** it went
+  down on, and only once the request has been on the screen for a second
+  (`CK_TOUCH_ARM_MS`): a finger resting on the glass cannot answer a request
+  it has not seen.
+- **NO** refuses the request at once (the app says "You said no on the
+  CheeseKeeper"); waiting still says no too.
+- A lookalike payee or a high fee shows **HOLD**: keep a finger on it for
+  5 s, as with BOOT. Lifting it or sliding off stops.
+- Tapping the payment's text turns to its next page. On the home screen,
+  poke the Keeper; tap anywhere else to make the device visible to the phone
+  (like a short BOOT press).
+- The factory reset stays on the BOOT button only.
+
+`CK_TOUCH 0` in `ck_config.h` switches touch off; the pins are
+`CK_TOUCH_CLK` ... `CK_TOUCH_IRQ` (`CK_TOUCH_IRQ -1` if T_IRQ is not wired:
+the panel is then polled every 15 ms). The touch chip is read on its own
+pins, bit-banged, so it never shares the display's SPI bus.
 
 ## LED codes
 
@@ -215,8 +257,10 @@ to `DIR/tft/`; `python host/tft_to_png.py DIR/tft sheet.png` makes a sheet.
   wallet):** shows the next three words; after word 12 the quiz
   (`WORD #n ?`, then tap the letter in the app), and from the quiz back to
   word 1.
-- **Hold for 5 s while the screen says `LOOKALIKE!`:** signs a payment to an
-  address that imitates one you paid. Letting go early does not sign.
+- **Hold for 5 s while the screen says `LOOKALIKE!` or `HIGH FEE!`:** signs
+  a payment to an address that imitates one you paid, or one with a fee far
+  above normal (over 0.01 ETH). Letting go early does not sign.
+- **Short press while the screen shows `RECEIVE ADDRESS`:** puts it away.
 - **Hold for 10 s:** factory reset: erases the wallet key, the device secret,
   the password check value and the failure counter, and creates a new
   identity key. LED stays on while held, then flashes 10 times. The wallet
@@ -263,6 +307,19 @@ to `DIR/tft/`; `python host/tft_to_png.py DIR/tft sheet.png` makes a sheet.
 - Hardening for real funds (flash encryption, secure boot):
   see [../docs/SECURITY.md](../docs/SECURITY.md).
 
+## USB cable link
+
+The app can talk to the device over its USB cable instead of Bluetooth
+(firmware 4.3+; the web app in Chrome or Edge, through Web Serial). Pick
+*USB cable* when setting up, or *Use a USB cable* on the login screen;
+after that the app tries the cable first whenever it is plugged in. The
+protocol is the same sealed, paired one as over Bluetooth (see
+[PROTOCOL.md](../docs/PROTOCOL.md#usb-cable-firmware-43)); the serial
+console keeps printing its `[ck]` lines, which the app skips. While the
+cable link is up the device does not advertise, and a phone connected over
+Bluetooth gets priority (the cable gets `busy`). Close the Arduino serial
+monitor first: only one program can open the port.
+
 ## Troubleshooting
 
 | Problem | Try |
@@ -277,6 +334,9 @@ to `DIR/tft/`; `python host/tft_to_png.py DIR/tft sheet.png` makes a sheet.
 | Rapid flicker after boot | Self-test failed; reflash, try another board |
 | Screen stays dark | Log says `no screen`? Check 3V3/GND/SDA/SCL and the pins in `ck_config.h`. Log says `screen found` but nothing shows: it may be asleep (press BOOT briefly) |
 | Picture shifted, noisy stripe on the right | 1.3" SH1106 module: set `CK_OLED_SH1106 1` |
+| "That port is busy" (USB cable) | Another program has the port open: close the Arduino serial monitor, PuTTY, or a second browser tab |
+| "No CheeseKeeper answered on that port" | Wrong port (unplug the board: the right one disappears from the list), or firmware older than 4.3 |
+| Touch taps land in the wrong place | Hold a finger on the screen while powering on to calibrate again |
 
 ## Running the core on a PC
 

@@ -32,7 +32,8 @@ enum KeeperMood {
 /// The CheeseKeeper mascot: a cartoon wedge of cheese with big eyes, drawn in
 /// code so it scales to any size and its eyes can follow what happens.
 class Keeper extends StatefulWidget {
-  const Keeper({super.key, this.size = 96, this.mood = KeeperMood.idle, this.look, this.playful = false});
+  const Keeper(
+      {super.key, this.size = 96, this.mood = KeeperMood.idle, this.look, this.playful = false, this.onPoke});
 
   /// Width; the height follows from [KeeperPainter.aspect].
   final double size;
@@ -43,6 +44,9 @@ class Keeper extends StatefulWidget {
 
   /// A tap makes it hop.
   final bool playful;
+
+  /// Called when it is tapped (with [playful]), after the hop starts.
+  final VoidCallback? onPoke;
 
   @override
   State<Keeper> createState() => _KeeperState();
@@ -185,7 +189,13 @@ class _KeeperState extends State<Keeper> with TickerProviderStateMixin {
       child: widget.playful
           ? MouseRegion(
               cursor: SystemMouseCursors.click,
-              child: GestureDetector(onTap: _cheer, child: picture),
+              child: GestureDetector(
+                onTap: () {
+                  _cheer();
+                  widget.onPoke?.call();
+                },
+                child: picture,
+              ),
             )
           : picture,
     );

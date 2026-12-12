@@ -19,6 +19,7 @@ import '../../core/services/portfolio.dart';
 import '../../core/state/wallet_session.dart';
 import '../../core/utils/validators.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/fun.dart';
 import '../../widgets/keeper.dart';
 
 /// Lets other screens open Send with an asset, recipient or amount filled in.
@@ -300,6 +301,7 @@ class _SendPageState extends State<SendPage> {
     _amount.clear();
     _maxMode = false;
     if (!mounted) return;
+    celebrate(context);
     await _showSent(sent);
     _load();
   }
@@ -515,14 +517,15 @@ class _ReviewSheetState extends State<_ReviewSheet> {
             DetailRow('Total at most', '${Units.format(total, 18, maxFraction: 8)} ${net.symbol}', emphasis: true),
           DetailRow('Nonce', '${tx.nonce}'),
           const SizedBox(height: 12),
-          MessageBanner(
+          KeeperSays(
             _deviceHasScreen(context)
-                ? 'Check the CheeseKeeper\'s own screen before you press BOOT: it decodes the payment '
-                    'itself and must show the same amount and the full address.'
-                : 'Your CheeseKeeper has no screen, so this phone is where you check the payment. '
-                    'Make sure the recipient is right${tx.token != null ? ', and that the token contract is the one you expect' : ''}. '
+                ? 'Next I show this payment on the device, read from the payment itself. Same amount '
+                    'and the full address there? Then sign on the device. Anything odd: say no.'
+                : 'Your CheeseKeeper has no screen, so check here: is the recipient right'
+                    '${tx.token != null ? ', and the token contract the one you expect' : ''}? '
                     'After your password, press the button on the device to sign.',
-            isError: false,
+            mood: KeeperMood.watching,
+            size: 60,
           ),
           const SizedBox(height: 16),
           TextField(

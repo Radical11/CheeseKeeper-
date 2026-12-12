@@ -9,9 +9,11 @@
 // session (ECDH P-256 + AES-256-GCM) authenticated by the device's identity
 // key and by the pairing key of the one phone it was set up with.
 //
-// Optional: a 128x64 SSD1306 / SH1106 OLED on I2C (see ck_config.h). With it
-// the device shows each transaction - amount, full recipient address, fee -
-// from its own decoding, so the phone's display never has to be trusted.
+// Optional: a 128x64 SSD1306 / SH1106 OLED on I2C, or a 320x240 ILI9341
+// colour TFT with its touch panel (see ck_config.h). With a screen the
+// device shows each transaction - amount, full recipient address, fee - from
+// its own decoding, so the phone's display never has to be trusted; with the
+// touch panel its big NO / OK buttons answer like the BOOT button.
 //
 // Board:   any ESP32 with Bluetooth LE (ESP32-WROOM-32 DevKit recommended)
 // Core:    Arduino-ESP32 4.x  (Boards Manager: "esp32" by Espressif)
@@ -35,6 +37,7 @@
 #include "ck_oled.h"
 #include "ck_tft.h"
 #include "ck_tftui.h"
+#include "ck_touch.h"
 #include "ck_ui.h"
 
 // Declared before any function so the Arduino builder's auto-generated
@@ -47,6 +50,9 @@ struct Event {
 };
 
 // ------------------------------------------------------------- platform --
+
+static bool usbActive = false;  // the app talks over the USB cable (Web Serial)
+static bool usbLinkActive() { return usbActive; }
 
 static Preferences prefs;
 static BLEServer bleServer;
@@ -213,6 +219,14 @@ class Esp32Platform : public ck::Platform {
   }
 
   void sendLine(const char* line) override {
+    if (usbLinkActive()) {
+      // One write per line, so a log line from another task cannot land in
+      // the middle of it. The app reads only lines that start with '{'.
+      String msg(line);
+      msg += '\n';
+      Serial.write(reinterpret_cast<const uint8_t*>(msg.c_str()), msg.length());
+      return;
+    }
     if (!rspChar || !bleServer || bleServer.getConnectedCount() == 0) {
       Serial.println("[ck] drop reply: not connected");
       return;
@@ -249,7 +263,7 @@ static ck::Device device(platform, makeConfig());
 // time from a fresh random address (CK_BLE_RANDOM_ADDRESS).
 
 static bool bleReady = false;
-static bool linkUp = false;       // a phone is connected
+static bool linkUp = false;       // a phone is connected over Bluetooth
 static bool advertising = false;
 static uint32_t advUntil = 0;     // set-up device: visible until then
 
@@ -265,7 +279,7 @@ static void newAddress() {
 }
 
 static void startAdvertising(const char* why) {
-  if (!bleReady || advertising || linkUp) return;
+  if (!bleReady || advertising || linkUp || usbActive) return;
   newAddress();
   BTStatus st = BLE.startAdvertising();
   advertising = static_cast<bool>(st);
@@ -288,6 +302,10 @@ static void openWindow(uint32_t now, uint32_t ms, const char* why) {
 
 static void updateVisibility(uint32_t now) {
   if (!bleReady || linkUp) return;
+  if (usbActive) {  // one link at a time: hidden while the cable is in use
+    stopAdvertising();
+    return;
+  }
 #if CK_ADV_ON_DEMAND
   if (!device.provisioned()) {
     startAdvertising("not set up");  // setup must find it without a press
@@ -302,7 +320,7 @@ static void updateVisibility(uint32_t now) {
 // For the screen: -1 not applicable, 0 hidden, > 0 ms left.
 static int32_t visibleMsLeft(uint32_t now) {
 #if CK_ADV_ON_DEMAND
-  if (!bleReady || linkUp || !device.provisioned()) return -1;
+  if (!bleReady || linkUp || usbActive || !device.provisioned()) return -1;
   if (!advertising) return 0;
   const int32_t left = static_cast<int32_t>(advUntil - now);
   return left > 0 ? left : 0;
@@ -323,15 +341,58 @@ static char bleName[32] = "";
 static uint32_t lastRender = 0;
 static uint32_t lastActivity = 0;
 static bool panelOn = true;
+static bool animating = false;  // something moves: draw at 25 frames a second
 
 static void wakeScreen(uint32_t now) { lastActivity = now; }
+
+// Touch panel: present and calibrated (until then it is ignored).
+static ck::Touch touchPanel;
+static ck::TouchCal touchCal;
+static ck::TouchFilter touchFilter;
+static bool touchReady = false;
+static uint32_t lastTouchPoll = 0;
+static int8_t pressedSide = -1;     // a touch button being held down (drawn pushed in)
+static uint32_t pageShiftMs = 0;    // taps on the panel turn a payment's pages
+static uint32_t lastPromptElapsed = 0;
+
+// The Keeper's antics: rising from behind the panel at power-up, hopping
+// when a signature goes out, giggling when poked.
+static uint32_t riseStart = 0;
+static uint32_t hopStart = 0;
+static uint32_t giggleUntil = 0;
+static uint8_t bubbleWord = 0;
+static uint32_t fxStart = 0;        // confetti
+static uint32_t lastNoticeAt = 0;
+
+static bool happyNotice(const char* code) {
+  return code != nullptr &&
+         (strcmp(code, "signed") == 0 || strcmp(code, "paired") == 0 || strcmp(code, "policy_set") == 0);
+}
+
+// Pixels the Keeper is lifted by (negative: still behind the panel).
+static int keeperLift(uint32_t now) {
+  constexpr uint32_t RISE_MS = 900;
+  if (riseStart != 0 && now - riseStart < RISE_MS) {
+    // Rises with a little overshoot ("back" easing).
+    const float t = (now - riseStart) / static_cast<float>(RISE_MS) - 1;
+    const float e = 1 + 2.70158f * t * t * t + 1.70158f * t * t;
+    return static_cast<int>(-ck::KEEPER_ROWS + (ck::KEEPER_ROWS + 6) * e);
+  }
+  constexpr uint32_t HOP_MS = 1000;
+  if (hopStart != 0 && now - hopStart < HOP_MS) {
+    // Two hops, the second smaller.
+    const float t = (now - hopStart) / static_cast<float>(HOP_MS);
+    return static_cast<int>(ck::KEEPER_LIFT_MAX * fabsf(sinf(t * 2 * PI)) * (1 - 0.6f * t) + 0.5f);
+  }
+  return 0;
+}
 
 // The Keeper on the colour screen blinks now and then and, when nothing is
 // going on, glances around.
 static uint32_t nextBlink = 3000, blinkEnd = 0, nextGlance = 2000;
 static float glanceX = 0, glanceY = 0;
 
-static void animateKeeper(uint32_t now, ck::Mood mood) {
+static void animateKeeper(uint32_t now, ck::Mood mood, int lift) {
   float lx, ly;
   ck::defaultLook(mood, lx, ly);
   if (mood == ck::Mood::Idle) {
@@ -351,28 +412,67 @@ static void animateKeeper(uint32_t now, ck::Mood mood) {
     }
     if (static_cast<int32_t>(blinkEnd - now) > 0) blink = 1;
   }
-  tft.drawKeeper(mood, lx, ly, blink);
+  tft.drawKeeper(mood, lx, ly, blink, lift);
 }
 
-static void updateScreen(uint32_t now, uint32_t resetHoldLeft) {
-  if (!(oled.present() || tft.present()) || now - lastRender < 100) return;  // at most 10 frames/s
-  lastRender = now;
+static ck::UiExtras makeExtras(uint32_t now, uint32_t resetHoldLeft) {
   ck::UiExtras ex;
   ex.fingerprint = fingerprint[0] ? fingerprint : nullptr;
   ex.name = bleName[0] ? bleName : nullptr;
   ex.resetHoldMsLeft = resetHoldLeft;
   ex.visibleMsLeft = visibleMsLeft(now);
-  ck::Status st = device.status();
-  ck::renderScreen(st, ex, nextFrame);
+  ex.touch = touchReady;
+  return ex;
+}
+
+static void updateScreen(uint32_t now, uint32_t resetHoldLeft) {
+  // At most 10 frames a second, 25 while something moves.
+  if (!(oled.present() || tft.present()) || now - lastRender < (animating ? ck::ANIM_MS : 100)) return;
+  lastRender = now;
+  if (riseStart == 0) riseStart = now;
+  const ck::UiExtras ex = makeExtras(now, resetHoldLeft);
+  const ck::Status st = device.status();
+  // A payment's pages turn by themselves; a tap on the panel turns them now.
+  ck::Status shown = st;
+  if (st.prompt == ck::Prompt::Sign && st.promptElapsedMs >= lastPromptElapsed) {
+    shown.promptElapsedMs += pageShiftMs;
+  } else {
+    pageShiftMs = 0;
+  }
+  lastPromptElapsed = st.prompt == ck::Prompt::Sign ? st.promptElapsedMs : 0;
+  ck::renderScreen(shown, ex, nextFrame);
   const ck::Mood mood = ck::moodFor(st, ex);
   if (nextFrame != frame) {
     frame = nextFrame;
     oled.draw(frame);
     lastActivity = now;
   }
+  // A new happy outcome (signed, paired, rule changed): confetti and a hop.
+  if (st.notice != nullptr && st.noticeAgeMs < ck::NOTICE_MS) {
+    const uint32_t at = now - st.noticeAgeMs;
+    if (at - lastNoticeAt > 50 && happyNotice(st.notice) && st.noticeAgeMs < 1000) fxStart = hopStart = now;
+    lastNoticeAt = at;
+  }
   if (tft.present() && panelOn) {
     tft.drawFrame(frame, mood);  // also recolours it when the mood changes
-    animateKeeper(now, mood);
+    ck::Chrome ch = ck::chromeFor(st, ex, touchReady);
+    ch.frame = static_cast<uint16_t>(now / ck::ANIM_MS);
+    ch.pressed = pressedSide;
+    if (fxStart != 0 && now - fxStart < ck::FX_FRAMES * ck::ANIM_MS) {
+      ch.fx = static_cast<uint16_t>((now - fxStart) / ck::ANIM_MS + 1);
+    }
+    ck::Mood face = mood;
+    const bool quiet = st.prompt == ck::Prompt::None && !(st.notice != nullptr && st.noticeAgeMs < ck::NOTICE_MS);
+    if (quiet && static_cast<int32_t>(giggleUntil - now) > 0) {
+      ch.right = ck::Side::Bubble;  // "Hehe!"
+      ch.bubble = bubbleWord;
+      face = ck::Mood::Happy;
+    }
+    tft.drawChrome(ch);
+    const int lift = keeperLift(now);
+    animateKeeper(now, face, lift);
+    animating = lift != 0 || ch.fx != 0 || pressedSide >= 0 || ck::sideAnimates(ch, false) ||
+                ck::sideAnimates(ch, true) || ch.holdPct > 0 || (riseStart != 0 && now - riseStart < 1000);
   }
   // Nothing new for a while: switch the panel off (OLEDs burn in; a TFT
   // only saves power).
@@ -445,6 +545,81 @@ static void onCommandBytes(const uint8_t* data, size_t len) {
   rxLastMs = millis();
 }
 
+// -------------------------------------------------------------- USB link --
+//
+// The same protocol over the USB cable (Chrome's Web Serial): for computers
+// without Bluetooth, and with the radio silent. The serial console carries
+// the device's logs too, so the app reads only lines that start with '{'.
+// The link starts with the first such line, if no phone is connected over
+// Bluetooth (one link at a time; advertising stops while it lasts), and ends
+// after CK_USB_IDLE_MS without a line. Two link-level lines never reach the
+// core: {"link":"ping"} (answered {"link":"pong"}, the app's keepalive and
+// its check that a CheeseKeeper is on the port) and {"link":"close"}.
+// Everything else is the protocol as over Bluetooth: sealed and paired.
+
+static char usbBuf[ck::MAX_LINE + 1];
+static size_t usbLen = 0;
+static bool usbOverflow = false;
+static uint32_t usbLastMs = 0;
+
+static void usbRaw(const char* s) { Serial.write(reinterpret_cast<const uint8_t*>(s), strlen(s)); }
+
+static void endUsb(const char* why) {
+  if (!usbActive) return;
+  usbActive = false;
+  Serial.printf("[ck] USB link ended (%s)\n", why);
+  device.onDisconnect();
+  openWindow(millis(), CK_ADV_AFTER_DISCONNECT_MS, "after USB link");
+}
+
+static void usbLine(uint32_t now) {
+  const bool overflow = usbOverflow;
+  const size_t len = usbLen;
+  usbLen = 0;
+  usbOverflow = false;
+  if (!overflow && (len == 0 || usbBuf[0] != '{')) return;  // a typed key, noise
+  usbBuf[overflow ? 0 : len] = 0;
+  if (!overflow && strcmp(usbBuf, "{\"link\":\"close\"}") == 0) {
+    endUsb("closed by the app");
+    return;
+  }
+  if (linkUp) {  // a phone is connected over Bluetooth
+    usbRaw("{\"link\":\"busy\"}\n");
+    return;
+  }
+  if (!usbActive) {
+    usbActive = true;
+    stopAdvertising();
+    Serial.println("[ck] USB link started");
+    device.onConnect();
+  }
+  usbLastMs = now;
+  if (!overflow && strcmp(usbBuf, "{\"link\":\"ping\"}") == 0) {
+    usbRaw("{\"link\":\"pong\"}\n");
+    return;
+  }
+  Serial.printf("[ck] USB request (%u bytes)\n", (unsigned)(overflow ? ck::MAX_LINE + 1 : len));
+  device.handleLine(usbBuf, overflow ? ck::MAX_LINE + 1 : len);  // core answers "too_long"
+}
+
+static void pollUsb(uint32_t now) {
+  int budget = 2048;  // bytes per loop pass; the rest waits in the RX buffer
+  while (budget-- > 0 && Serial.available() > 0) {
+    const int c = Serial.read();
+    if (c < 0) break;
+    if (c == '\n' || c == '\r') {
+      if (usbLen > 0 || usbOverflow) usbLine(now);
+      continue;
+    }
+    if (usbLen < ck::MAX_LINE) {
+      usbBuf[usbLen++] = static_cast<char>(c);
+    } else {
+      usbOverflow = true;
+    }
+  }
+  if (usbActive && now - usbLastMs > CK_USB_IDLE_MS) endUsb("idle");
+}
+
 // ------------------------------------------------------- LED and button --
 
 static void ledWrite(bool on) { digitalWrite(CK_LED_PIN, (on == (CK_LED_ACTIVE_HIGH != 0)) ? HIGH : LOW); }
@@ -509,18 +684,18 @@ static bool pollButton(uint32_t now) {
     button.consumed = false;
     wakeScreen(now);
     if (!linkUp) openWindow(now, CK_ADV_WINDOW_MS, "BOOT pressed");
-    if (device.ledMode() == ck::LedMode::AwaitingButton) {
+    if (device.wantsButton()) {
+      // A request waiting for the button: a press confirms it (a lookalike or
+      // high-fee payment needs it held; the core completes it). A new
+      // wallet's phrase: BOOT turns the page (never log the words). The
+      // receive address: BOOT puts it away. Either way this press is not a
+      // factory-reset hold.
+      const bool pending = device.ledMode() == ck::LedMode::AwaitingButton;
+      const bool creating = device.creating();
       device.onButtonPress();
-      // A payment to a lookalike address needs the button held (the core
-      // completes it); either way this press is not a factory-reset hold.
-      Serial.println(device.holding() ? "[ck] button: holding (lookalike payee)"
-                                      : "[ck] button: confirmed");
-      button.consumed = true;
-    } else if (device.creating()) {
-      // A new wallet's phrase is on the screen: BOOT turns the page. (Never
-      // log the words themselves.)
-      device.onButtonPress();
-      Serial.println("[ck] button: next page");
+      Serial.println(pending ? (device.holding() ? "[ck] button: holding (lookalike payee or high fee)"
+                                                 : "[ck] button: confirmed")
+                             : (creating ? "[ck] button: next page" : "[ck] button: done"));
       button.consumed = true;
     }
   } else {  // released
@@ -558,6 +733,297 @@ static void checkFactoryReset(uint32_t now) {
   if (bleServer) {
     for (const BLEConnInfo& c : bleServer.getConnections()) bleServer.disconnect(c.getHandle());
   }
+  endUsb("factory reset");
+}
+
+// ---------------------------------------------------------------- touch --
+//
+// The touch panel answers like the BOOT button, with two differences that
+// make an accidental touch harmless: a tap counts when the finger comes up
+// inside the same button it went down on, and only once the request has
+// been on the screen for CK_TOUCH_ARM_MS. Holding OK for a lookalike or a
+// high fee is the same 5 s hold as on BOOT; sliding off or letting go stops
+// it. The factory reset stays on BOOT only.
+
+static struct {
+  bool active;
+  bool swallow;   // it only woke the screen
+  ck::Zone zone;
+  ck::Side side;  // the button it went down on
+  uint32_t downAt;
+  bool holding;   // holding OK for a lookalike / high fee
+} tp = {};
+
+static bool touchButton(ck::Side s) { return s != ck::Side::Empty && s <= ck::Side::Words; }
+
+static ck::Side sideAt(const ck::Chrome& ch, ck::Zone z) {
+  return z == ck::Zone::Left ? ch.left : z == ck::Zone::Right ? ch.right : ck::Side::Empty;
+}
+
+static bool armed(const ck::Status& st) { return st.promptElapsedMs >= CK_TOUCH_ARM_MS; }
+
+static void onTouchDown(int x, int y, uint32_t now) {
+  const bool wasOff = !panelOn;
+  wakeScreen(now);
+  tp = {};
+  tp.active = true;
+  tp.downAt = now;
+  if (wasOff) {  // the first touch only wakes the screen
+    tp.swallow = true;
+    return;
+  }
+  tp.zone = ck::zoneAt(x, y);
+  const ck::Status st = device.status();
+  const ck::Chrome ch = ck::chromeFor(st, makeExtras(now, 0), true);
+  tp.side = sideAt(ch, tp.zone);
+  if (touchButton(tp.side)) pressedSide = tp.zone == ck::Zone::Left ? 0 : 1;
+  if (tp.side == ck::Side::Hold && armed(st)) {
+    device.onButtonPress();
+    tp.holding = true;
+    Serial.println("[ck] touch: holding OK (lookalike payee or high fee)");
+  }
+}
+
+static void onTouchMove(int x, int y) {
+  if (!tp.active || tp.swallow || ck::zoneAt(x, y) == tp.zone) return;
+  // Slid off the button: nothing happens.
+  if (tp.holding) {
+    device.onButtonRelease();
+    Serial.println("[ck] touch: slid off, not signed");
+  }
+  tp.active = false;
+  tp.holding = false;
+  pressedSide = -1;
+}
+
+static void onTouchUp(int x, int y, uint32_t now) {
+  pressedSide = -1;
+  if (!tp.active) return;
+  tp.active = false;
+  if (tp.swallow) return;
+  if (tp.holding) {
+    tp.holding = false;
+    if (device.holding()) Serial.println("[ck] touch: let go early, not signed");
+    device.onButtonRelease();
+    return;
+  }
+  const ck::Zone zone = ck::zoneAt(x, y);
+  if (zone != tp.zone) return;
+  const ck::Status st = device.status();
+  const ck::Chrome ch = ck::chromeFor(st, makeExtras(now, 0), true);
+  const ck::Side side = sideAt(ch, zone);
+  if (side != tp.side) return;  // the screen changed under the finger
+  switch (side) {
+    case ck::Side::No:
+      if (!armed(st)) return;
+      Serial.println("[ck] touch: NO");
+      device.refuse();
+      return;
+    case ck::Side::Ok:
+    case ck::Side::Sign:
+    case ck::Side::Pair:
+    case ck::Side::Erase:
+      if (!armed(st)) {
+        Serial.println("[ck] touch: too soon, read the screen first");
+        return;
+      }
+      Serial.println("[ck] touch: confirmed");
+      device.onButtonPress();
+      return;
+    case ck::Side::Done:
+    case ck::Side::Next:
+    case ck::Side::Words:
+      device.onButtonPress();
+      return;
+    case ck::Side::Hold:
+      return;  // a tap is not a hold
+    default:
+      break;
+  }
+  if (st.prompt == ck::Prompt::Sign && zone == ck::Zone::Panel) {
+    // Next page now.
+    const uint32_t e = st.promptElapsedMs + pageShiftMs;
+    pageShiftMs += ck::PAGE_MS - (e % ck::PAGE_MS);
+    return;
+  }
+  if (st.prompt != ck::Prompt::None) return;
+  if (zone == ck::Zone::Keeper) {  // poked: it giggles
+    giggleUntil = now + 1800;
+    hopStart = now;
+    bubbleWord = static_cast<uint8_t>(esp_random() % ck::BUBBLE_PHRASES);
+    return;
+  }
+  // Anywhere else on the idle screen: like a short BOOT press.
+  if (!linkUp && !usbActive) openWindow(now, CK_ADV_WINDOW_MS, "screen tapped");
+}
+
+static void pollTouch(uint32_t now) {
+  if (!touchReady || now - lastTouchPoll < ck::TOUCH_POLL_MS) return;
+  lastTouchPoll = now;
+  int rx = 0, ry = 0, z = 0, x = 0, y = 0;
+  bool pressed = touchPanel.read(rx, ry, z);
+  if (pressed) {
+    ck::mapTouch(touchCal, rx, ry, x, y);
+    if (x < -20 || y < -20 || x > ck::TFT_W + 20 || y > ck::TFT_H + 20) pressed = false;
+  }
+  const ck::TouchEvent ev = touchFilter.feed(pressed, x, y);
+  switch (ev.type) {
+    case ck::TouchEvent::Down: onTouchDown(ev.x, ev.y, now); break;
+    case ck::TouchEvent::Move: onTouchMove(ev.x, ev.y); break;
+    case ck::TouchEvent::Up: onTouchUp(ev.x, ev.y, now); break;
+    default: break;
+  }
+}
+
+// Calibration: kept in its own storage namespace, so a factory reset (which
+// clears the wallet's) does not ask for it again.
+static Preferences touchPrefs;
+static const uint32_t TOUCH_CAL_MAGIC = 0x43414c31;  // "CAL1"
+
+static bool loadTouchCal() {
+  uint8_t blob[4 + sizeof(float) * 6];
+  if (touchPrefs.getBytes("cal", blob, sizeof(blob)) != sizeof(blob)) return false;
+  uint32_t magic;
+  memcpy(&magic, blob, 4);
+  if (magic != TOUCH_CAL_MAGIC) return false;
+  float v[6];
+  memcpy(v, blob + 4, sizeof(v));
+  touchCal.a = v[0], touchCal.b = v[1], touchCal.c = v[2], touchCal.d = v[3], touchCal.e = v[4], touchCal.f = v[5];
+  touchCal.valid = true;
+  return true;
+}
+
+static void saveTouchCal() {
+  uint8_t blob[4 + sizeof(float) * 6];
+  const float v[6] = {touchCal.a, touchCal.b, touchCal.c, touchCal.d, touchCal.e, touchCal.f};
+  memcpy(blob, &TOUCH_CAL_MAGIC, 4);
+  memcpy(blob + 4, v, sizeof(v));
+  touchPrefs.putBytes("cal", blob, sizeof(blob));
+}
+
+// Waits for one firm tap and returns where it was (raw), averaged while the
+// finger rests. False if nobody tapped within timeoutMs.
+static bool waitTap(int& rx, int& ry, uint32_t timeoutMs) {
+  const uint32_t start = millis();
+  int x, y, z;
+  // First the finger must be up.
+  uint32_t upSince = millis();
+  while (millis() - upSince < 150) {
+    if (touchPanel.read(x, y, z)) upSince = millis();
+    if (millis() - start > timeoutMs) return false;
+    delay(5);
+  }
+  long sx = 0, sy = 0;
+  int n = 0, misses = 0;
+  uint32_t firstAt = 0;
+  while (true) {
+    if (touchPanel.read(x, y, z)) {
+      misses = 0;
+      if (firstAt == 0) firstAt = millis();
+      if (millis() - firstAt > 40) {  // skip the first moments of contact
+        sx += x, sy += y, n++;
+      }
+    } else if (firstAt != 0 && ++misses >= 4) {
+      break;  // released
+    }
+    if (firstAt == 0 && millis() - start > timeoutMs) return false;
+    delay(5);
+  }
+  if (n < 3) return false;
+  rx = static_cast<int>(sx / n);
+  ry = static_cast<int>(sy / n);
+  return true;
+}
+
+static void calibrationText(const char* title, const char* line1, const char* line2) {
+  tft.fill(ck::TFT_CELLAR);
+  tft.text(ck::TFT_W / 2, 84, title, ck::TFT_CHEDDAR, ck::TFT_CELLAR, 3);
+  tft.text(ck::TFT_W / 2, 124, line1, ck::TFT_BRIE, ck::TFT_CELLAR, 1);
+  tft.text(ck::TFT_W / 2, 138, line2, ck::TFT_BRIE, ck::TFT_CELLAR, 1);
+}
+
+// Three crosses, then a fourth to check the result. Returns true when the
+// panel is calibrated.
+static bool calibrateTouch() {
+  Serial.println("[ck] touch calibration: tap the crosses on the screen");
+  for (int attempt = 0; attempt < 3; attempt++) {
+    calibrationText("TOUCH SETUP", "Tap the middle of each cross,", "a fingernail or a stylus works best.");
+    int raw[ck::TOUCH_CAL_POINTS][2];
+    bool ok = true;
+    for (int i = 0; i < ck::TOUCH_CAL_POINTS && ok; i++) {
+      const int x = ck::TOUCH_CAL_XY[i][0], y = ck::TOUCH_CAL_XY[i][1];
+      tft.target(x, y, ck::TFT_CHEDDAR);
+      ok = waitTap(raw[i][0], raw[i][1], attempt == 0 && i == 0 ? 20000 : 30000);
+      tft.target(x, y, ck::TFT_CHIVE);
+      delay(150);
+      tft.rect(x - 12, y - 12, 25, 25, ck::TFT_CELLAR);
+    }
+    if (!ok) {
+      // Not asked again at every start: touch the screen while the device
+      // starts to calibrate.
+      touchPrefs.putBool("skip", true);
+      Serial.println("[ck] touch calibration skipped (no tap): touch off; touch the screen at start-up to set it up");
+      calibrationText("NO TOUCH?", "No tap, so touch stays off. BOOT works.", "Hold the screen at power-up to set it up.");
+      delay(2500);
+      return false;
+    }
+    ck::TouchCal cal;
+    if (ck::solveTouchCal(raw, cal)) {
+      calibrationText("ONE MORE", "Tap this last cross", "to check.");
+      tft.target(ck::TOUCH_CHECK_XY[0], ck::TOUCH_CHECK_XY[1], ck::TFT_CHEDDAR);
+      int rx, ry, x, y;
+      if (waitTap(rx, ry, 30000)) {
+        ck::mapTouch(cal, rx, ry, x, y);
+        const int dx = x - ck::TOUCH_CHECK_XY[0], dy = y - ck::TOUCH_CHECK_XY[1];
+        if (dx * dx + dy * dy <= ck::TOUCH_CHECK_TOLERANCE * ck::TOUCH_CHECK_TOLERANCE) {
+          touchCal = cal;
+          saveTouchCal();
+          touchPrefs.remove("skip");
+          Serial.printf("[ck] touch calibrated (check tap %d px off)\n", static_cast<int>(sqrtf(dx * dx + dy * dy)));
+          calibrationText("THANKS!", "Touch is ready: tap NO or OK", "on the screen, or use BOOT.");
+          delay(1500);
+          return true;
+        }
+        Serial.printf("[ck] touch check tap %d,%d px off: again\n", dx, dy);
+      }
+    }
+    calibrationText("ONCE MORE", "That did not line up.", "Let's try again, nice and slow.");
+    delay(1500);
+  }
+  return false;
+}
+
+// Finds the touch panel; calibrates it the first time (or when the screen is
+// touched while the device starts).
+static void startTouch() {
+#if CK_TOUCH
+  if (!tft.present()) return;
+  const ck::Touch::Pins pins{CK_TOUCH_CLK, CK_TOUCH_CS, CK_TOUCH_DIN, CK_TOUCH_DOUT, CK_TOUCH_IRQ};
+  if (!touchPanel.begin(pins)) {
+    Serial.println("[ck] no touch panel answered (optional: see firmware/README.md for the 5 wires)");
+    return;
+  }
+  touchPrefs.begin("ck-touch", false);
+  int x, y, z;
+  bool held = false;
+  for (int i = 0; i < 6 && !held; i++) {
+    held = touchPanel.read(x, y, z);
+    delay(10);
+  }
+  const bool have = loadTouchCal();
+  const bool skipped = touchPrefs.getBool("skip", false);
+  Serial.printf("[ck] touch panel found (T_CLK %d, T_CS %d, T_DIN %d, T_DO %d, T_IRQ %d)%s\n", CK_TOUCH_CLK,
+                CK_TOUCH_CS, CK_TOUCH_DIN, CK_TOUCH_DOUT, CK_TOUCH_IRQ,
+                held ? ": held at start-up, calibrating"
+                     : (have ? ", calibrated" : (skipped ? ", off (hold the screen at start-up to set it up)"
+                                                         : ", not calibrated yet")));
+  if (!held && (have || skipped)) {
+    touchReady = have;
+    return;
+  }
+  touchReady = calibrateTouch() || (have && touchCal.valid);
+  tft.redrawAll();
+#endif
 }
 
 // ----------------------------------------------------------------- setup --
@@ -617,6 +1083,7 @@ static bool startBle(const char* name) {
 }
 
 void setup() {
+  Serial.setRxBufferSize(CK_USB_RX_BUFFER);  // must precede begin(): sealed lines are long
   Serial.begin(115200);
   delay(200);
   Serial.println();
@@ -681,6 +1148,8 @@ void setup() {
                   (unsigned long)(t1 - t0), (unsigned long)(t2 - t1), ok, a.priv[0], a.priv[1]);
   }
 #endif
+  startTouch();  // before Bluetooth: works over USB too
+  device.setTouch(touchReady);
 
   if (!bleOk) {
     Serial.println("[ck] Bluetooth unavailable - check the board has BLE");
@@ -706,18 +1175,25 @@ void loop() {
   while (events != nullptr && xQueueReceive(events, &ev, 0) == pdTRUE) {
     switch (ev.type) {
       case EV_CONNECT:
+        if (usbActive) {  // the USB link has the device: one link at a time
+          Serial.println("[ck] Bluetooth connection refused: the USB link is in use");
+          for (const BLEConnInfo& c : bleServer.getConnections()) bleServer.disconnect(c.getHandle());
+          break;
+        }
         Serial.println("[ck] phone connected");
         linkUp = true;
         advertising = false;  // the controller stops advertising on a connection
         device.onConnect();
         break;
       case EV_DISCONNECT:
+        if (!linkUp) break;  // a refused connection (see EV_CONNECT)
         Serial.println("[ck] phone disconnected");
         linkUp = false;
         device.onDisconnect();
         openWindow(now, CK_ADV_AFTER_DISCONNECT_MS, "after disconnect");
         break;
       case EV_LINE:
+        if (!linkUp) break;  // not from the Bluetooth phone
         // Log only the size, never the contents.
         Serial.printf("[ck] request (%u bytes)\n", (unsigned)ev.len);
         device.handleLine(ev.data, ev.len);
@@ -734,7 +1210,9 @@ void loop() {
   idleData = rxLen > 0 && !rxOverflow && rxBuf[rxLen - 1] == '}' && (now - rxLastMs) > 300;
   portEXIT_CRITICAL(&rxMux);
   if (idleData) flushRxLine(loopScratch);
+  pollUsb(now);
 
+  pollTouch(now);
   bool resetHold = pollButton(now);
   checkFactoryReset(now);
   device.tick();

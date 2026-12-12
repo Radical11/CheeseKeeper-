@@ -49,6 +49,7 @@ class DeviceInfo {
         requiresButton = j['button'] as bool? ?? true,
         session = j['session'] as bool? ?? false,
         display = j['display'] as bool? ?? false,
+        touch = j['touch'] as bool? ?? false,
         seedGen = j['seedgen'] as bool? ?? false,
         seedOrigin = j['seed'] as String?,
         setupStage = j['setup'] as String?,
@@ -74,6 +75,9 @@ class DeviceInfo {
 
   /// The device has its own screen (OLED): it shows each request there.
   final bool display;
+
+  /// Its screen is a touch screen with NO / OK buttons (firmware 4.3+).
+  final bool touch;
 
   /// The device can create a wallet itself (firmware 4.2+ with a screen).
   final bool seedGen;
@@ -140,8 +144,13 @@ class ButtonRequest {
       : timeoutMs = j['timeoutMs'] as int? ?? 30000,
         payee = j['payee'] as String?,
         like = j['like'] as String?,
+        feeHigh = j['feeHigh'] as bool? ?? false,
         holdMs = j['holdMs'] as int? ?? 0;
   final int timeoutMs;
+
+  /// For a payment: the network fee is above 0.01 ETH (the device asks for
+  /// a hold, firmware 4.3+).
+  final bool feeHigh;
 
   /// For a payment: 'known', 'new' or 'lookalike' (the device's own payee list).
   final String? payee;
@@ -149,14 +158,18 @@ class ButtonRequest {
   /// For a lookalike: the address paid before that it imitates.
   final String? like;
 
-  /// For a lookalike: how long the button must be held.
+  /// How long the button must be held (lookalike or high fee; 0: a press).
   final int holdMs;
 }
 
 /// Result of the session handshake.
 class HelloInfo {
   HelloInfo(this.firmware, this.protocol, this.provisioned, this.identity,
-      {this.paired = false, this.sessionOpen = true, this.display = false, this.seedGen = false});
+      {this.paired = false,
+      this.sessionOpen = true,
+      this.display = false,
+      this.touch = false,
+      this.seedGen = false});
   final String firmware;
   final int protocol;
   final bool provisioned;
@@ -173,6 +186,9 @@ class HelloInfo {
 
   /// The device has its own screen (OLED).
   final bool display;
+
+  /// Its screen has touch buttons (NO / OK) as well as BOOT.
+  final bool touch;
 
   /// The device can create the wallet itself: the recovery phrase is made
   /// and shown only on the device (firmware 4.2+ with a screen).
@@ -215,6 +231,8 @@ class CkDeviceException implements Exception {
             'Restore your wallet from the recovery phrase.';
       case 'button_timeout':
         return 'The button on the CheeseKeeper was not pressed in time.';
+      case 'user_refused':
+        return 'You said no on the CheeseKeeper. Nothing was signed or changed.';
       case 'cooling_off':
         final what = payee == null
             ? 'Weakening the cooling-off rule'
@@ -515,10 +533,11 @@ class CkClient {
       final provisioned = r['provisioned'] as bool? ?? false;
       final fw = r['fw'] as String? ?? '?';
       final display = r['display'] as bool? ?? false;
+      final touch = r['touch'] as bool? ?? false;
       final seedGen = r['seedgen'] as bool? ?? false;
       if (paired && pairingKey == null) {
         _hello = HelloInfo(fw, proto, provisioned, identity,
-            paired: true, sessionOpen: false, display: display, seedGen: seedGen);
+            paired: true, sessionOpen: false, display: display, touch: touch, seedGen: seedGen);
         return _hello!;
       }
       try {
@@ -535,7 +554,7 @@ class CkClient {
         throw CkDeviceException('handshake_failed');
       }
       _hello = HelloInfo(fw, proto, provisioned, identity,
-          paired: paired, display: display, seedGen: seedGen);
+          paired: paired, display: display, touch: touch, seedGen: seedGen);
       return _hello!;
     } finally {
       eph.dispose();
@@ -710,6 +729,21 @@ class CkClient {
         onPending: onButton);
     _session?.dispose();
     _session = null; // the device rotated its identity
+  }
+
+  /// Puts the wallet's address on the device's own screen for a minute
+  /// (firmware 4.3+) and returns the address the device computed from its
+  /// stored key, so the user can compare it with the app's receive page.
+  Future<String> showAddress() async {
+    try {
+      final r = await _request({'cmd': 'show'});
+      final a = r['address'];
+      if (a is! String) throw CkDeviceException('crypto_error');
+      return a;
+    } on CkDeviceException catch (e) {
+      if (e.code == 'unknown_cmd') throw CkDeviceException('old_firmware');
+      rethrow;
+    }
   }
 
   /// Aborts a request that is waiting for the button.

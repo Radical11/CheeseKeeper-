@@ -57,7 +57,8 @@
 // Wiring on an ESP32 DevKit (V1/V2, 30 or 38 pins):
 //   VCC -> VIN (5 V)    GND -> GND        CS  -> D5 (GPIO 5)
 //   RESET -> TX2 (17)   DC  -> RX2 (16)   SDI(MOSI) -> D23   SCK -> D18
-//   LED -> D4 (backlight)   SDO(MISO), T_* (touch), SD_* -> not connected
+//   LED -> D4 (backlight)   SDO(MISO), SD_* -> not connected
+//   Touch (optional, below): T_CLK D32, T_CS D33, T_DIN D25, T_DO D26, T_IRQ D27
 // Without MISO the module cannot be detected: set CK_TFT to 0 if you have
 // none, or the device will report a screen it does not have. An OLED found on
 // I2C is used instead of the TFT.
@@ -83,6 +84,23 @@
 // A TFT does not burn in: it switches its backlight off later.
 #define CK_TFT_SCREEN_SAVER_MS 300000
 
+// The TFT module's resistive touch panel (XPT2046), on five pins of its own:
+// five wires in the module's order to five pins in a row on the DevKit's
+// left-hand header (D32, D33, D25, D26, D27). Found at start-up (nothing
+// changes without it) and calibrated on the first start: tap the crosses.
+// Touch the screen while the device starts to calibrate again.
+#ifndef CK_TOUCH
+#define CK_TOUCH CK_TFT
+#endif
+#define CK_TOUCH_CLK 32   // T_CLK
+#define CK_TOUCH_CS 33    // T_CS
+#define CK_TOUCH_DIN 25   // T_DIN
+#define CK_TOUCH_DOUT 26  // T_DO
+#define CK_TOUCH_IRQ 27   // T_IRQ (-1 if not wired)
+// A tap on OK or NO counts only once the request has been on the screen this
+// long: a finger already on the glass cannot answer what it has not seen.
+#define CK_TOUCH_ARM_MS 1000
+
 // Require a physical button press before the device releases its secret,
 // accepts a new owner, or wipes itself. Leave this on: it is what makes a
 // remote attacker unable to use the device even if they know the password.
@@ -102,6 +120,15 @@
 #define CK_ADV_ON_DEMAND 1
 #define CK_ADV_WINDOW_MS 60000
 #define CK_ADV_AFTER_DISCONNECT_MS 30000
+
+// USB link (Web Serial): ends after this long without a line from the app
+// (it sends a keepalive every 20 s), and the serial receive buffer.
+#ifndef CK_USB_IDLE_MS
+#define CK_USB_IDLE_MS 60000
+#endif
+#ifndef CK_USB_RX_BUFFER
+#define CK_USB_RX_BUFFER 4096
+#endif
 // A fresh random (static) Bluetooth address each time it starts advertising,
 // so sightings cannot be linked. The app finds the device by its service and
 // proves it is yours by its pinned identity key, not by its address.

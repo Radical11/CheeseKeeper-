@@ -43,7 +43,7 @@
 #include "ck_eth.h"
 #include "ck_hd.h"
 
-#define CK_FW_VERSION "4.2.0"
+#define CK_FW_VERSION "4.3.0"
 #define CK_PROTO_VERSION 4
 
 namespace ck {
@@ -65,6 +65,12 @@ constexpr uint8_t BACKUP_PAGES = MNEMONIC_WORDS / BACKUP_PER_PAGE;
 constexpr uint8_t CHECK_WORDS = 2;       // words the backup quiz asks for
 constexpr uint8_t CHECK_CHOICES = 3;     // candidates per question (A, B, C)
 constexpr uint32_t WRONG_NOTICE_MS = 5000;  // = NOTICE_MS (ck_ui.h)
+constexpr uint32_t SHOW_MS = 60000;      // `show`: the receive address stays on screen this long
+
+// A network fee above 0.01 ETH (10^16 wei; the same number in a test
+// network's coin) is far above any normal payment: such a transaction is
+// signed only if BOOT is held, like a payment to a lookalike address.
+bool isHighFee(const uint8_t maxFee[32]);
 
 // How a payment's recipient relates to the device's own payee list.
 enum class Payee : uint8_t {
@@ -143,8 +149,9 @@ class Platform {
 };
 
 // What a confirmation prompt is about (see Device::status()).
-// Backup: the new recovery phrase, page by page; Check: the backup quiz.
-enum class Prompt : uint8_t { None, Pair, Sign, Erase, Policy, Backup, Check };
+// Backup: the new recovery phrase, page by page; Check: the backup quiz;
+// Address: the wallet's receive address, to compare with the app (`show`).
+enum class Prompt : uint8_t { None, Pair, Sign, Erase, Policy, Backup, Check, Address };
 
 // Snapshot of the device state for its own screen (ck_ui.h). Everything in
 // it comes from the device itself, never from text the phone sent.
@@ -162,8 +169,10 @@ struct Status {
   const TxSummary* tx = nullptr;  // Prompt::Sign: the decoded transaction
   Payee payee = Payee::None;      // Prompt::Sign: the recipient vs the payee list
   const uint8_t* like = nullptr;  // Payee::Lookalike: the known address it imitates
-  uint32_t holdMs = 0;            // Payee::Lookalike: how long BOOT must be held
-  uint32_t holdMsLeft = 0;        // > 0 while BOOT is being held for a lookalike
+  bool highFee = false;           // Prompt::Sign: the fee is above isHighFee()
+  uint32_t holdMs = 0;            // lookalike or high fee: how long BOOT must be held (0: a press)
+  uint32_t holdMsLeft = 0;        // > 0 while BOOT is being held for it
+  const uint8_t* address = nullptr;  // Prompt::Address: the wallet's address (20 bytes)
   uint32_t policyFrom = 0;        // Prompt::Policy: cooling-off minutes now ...
   uint32_t policyTo = 0;          // ... and after the change
   // Outcome of the last request worth telling the user about, e.g. "signed",
@@ -227,6 +236,13 @@ class Device {
   // held for Config::holdMs (completed by tick()).
   void onButtonPress();
   void onButtonRelease();
+  // "No" on the device itself (the touch screen's NO button): refuses the
+  // pending request at once (`user_refused`) instead of letting it time out,
+  // or puts away the receive address. Nothing else.
+  void refuse();
+  // Something on the screen answers the button right now: a request waiting
+  // for it, the receive address, or the pages of a new recovery phrase.
+  bool wantsButton() const { return pending_ != Pending::None || showing_ || setup_.active; }
   // Call regularly (every few ms) from the main loop.
   void tick();
   // Erase all secrets and rotate the identity key. Used by the long-press
@@ -242,7 +258,8 @@ class Device {
   bool connected() const { return connected_; }
   bool sessionOpen() const { return session_; }
   uint32_t failures() const { return failures_; }
-  // BOOT is being held to confirm a payment to a lookalike address.
+  // BOOT is being held to confirm a payment to a lookalike address or with
+  // a high fee.
   bool holding() const { return buttonDown_; }
   // Uncompressed P-256 identity public key (pinned by the phone).
   const uint8_t* identityPub() const { return idPub_; }
@@ -251,6 +268,8 @@ class Device {
   // The platform found a screen: reported to the phone in info/hello, so the
   // app can tell the user where to read the transaction.
   void setDisplay(bool present) { display_ = present; }
+  // A touch panel: the screen has its own NO / OK buttons (for the app's texts).
+  void setTouch(bool present) { touch_ = present; }
   // A new wallet is being created on the device (phrase shown or quiz on).
   bool creating() const { return setup_.active; }
   // Record an outcome for the screen (also used by the platform, e.g. after a
@@ -302,6 +321,11 @@ class Device {
                    const char* share, const char* entropyHex);
   void cmdConfirm(int32_t id, int32_t question, int32_t pick);
   void cmdFinish(int32_t id);
+  void cmdShow(int32_t id);
+  // The pending payment needs BOOT held (lookalike payee or high fee).
+  bool holdNeeded() const {
+    return pending_ == Pending::Sign && (pendingPayee_ == Payee::Lookalike || pendingHighFee_);
+  }
   void newQuestion();
   uint32_t randomBelow(uint32_t n);
   void endSetup();
@@ -359,6 +383,7 @@ class Device {
 
   bool faulted_ = false;
   bool display_ = false;
+  bool touch_ = false;
   const char* notice_ = nullptr;
   uint32_t noticeAt_ = 0;
   bool connected_ = false;
@@ -398,11 +423,17 @@ class Device {
   TxSummary pendingTx_;
   Payee pendingPayee_ = Payee::None;
   uint8_t pendingLike_[20] = {0};
+  bool pendingHighFee_ = false;
   uint32_t pendingMinutes_ = 0;   // Pending::Policy: the new cooling-off delay
   uint8_t pendingShare_ = 0;      // Pending::Provision: phone share (0 none, 1 software, 2 hardware)
 
-  bool buttonDown_ = false;       // held for a lookalike payment
+  bool buttonDown_ = false;       // held for a lookalike payment or a high fee
   uint32_t buttonDownAt_ = 0;
+
+  // `show`: the receive address on screen until showUntil_ (or a press).
+  bool showing_ = false;
+  uint32_t showUntil_ = 0;
+  uint8_t showAddr_[20] = {0};
 
   // Payee list (plaintext only while a payment is in progress).
   uint8_t payees_[PAYEE_MAX][20] = {{0}};

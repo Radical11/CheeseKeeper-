@@ -27,6 +27,11 @@ class TxRejected implements Exception {
 }
 
 /// The transaction as the device understands it.
+/// The device's high-fee rule (firmware isHighFee): a network fee above
+/// 0.01 ETH (10^16 wei) is signed only if BOOT is held.
+final BigInt highFeeWei = BigInt.from(10).pow(16);
+bool isHighFee(BigInt maxFee) => maxFee > highFeeWei;
+
 class TxSummary {
   TxSummary({
     required this.type,

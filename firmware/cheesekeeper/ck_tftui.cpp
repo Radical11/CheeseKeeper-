@@ -9,6 +9,8 @@
 #include <math.h>
 #include <string.h>
 
+#include "ck_font.h"
+
 namespace ck {
 
 namespace {
@@ -254,13 +256,310 @@ Rgb sample(const Scene& s, float x, float y) {
   return col;
 }
 
+
+// ------------------------------------------------------------- the sides --
+
+const Rgb kChive = rgb(0x9DCB6A);
+const Rgb kChiveDeep = rgb(0x6A9443);
+const Rgb kChiveLight = rgb(0xCDEBA8);
+const Rgb kWaxDeep = rgb(0xA3302A);
+const Rgb kCheddarLip = rgb(0xC98A1E);
+const Rgb kParchment = rgb(0xC9B894);
+const Rgb kRindHigh = rgb(0x3B3024);
+const Rgb kRindEdge = rgb(0x574833);
+const Rgb kVein = rgb(0x8DB0CF);
+
+uint16_t pack(Rgb c) {
+  auto ch = [](float v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f); };
+  return rgb565(ch(c.r), ch(c.g), ch(c.b));
+}
+
+bool inRoundRect(float x, float y, float x0, float y0, float w, float h, float r) {
+  if (x < x0 || y < y0 || x >= x0 + w || y >= y0 + h) return false;
+  const float cx = x < x0 + r ? x0 + r : (x > x0 + w - r ? x0 + w - r : x);
+  const float cy = y < y0 + r ? y0 + r : (y > y0 + h - r ? y0 + h - r : y);
+  return sq(x - cx) + sq(y - cy) <= r * r;
+}
+
+const uint8_t* glyphOf(char ch) {
+  unsigned c = static_cast<uint8_t>(ch);
+  if (c < 0x20 || c > 0x80) c = '?';
+  return FONT5X7[c - 0x20];
+}
+
+int textW(const char* s, int scale) { return (static_cast<int>(strlen(s)) * 6 - 1) * scale; }
+
+// Is (x, y) on a lit pixel of s, drawn in the 5x7 font at `scale` from (x0, y0)?
+bool textHit(const char* s, float x0, float y0, int scale, float x, float y) {
+  if (s == nullptr || x < x0 || y < y0) return false;
+  const int row = static_cast<int>((y - y0) / scale);
+  const int col = static_cast<int>((x - x0) / scale);
+  if (row >= 8) return false;
+  const int ch = col / 6, cc = col % 6;
+  if (cc >= 5 || ch >= static_cast<int>(strlen(s))) return false;
+  return (glyphOf(s[ch])[cc] >> row) & 1;
+}
+
+// A word centred on x = cx.
+bool centredText(const char* s, float cx, float y0, int scale, float x, float y) {
+  return s != nullptr && textHit(s, cx - textW(s, scale) / 2.0f, y0, scale, x, y);
+}
+
+enum class Icon : uint8_t { None, Check, Cross, Next, Back, Ring, Bang };
+
+// What one side looks like, worked out once per drawing.
+struct SideScene {
+  Side kind = Side::Empty;
+  bool right = false;
+  // A touch button: its face, the lip under it (thinner when pushed in).
+  bool button = false;
+  float faceY = 6, faceH = 74, lip = 6;
+  Rgb face{}, lipColour{}, fg{};
+  Icon icon = Icon::None;
+  const char* label = nullptr;
+  float hold = 0;    // 0..1
+  float pulse = 0;   // 0..1, BOOT hint
+  float zzz = 0;     // 0..1, the dozing animation's phase
+  const char* line1 = nullptr;
+  const char* line2 = nullptr;
+};
+
+constexpr float BTN_X = 8, BTN_W = 78, BTN_R = 16;
+constexpr float ICON_CX = 47;
+
+const char* const BUBBLES[BUBBLE_PHRASES][2] = {
+    {"Hi!", "Cheese"}, {"Gouda", "day!"}, {"Brie", "safe!"}, {"Feta-", "stic!"},
+    {"Hehe!", "Tickly"}, {"Say", "cheese"}, {"All", "safe!"}, {"Grate", "to see"},
+};
+
+SideScene makeSide(const Chrome& ch, bool right) {
+  SideScene s;
+  s.kind = right ? ch.right : ch.left;
+  s.right = right;
+  if (s.kind == Side::Hold || s.kind == Side::BootHold) s.hold = ch.holdPct / 100.0f;
+  const bool pushed = ch.pressed == (right ? 1 : 0);
+  auto button = [&](Rgb face, Rgb lip, Rgb fg, Icon icon, const char* label) {
+    s.button = true;
+    s.face = face, s.lipColour = lip, s.fg = fg, s.icon = icon, s.label = label;
+    if (pushed) s.faceY = 10, s.lip = 2;
+  };
+  switch (s.kind) {
+    case Side::No: button(kWax, kWaxDeep, kWhite, Icon::Cross, "NO"); break;
+    case Side::Ok: button(kChive, kChiveDeep, kInk, Icon::Check, "OK"); break;
+    case Side::Sign: button(kChive, kChiveDeep, kInk, Icon::Check, "SIGN"); break;
+    case Side::Pair: button(kChive, kChiveDeep, kInk, Icon::Check, "PAIR"); break;
+    case Side::Erase: button(kWax, kWaxDeep, kWhite, Icon::Bang, "ERASE"); break;
+    case Side::Hold: button(kChive, kChiveDeep, kInk, Icon::Ring, "HOLD"); break;
+    case Side::Done: button(kChive, kChiveDeep, kInk, Icon::Check, "DONE"); break;
+    case Side::Next: button(kCheddar, kCheddarLip, kInk, Icon::Next, "NEXT"); break;
+    case Side::Words: button(kCheddar, kCheddarLip, kInk, Icon::Back, "WORDS"); break;
+    case Side::BootPress:
+      s.pulse = (ch.frame % 30) / 30.0f;
+      break;
+    case Side::Zzz:
+      s.zzz = (ch.frame % 75) / 75.0f;
+      break;
+    case Side::Bubble:
+      s.line1 = BUBBLES[ch.bubble % BUBBLE_PHRASES][0];
+      s.line2 = BUBBLES[ch.bubble % BUBBLE_PHRASES][1];
+      break;
+    default:
+      break;
+  }
+  return s;
+}
+
+// The icon on a button, centred on (cx, cy), about 32 pixels across.
+bool iconHit(const SideScene& s, float cx, float cy, float x, float y, float* ringAlpha) {
+  const float k = 15, w2 = sq(3.2f);
+  auto seg = [&](float ax, float ay, float bx, float by) {
+    return dist2Segment({cx + ax * k, cy + ay * k}, {cx + bx * k, cy + by * k}, x, y) <= w2;
+  };
+  switch (s.icon) {
+    case Icon::Check:
+      return seg(-0.62f, 0.02f, -0.18f, 0.46f) || seg(-0.18f, 0.46f, 0.66f, -0.48f);
+    case Icon::Cross:
+      return seg(-0.5f, -0.5f, 0.5f, 0.5f) || seg(0.5f, -0.5f, -0.5f, 0.5f);
+    case Icon::Next: {
+      const P t[3] = {{cx - 0.45f * k, cy - 0.65f * k}, {cx - 0.45f * k, cy + 0.65f * k}, {cx + 0.65f * k, cy}};
+      return inPolygon(t, 3, x, y);
+    }
+    case Icon::Back: {
+      const P t[3] = {{cx + 0.45f * k, cy - 0.65f * k}, {cx + 0.45f * k, cy + 0.65f * k}, {cx - 0.65f * k, cy}};
+      return inPolygon(t, 3, x, y);
+    }
+    case Icon::Bang:
+      return seg(0, -0.75f, 0, 0.2f) || sq(x - cx) + sq(y - (cy + 0.68f * k)) <= sq(3.6f);
+    case Icon::Ring: {
+      // A ring that fills clockwise from the top as the hold goes on, and a
+      // dot in the middle: "keep your finger here".
+      const float r = sqrtf(sq(x - cx) + sq(y - cy));
+      if (r <= 4.5f) return true;
+      if (r < 11.5f || r > 16.5f) return false;
+      float a = atan2f(x - cx, cy - y) / (2 * 3.14159265f);  // 0 at the top, clockwise
+      if (a < 0) a += 1;
+      *ringAlpha = a <= s.hold ? 1.0f : 0.35f;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+Rgb buttonSample(const SideScene& s, float x, float y) {
+  Rgb col = kCellar;
+  const float y0 = s.faceY;
+  // The lip: the button's side, seen below its face.
+  if (inRoundRect(x, y, BTN_X, y0 + s.lip, BTN_W, s.faceH, BTN_R)) col = s.lipColour;
+  if (!inRoundRect(x, y, BTN_X, y0, BTN_W, s.faceH, BTN_R)) return col;
+  col = s.face;
+  // A held button fills up from the bottom.
+  if (s.hold > 0 && y >= y0 + s.faceH * (1 - s.hold)) col = mix(s.face, kChiveLight, 0.75f);
+  // A soft highlight along the top edge makes it look like a sweet.
+  if (y < y0 + 5 && inRoundRect(x, y, BTN_X + 6, y0 + 2, BTN_W - 12, 6, 3)) col = mix(col, kWhite, 0.35f);
+  float ringAlpha = 1;
+  if (iconHit(s, ICON_CX, y0 + 27, x, y, &ringAlpha)) return mix(col, s.fg, ringAlpha);
+  if (centredText(s.label, ICON_CX, y0 + 50, 2, x, y)) return s.fg;
+  return col;
+}
+
+// Without a touch panel: a BOOT key, how to use it, and (holding) progress.
+Rgb bootSample(const SideScene& s, float x, float y) {
+  Rgb col = kCellar;
+  const float kx = 20, ky = 8, kw = 54, kh = 44, kr = 10;
+  if (s.kind == Side::BootPress && s.pulse > 0) {
+    // A ring spreading out from the key: "press me".
+    const float d = 2 + s.pulse * 10;
+    if (inRoundRect(x, y, kx - d, ky - d, kw + 2 * d, kh + 2 * d, kr + d) &&
+        !inRoundRect(x, y, kx - d + 2, ky - d + 2, kw + 2 * d - 4, kh + 2 * d - 4, kr + d - 2)) {
+      col = mix(kCellar, kCheddar, 1 - s.pulse);
+    }
+  }
+  if (inRoundRect(x, y, kx, ky + 4, kw, kh, kr)) col = kRindEdge;  // the key's side
+  if (inRoundRect(x, y, kx, ky, kw, kh, kr)) {
+    col = inRoundRect(x, y, kx + 2, ky + 2, kw - 4, kh - 4, kr - 2) ? kRindHigh : kCheddar;
+    if (centredText("BOOT", ICON_CX, ky + 15, 2, x, y)) col = kCheddar;
+  }
+  if (s.kind == Side::BootHold) {
+    if (inRoundRect(x, y, 12, 62, 70, 7, 3)) col = x < 12 + 70 * s.hold ? kChive : kRindHigh;
+    if (centredText("HOLD", ICON_CX, 75, 2, x, y)) col = kCheddar;
+  } else if (centredText("PRESS", ICON_CX, 66, 2, x, y)) {
+    col = kCheddar;
+  }
+  return col;
+}
+
+Rgb waitSample(float x, float y) {
+  // A clock: "or just wait, and it is a no".
+  const float cx = ICON_CX, cy = 26, r = sqrtf(sq(x - cx) + sq(y - cy));
+  if (r >= 13 && r <= 16.5f) return kParchment;
+  if (dist2Segment({cx, cy}, {cx, cy - 10}, x, y) <= sq(1.8f)) return kParchment;
+  if (dist2Segment({cx, cy}, {cx + 7, cy + 3}, x, y) <= sq(1.8f)) return kParchment;
+  if (centredText("WAIT", cx, 52, 2, x, y)) return kParchment;
+  if (centredText("= NO", cx, 70, 2, x, y)) return kParchment;
+  return kCellar;
+}
+
+Rgb zzzSample(const SideScene& s, float x, float y) {
+  // Three Zs drifting up and away from the Keeper's head.
+  for (int i = 0; i < 3; i++) {
+    float p = s.zzz + i / 3.0f;
+    if (p >= 1) p -= 1;
+    const int scale = 2 + (i == 2);
+    const float zx = 10 + p * 46 + i * 4, zy = 70 - p * 62;
+    if (textHit("Z", zx, zy, scale, x, y)) return mix(kCellar, kVein, sinf(p * 3.14159265f));
+  }
+  return kCellar;
+}
+
+Rgb bubbleSample(const SideScene& s, float x, float y) {
+  // A speech bubble with its tail towards the Keeper.
+  const float bx = s.right ? 10.0f : 4.0f, by = 10, bw = 80, bh = 56;
+  P t[3];
+  if (s.right) {
+    t[0] = {12, 34}, t[1] = {12, 52}, t[2] = {1, 54};
+  } else {
+    t[0] = {SIDE_W - 12.0f, 34}, t[1] = {SIDE_W - 12.0f, 52}, t[2] = {SIDE_W - 1.0f, 54};
+  }
+  const bool in = inRoundRect(x, y, bx, by, bw, bh, 14) || inPolygon(t, 3, x, y);
+  if (!in) return kCellar;
+  const float cx = bx + bw / 2;
+  if (centredText(s.line1, cx, by + 9, 2, x, y) || centredText(s.line2, cx, by + 30, 2, x, y)) return kInk;
+  return kWhite;
+}
+
+Rgb warnSample(const Chrome& ch, float x, float y) {
+  const P t[3] = {{ICON_CX, 8}, {84, 70}, {10, 70}};
+  Rgb col = kCellar;
+  if (inPolygon(t, 3, x, y)) {
+    col = kWax;
+    if (dist2Segment({ICON_CX, 30}, {ICON_CX, 50}, x, y) <= sq(3.5f) ||
+        sq(x - ICON_CX) + sq(y - 60) <= sq(3.8f))
+      col = kWhite;
+  }
+  if (ch.holdPct > 0 && inRoundRect(x, y, 12, 78, 70, 7, 3)) col = x < 12 + 70 * ch.holdPct / 100.0f ? kWax : kRindHigh;
+  return col;
+}
+
+Rgb sideSample(const SideScene& s, const Chrome& ch, float x, float y) {
+  if (s.button) return buttonSample(s, x, y);
+  switch (s.kind) {
+    case Side::BootPress:
+    case Side::BootHold: return bootSample(s, x, y);
+    case Side::WaitNo: return waitSample(x, y);
+    case Side::Zzz: return zzzSample(s, x, y);
+    case Side::Bubble: return bubbleSample(s, x, y);
+    case Side::Warn: return warnSample(ch, x, y);
+    default: return kCellar;
+  }
+}
+
+// Cheap pseudo-random numbers for the confetti: the same every frame.
+float hashf(uint32_t n) {
+  n = (n ^ 61) ^ (n >> 16);
+  n *= 9;
+  n ^= n >> 4;
+  n *= 0x27d4eb2d;
+  n ^= n >> 15;
+  return (n & 0xFFFF) / 65535.0f;
+}
+
+// Confetti bursting out from the Keeper and falling, over the side's picture.
+void confetti(const Chrome& ch, bool right, uint16_t* buf) {
+  static const uint16_t colours[] = {TFT_CHEDDAR, TFT_CHIVE, TFT_WAX, rgb565(0x8D, 0xB0, 0xCF), TFT_CURD, TFT_BRIE};
+  const float t = ch.fx * (ANIM_MS / 1000.0f);
+  for (uint32_t i = 0; i < 22; i++) {
+    const uint32_t seed = i * 7 + (right ? 1000 : 0);
+    const float x0 = right ? 2 : SIDE_W - 3.0f, y0 = 30 + 30 * hashf(seed);
+    const float vx = (right ? 1 : -1) * (35 + 120 * hashf(seed + 1));
+    const float vy = -(70 + 150 * hashf(seed + 2));
+    const float delay = 0.25f * hashf(seed + 3);
+    const float tt = t - delay;
+    if (tt <= 0) continue;
+    const int px = static_cast<int>(x0 + vx * tt);
+    const int py = static_cast<int>(y0 + vy * tt + 190 * tt * tt);
+    // Tumbling: the piece turns between wide and tall.
+    const bool flat = ((ch.fx + i) / 3) % 2 == 0;
+    const int w = flat ? 5 : 3, h = flat ? 3 : 5;
+    const uint16_t colour = colours[i % (sizeof(colours) / sizeof(colours[0]))];
+    for (int yy = py; yy < py + h; yy++) {
+      if (yy < 0 || yy >= SIDE_H) continue;
+      for (int xx = px; xx < px + w; xx++) {
+        if (xx >= 0 && xx < SIDE_W) buf[yy * SIDE_W + xx] = colour;
+      }
+    }
+  }
+}
+
 }  // namespace
 
 Mood moodFor(const Status& st, const UiExtras& ex) {
   if (st.faulted || ex.resetHoldMsLeft > 0) return Mood::Alarmed;
   switch (st.prompt) {
     case Prompt::Sign:
-      return st.payee == Payee::Lookalike ? Mood::Alarmed : Mood::Watching;
+      return st.payee == Payee::Lookalike || st.highFee ? Mood::Alarmed : Mood::Watching;
+    case Prompt::Address:
+      return Mood::Happy;
     case Prompt::Erase:
       return Mood::Alarmed;
     case Prompt::Pair:
@@ -278,9 +577,9 @@ Mood moodFor(const Status& st, const UiExtras& ex) {
       const char* code;
       Mood mood;
     } kNotices[] = {
-        {"signed", Mood::Happy},         {"paired", Mood::Happy},          {"policy_set", Mood::Happy},
-        {"cooling_started", Mood::Sleepy}, {"cooling_off", Mood::Sleepy}, {"button_timeout", Mood::Sleepy},
-        {"cancelled", Mood::Sleepy},
+        {"signed", Mood::Happy},           {"paired", Mood::Happy},          {"policy_set", Mood::Happy},
+        {"cooling_started", Mood::Sleepy}, {"cooling_off", Mood::Sleepy},    {"button_timeout", Mood::Sleepy},
+        {"cancelled", Mood::Sleepy},       {"user_refused", Mood::Sleepy},
     };
     for (const auto& n : kNotices) {
       if (strcmp(st.notice, n.code) == 0) return n.mood;
@@ -292,16 +591,18 @@ Mood moodFor(const Status& st, const UiExtras& ex) {
   return Mood::Idle;
 }
 
-uint16_t inkFor(Mood m) {
+InkSet inkSetFor(Mood m) {
   switch (m) {
     case Mood::Alarmed:
-      return TFT_WAX;
+      return {TFT_WAX, TFT_BRIE, rgb565(0xFF, 0x7E, 0x70), TFT_BRIE, rgb565(0xFF, 0xA0, 0x94)};
     case Mood::Happy:
-      return TFT_CHIVE;
+      return {TFT_CHIVE, TFT_INK, TFT_CHIVE, TFT_BRIE, rgb565(0xC4, 0xE5, 0x9F)};
     default:
-      return TFT_CHEDDAR;
+      return {TFT_CHEDDAR, TFT_INK, TFT_CHEDDAR, TFT_BRIE, TFT_CURD};
   }
 }
+
+uint16_t inkFor(Mood m) { return inkSetFor(m).accent; }
 
 void defaultLook(Mood m, float& x, float& y) {
   x = 0, y = 0;
@@ -349,10 +650,20 @@ void renderKeeper(uint16_t* buf, int rows, Mood m, float lookX, float lookY, flo
   }
 }
 
-void frameRow(const Canvas& c, int y, uint16_t on, uint16_t off, uint16_t* out) {
+void frameRow(const Canvas& c, int y, const InkSet& ink, uint16_t* out) {
+  uint16_t on, off = TFT_RIND;
+  switch (c.rowStyle(y)) {
+    case RowStyle::Bar: on = ink.bar, off = ink.barText; break;
+    case RowStyle::Accent: on = ink.accent; break;
+    case RowStyle::Foot: on = ink.foot; break;
+    default: on = ink.body; break;
+  }
+  const uint8_t* col = c.px[y >> 3];
+  const uint8_t bit = static_cast<uint8_t>(1u << (y & 7));
   for (int x = 0; x < SCREEN_W; x++) {
-    uint16_t v = c.pixel(x, y) ? on : off;
-    for (int k = 0; k < FRAME_SCALE; k++) out[x * FRAME_SCALE + k] = v;
+    const uint16_t v = (col[x] & bit) ? on : off;
+    out[2 * x] = v;
+    out[2 * x + 1] = v;
   }
 }
 
@@ -371,25 +682,225 @@ bool panelPixel(int x, int y, bool* edge) {
   return true;
 }
 
-void composeTft(const Canvas& c, Mood m, float lookX, float lookY, float blink, uint16_t* out) {
+// ------------------------------------------------------------- the sides --
+
+Chrome chromeFor(const Status& st, const UiExtras& ex, bool touch) {
+  Chrome ch;
+  ch.mood = moodFor(st, ex);
+  if (st.faulted) {
+    ch.left = ch.right = Side::Warn;
+    return ch;
+  }
+  if (ex.resetHoldMsLeft > 0) {
+    // The screen shows the reset hold for its last 8.5 seconds.
+    constexpr uint32_t span = 8500;
+    const uint32_t left = ex.resetHoldMsLeft > span ? span : ex.resetHoldMsLeft;
+    ch.left = ch.right = Side::Warn;
+    ch.holdPct = static_cast<uint8_t>(100 - left * 100 / span);
+    return ch;
+  }
+  auto pct = [](uint32_t part, uint32_t whole) {
+    if (whole == 0) return static_cast<uint8_t>(0);
+    const uint32_t p = static_cast<uint32_t>((static_cast<uint64_t>(part) * 100 + whole - 1) / whole);
+    return static_cast<uint8_t>(p > 100 ? 100 : (p == 0 ? 1 : p));
+  };
+  const uint32_t total = st.promptMsLeft + st.promptElapsedMs;
+  const Side no = touch ? Side::No : Side::WaitNo;
+  switch (st.prompt) {
+    case Prompt::Sign:
+      ch.left = no;
+      if (st.holdMs > 0) {
+        ch.right = touch ? Side::Hold : Side::BootHold;
+        if (st.holdMsLeft > 0) {
+          const uint32_t left = st.holdMsLeft < st.holdMs ? st.holdMsLeft : st.holdMs;
+          ch.holdPct = static_cast<uint8_t>((st.holdMs - left) * 100 / st.holdMs);
+        }
+      } else {
+        ch.right = touch ? Side::Sign : Side::BootPress;
+      }
+      ch.timePct = pct(st.promptMsLeft, total);
+      break;
+    case Prompt::Pair:
+      ch.left = no;
+      ch.right = touch ? Side::Pair : Side::BootPress;
+      ch.timePct = pct(st.promptMsLeft, total);
+      break;
+    case Prompt::Erase:
+      ch.left = no;
+      ch.right = touch ? Side::Erase : Side::BootPress;
+      ch.timePct = pct(st.promptMsLeft, total);
+      break;
+    case Prompt::Policy:
+      ch.left = no;
+      ch.right = touch ? Side::Ok : Side::BootPress;
+      ch.timePct = pct(st.promptMsLeft, total);
+      break;
+    case Prompt::Address:
+      ch.right = touch ? Side::Done : Side::BootPress;
+      ch.timePct = pct(st.promptMsLeft, SHOW_MS);
+      break;
+    case Prompt::Backup:
+      ch.right = touch ? Side::Next : Side::BootPress;
+      break;
+    case Prompt::Check:
+      if (touch) ch.left = Side::Words;
+      break;
+    case Prompt::None: {
+      const bool notice = st.notice != nullptr && st.noticeAgeMs < NOTICE_MS;
+      if (!notice && st.lockedMs == 0 && ch.mood == Mood::Sleepy) ch.right = Side::Zzz;
+      break;
+    }
+  }
+  return ch;
+}
+
+bool sideAnimates(const Chrome& ch, bool right) {
+  const Side s = right ? ch.right : ch.left;
+  return ch.fx > 0 || s == Side::BootPress || s == Side::Zzz;
+}
+
+void renderSide(const Chrome& ch, bool right, uint16_t* buf) {
+  const SideScene s = makeSide(ch, right);
+  if (s.kind == Side::Empty) {
+    for (int i = 0; i < SIDE_W * SIDE_H; i++) buf[i] = TFT_CELLAR;
+  } else {
+    // Everything drawn is inside y < 92: two samples a pixel in each
+    // direction, like the Keeper, for smooth edges.
+    for (int y = 0; y < SIDE_H; y++) {
+      for (int x = 0; x < SIDE_W; x++) {
+        Rgb acc{0, 0, 0};
+        for (int sy = 0; sy < 2; sy++) {
+          for (int sx = 0; sx < 2; sx++) {
+            const Rgb c = sideSample(s, ch, x + 0.25f + 0.5f * sx, y + 0.25f + 0.5f * sy);
+            acc.r += c.r, acc.g += c.g, acc.b += c.b;
+          }
+        }
+        buf[y * SIDE_W + x] = pack({acc.r / 4, acc.g / 4, acc.b / 4});
+      }
+    }
+  }
+  if (ch.fx > 0 && ch.fx < FX_FRAMES) confetti(ch, right, buf);
+}
+
+void renderTimeBar(const Chrome& ch, uint16_t* row) {
+  if (ch.timePct == 0) {
+    for (int x = 0; x < TIMEBAR_W; x++) row[x] = TFT_RIND;
+    return;
+  }
+  // Red for the last fifth: hurry up (or let it run out to say no).
+  const uint16_t on = ch.timePct <= 20 ? TFT_WAX : inkFor(ch.mood);
+  const int n = TIMEBAR_W * ch.timePct / 100;
+  for (int x = 0; x < TIMEBAR_W; x++) row[x] = x < n ? on : TFT_RIND_EDGE;
+}
+
+Zone zoneAt(int x, int y) {
+  if (x < 0 || y < 0 || x >= TFT_W || y >= TFT_H) return Zone::None;
+  if (y < SIDE_H) {
+    if (x < SIDE_W) return Zone::Left;
+    if (x >= SIDE_RIGHT_X) return Zone::Right;
+    return Zone::Keeper;
+  }
+  return panelPixel(x, y, nullptr) ? Zone::Panel : Zone::None;
+}
+
+void composeTft(const Canvas& c, const Chrome& ch, float lookX, float lookY, float blink, int lift, uint16_t* out) {
   for (int y = 0; y < TFT_H; y++) {
     for (int x = 0; x < TFT_W; x++) {
       bool edge = false;
       out[y * TFT_W + x] = panelPixel(x, y, &edge) ? (edge ? TFT_RIND_EDGE : TFT_RIND) : TFT_CELLAR;
     }
   }
-  static uint16_t keeper[KEEPER_W * KEEPER_ROWS];
-  renderKeeper(keeper, KEEPER_ROWS, m, lookX, lookY, blink);
-  for (int y = 0; y < KEEPER_ROWS; y++) {
-    memcpy(out + (KEEPER_Y + y) * TFT_W + KEEPER_X, keeper + y * KEEPER_W, KEEPER_W * sizeof(uint16_t));
+  static uint16_t keeper[KEEPER_W * KEEPER_SPRITE_ROWS];
+  renderKeeper(keeper, KEEPER_SPRITE_ROWS, ch.mood, lookX, lookY, blink);
+  if (lift > KEEPER_LIFT_MAX) lift = KEEPER_LIFT_MAX;
+  const int top = KEEPER_Y - lift;
+  for (int y = top < 0 ? 0 : top; y < PANEL_Y; y++) {
+    const int row = y - top;
+    if (row < 0 || row >= KEEPER_SPRITE_ROWS) continue;
+    memcpy(out + y * TFT_W + KEEPER_X, keeper + row * KEEPER_W, KEEPER_W * sizeof(uint16_t));
   }
+  static uint16_t side[SIDE_W * SIDE_H];
+  for (int r = 0; r < 2; r++) {
+    renderSide(ch, r == 1, side);
+    const int x0 = r == 1 ? SIDE_RIGHT_X : 0;
+    for (int y = 0; y < SIDE_H; y++) memcpy(out + y * TFT_W + x0, side + y * SIDE_W, SIDE_W * sizeof(uint16_t));
+  }
+  const InkSet ink = inkSetFor(ch.mood);
   uint16_t row[SCREEN_W * FRAME_SCALE];
   for (int y = 0; y < SCREEN_H; y++) {
-    frameRow(c, y, inkFor(m), TFT_RIND, row);
+    frameRow(c, y, ink, row);
     for (int k = 0; k < FRAME_SCALE; k++) {
       memcpy(out + (FRAME_Y + y * FRAME_SCALE + k) * TFT_W + FRAME_X, row, sizeof(row));
     }
   }
+  uint16_t bar[TIMEBAR_W];
+  renderTimeBar(ch, bar);
+  for (int k = 0; k < TIMEBAR_H; k++) memcpy(out + (TIMEBAR_Y + k) * TFT_W + TIMEBAR_X, bar, sizeof(bar));
+}
+
+// ---------------------------------------------------------------- touch --
+
+bool solveTouchCal(const int raw[TOUCH_CAL_POINTS][2], TouchCal& out) {
+  out = TouchCal();
+  const double x0 = raw[0][0], y0 = raw[0][1], x1 = raw[1][0], y1 = raw[1][1], x2 = raw[2][0], y2 = raw[2][1];
+  const double sx0 = TOUCH_CAL_XY[0][0], sy0 = TOUCH_CAL_XY[0][1];
+  const double sx1 = TOUCH_CAL_XY[1][0], sy1 = TOUCH_CAL_XY[1][1];
+  const double sx2 = TOUCH_CAL_XY[2][0], sy2 = TOUCH_CAL_XY[2][1];
+  // Twice the area of the raw triangle: near zero means the taps were in one
+  // spot or on a line.
+  const double det = x0 * (y1 - y2) + x1 * (y2 - y0) + x2 * (y0 - y1);
+  if (det > -2.0e5 && det < 2.0e5) return false;
+  out.a = static_cast<float>((sx0 * (y1 - y2) + sx1 * (y2 - y0) + sx2 * (y0 - y1)) / det);
+  out.b = static_cast<float>((x0 * (sx1 - sx2) + x1 * (sx2 - sx0) + x2 * (sx0 - sx1)) / det);
+  out.c = static_cast<float>(
+      (x0 * (y1 * sx2 - y2 * sx1) + x1 * (y2 * sx0 - y0 * sx2) + x2 * (y0 * sx1 - y1 * sx0)) / det);
+  out.d = static_cast<float>((sy0 * (y1 - y2) + sy1 * (y2 - y0) + sy2 * (y0 - y1)) / det);
+  out.e = static_cast<float>((x0 * (sy1 - sy2) + x1 * (sy2 - sy0) + x2 * (sy0 - sy1)) / det);
+  out.f = static_cast<float>(
+      (x0 * (y1 * sy2 - y2 * sy1) + x1 * (y2 * sy0 - y0 * sy2) + x2 * (y0 * sy1 - y1 * sy0)) / det);
+  // A real panel maps its 12-bit range onto the screen: roughly 0.03 to 0.3
+  // pixels per raw step. Anything else was a mis-tap.
+  const float scale = sqrtf(fabsf(out.a * out.e - out.b * out.d));
+  if (!(scale > 0.02f && scale < 0.5f)) return false;
+  out.valid = true;
+  return true;
+}
+
+void mapTouch(const TouchCal& cal, int rx, int ry, int& x, int& y) {
+  x = static_cast<int>(lroundf(cal.a * rx + cal.b * ry + cal.c));
+  y = static_cast<int>(lroundf(cal.d * rx + cal.e * ry + cal.f));
+}
+
+TouchEvent TouchFilter::feed(bool pressed, int x, int y) {
+  TouchEvent ev;
+  if (pressed) {
+    off_ = 0;
+    if (!down_) {
+      // The second sample must land near the first, or it is noise.
+      if (on_ == 0 || fabsf(x - x_) > 40 || fabsf(y - y_) > 40) {
+        on_ = 1;
+        x_ = static_cast<float>(x), y_ = static_cast<float>(y);
+        return ev;
+      }
+      x_ = (x_ + x) / 2, y_ = (y_ + y) / 2;
+      on_ = 2;
+      down_ = true;
+      ev.type = TouchEvent::Down;
+    } else {
+      x_ += (x - x_) * 0.5f, y_ += (y - y_) * 0.5f;
+      ev.type = TouchEvent::Move;
+    }
+    ev.x = static_cast<int>(x_), ev.y = static_cast<int>(y_);
+    return ev;
+  }
+  on_ = 0;
+  if (down_ && ++off_ >= 3) {
+    down_ = false;
+    off_ = 0;
+    ev.type = TouchEvent::Up;
+    ev.x = static_cast<int>(x_), ev.y = static_cast<int>(y_);
+  }
+  return ev;
 }
 
 }  // namespace ck

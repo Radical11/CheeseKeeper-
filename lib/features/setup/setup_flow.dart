@@ -15,6 +15,7 @@ import 'package:provider/provider.dart';
 import '../../core/crypto/ck_crypto.dart';
 import '../../core/device/ck_protocol.dart';
 import '../../core/device/device_manager.dart';
+import '../../core/device/serial_transport.dart';
 import '../../core/device/simulated_device.dart';
 import '../../core/services/wallet_service.dart';
 import '../../core/state/wallet_session.dart';
@@ -22,7 +23,9 @@ import '../../core/utils/validators.dart';
 import '../../core/qr/eth_qr.dart';
 import '../../core/wallet/hd_wallet.dart';
 import '../../theme.dart';
+import '../settings/settings_page.dart' show coolingDeviceText, coolingText;
 import '../../widgets/device_widgets.dart';
+import '../../widgets/fun.dart';
 import '../../widgets/keeper.dart';
 
 enum _Step { intro, device, source, backup, confirm, password, pairing }
@@ -113,8 +116,8 @@ class _SetupFlowState extends State<SetupFlow> {
           automaticallyImplyLeading: false,
           leading: canGoBack ? IconButton(icon: const Icon(Icons.arrow_back), onPressed: _back) : null,
           bottom: PreferredSize(
-            preferredSize: const Size.fromHeight(4),
-            child: LinearProgressIndicator(value: (index + 1) / _Step.values.length),
+            preferredSize: const Size.fromHeight(6),
+            child: CheeseProgress(value: (index + 1) / _Step.values.length),
           ),
         ),
         body: SafeArea(
@@ -215,7 +218,11 @@ class _IntroStep extends StatelessWidget {
         );
     final loadError = context.watch<WalletSession>().loadError;
     return _StepScaffold(
-      hero: const Keeper(size: 176),
+      hero: const Column(children: [
+        Keeper(size: 160, playful: true),
+        SizedBox(height: 10),
+        SpeechBubble("Hi, I'm the Keeper! Let's lock up your coins.", tailSide: AxisDirection.up),
+      ]),
       title: "Keep your cheese where the mice can't reach it",
       subtitle: 'Your private key lives inside a small ESP32 device, the CheeseKeeper. '
           'It signs each payment only after your password and a press of its button. '
@@ -225,7 +232,8 @@ class _IntroStep extends StatelessWidget {
         if (loadError != null) ...[MessageBanner(loadError), const SizedBox(height: 12)],
         point(Icons.memory, 'Your CheeseKeeper', 'Keeps the key encrypted and signs on the device.'),
         point(Icons.phone_android, 'Your phone', 'Builds payments and talks to the blockchain. Holds no key.'),
-        point(Icons.password, 'Your password', 'Needed for every payment. 10 wrong tries erase the device.'),
+        point(Icons.password, 'Your password',
+            'Needed for every payment. After 10 wrong tries the device wipes itself; your 12 words bring it all back.'),
         point(Icons.list_alt, 'Recovery phrase', '12 words that restore the wallet if the device is lost.'),
       ],
     );
@@ -260,6 +268,8 @@ class _DeviceStepState extends State<_DeviceStep> {
           await dm.connectBle(device);
         case PickedSimulator():
           await dm.connectSimulator();
+        case PickedUsb(:final port):
+          await dm.connectUsb(port);
       }
     } catch (e) {
       _error = e.toString();
@@ -288,13 +298,29 @@ class _DeviceStepState extends State<_DeviceStep> {
     final info = dm.info;
     final ready = dm.isConnected && info != null && !info.provisioned;
     return _StepScaffold(
-      hero: Keeper(
-        size: 140,
-        mood: _busy ? KeeperMood.thinking : (ready ? KeeperMood.happy : KeeperMood.sleepy),
-      ),
+      hero: Column(children: [
+        Keeper(
+          size: 130,
+          mood: _busy ? KeeperMood.thinking : (ready ? KeeperMood.happy : KeeperMood.sleepy),
+          playful: true,
+        ),
+        const SizedBox(height: 8),
+        SpeechBubble(
+          _busy
+              ? 'Knock knock…'
+              : ready
+                  ? 'Found it! Tap Continue.'
+                  : (dm.isConnected ? 'This one is already taken. See below.' : 'Zzz… tap Find device to wake me.'),
+          tone: ready ? BubbleTone.good : BubbleTone.plain,
+          tailSide: AxisDirection.up,
+        ),
+      ]),
       title: 'Connect your CheeseKeeper',
-      subtitle: 'Power the ESP32 (USB or battery). Its LED blinks briefly every 2 seconds '
-          'while it waits for the phone. The connection is end-to-end encrypted.',
+      subtitle: SerialTransport.supported
+          ? 'Power the ESP32, or plug it into this computer to use the cable instead of Bluetooth. '
+              'Either way the link is end-to-end encrypted.'
+          : 'Power the ESP32 (USB or battery). Its LED blinks briefly every 2 seconds '
+              'while it waits for the phone. The connection is end-to-end encrypted.',
       actions: [
         if (ready)
           ElevatedButton(onPressed: widget.onNext, child: const Text('Continue'))
@@ -722,13 +748,16 @@ class _PairingStepState extends State<_PairingStep> {
           if (mounted) setState(() => _progress = p);
         },
         onButton: (ms) {
-          if (mounted) setState(() => _progress = 'Press the BOOT button on your CheeseKeeper…');
+          if (mounted) setState(() => _progress = 'On your CheeseKeeper, ${confirmOnDevice(dm)}…');
           prompt.show(ms);
         },
       );
       prompt.close();
       session.setWallet(record);
-      if (mounted) setState(() => _done = true);
+      if (mounted) {
+        setState(() => _done = true);
+        celebrate(context);
+      }
     } on CkDeviceException catch (e) {
       prompt.close();
       if (mounted) setState(() => _error = e.message);
@@ -740,7 +769,7 @@ class _PairingStepState extends State<_PairingStep> {
 
   @override
   Widget build(BuildContext context) {
-    if (_done) return _setupDone(context, seedOnDevice: false);
+    if (_done) return _setupDone(context, seedOnDevice: false, password: widget.password);
     if (_error != null) {
       return _StepScaffold(
         hero: const Keeper(size: 140, mood: KeeperMood.alarmed),
@@ -771,7 +800,7 @@ Widget _progressView(String text) => Center(
     );
 
 /// The last page of setup, for either way of making the wallet.
-Widget _setupDone(BuildContext context, {required bool seedOnDevice}) {
+Widget _setupDone(BuildContext context, {required bool seedOnDevice, required String password}) {
   final session = context.watch<WalletSession>();
       return _StepScaffold(
         hero: const Keeper(size: 150, mood: KeeperMood.happy),
@@ -822,9 +851,10 @@ Widget _setupDone(BuildContext context, {required bool seedOnDevice}) {
           const MessageBanner(
               'The device remembers whom you paid. A first payment to a new address is marked '
               'NEW PAYEE on its screen, and an address that only looks like one you paid before '
-              'needs a long button hold. In Settings you can also make new payees wait '
-              '(cooling-off).',
+              'needs a long button hold.',
               isError: false),
+          const SizedBox(height: 8),
+          _CoolingOffer(password: password),
           if (seedOnDevice) ...[
             const SizedBox(height: 8),
             const MessageBanner(
@@ -835,6 +865,111 @@ Widget _setupDone(BuildContext context, {required bool seedOnDevice}) {
           ],
         ],
       );
+}
+
+/// Offered once, right after setup: make first payments to new addresses
+/// wait (cooling-off). Scams rely on urgency; an hour's wait defeats most of
+/// them and costs nothing for payees already paid. Off unless the user
+/// turns it on here or in Settings (password + button, like any rule).
+class _CoolingOffer extends StatefulWidget {
+  const _CoolingOffer({required this.password});
+  final String password;
+
+  @override
+  State<_CoolingOffer> createState() => _CoolingOfferState();
+}
+
+class _CoolingOfferState extends State<_CoolingOffer> {
+  static const _minutes = 60;
+  bool _busy = false;
+  bool _dismissed = false;
+  int? _set;
+  String? _error;
+
+  Future<void> _turnOn() async {
+    final dm = context.read<DeviceManager>();
+    final record = context.read<WalletSession>().record;
+    if (record == null) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final prompt = ButtonPrompt(context,
+        action: 'turn on cooling-off',
+        check: 'CHANGE RULE?\n${coolingDeviceText(0)} → ${coolingDeviceText(_minutes)}',
+        onCancel: () => dm.client.cancel());
+    try {
+      final now = await WalletService.setCoolingOff(
+        client: dm.client,
+        record: record,
+        password: widget.password,
+        minutes: _minutes,
+        onButton: prompt.show,
+      ).whenComplete(prompt.close);
+      try {
+        await dm.refreshInfo();
+      } catch (_) {}
+      if (mounted) setState(() => _set = now);
+    } on CkDeviceException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    if (_dismissed) {
+      return const MessageBanner('You can turn on cooling-off later in Settings → Protections.',
+          isError: false);
+    }
+    if (_set != null) {
+      return MessageBanner(
+          'Cooling-off is on: a first payment to a new address waits ${coolingText(_set!)}. '
+          'Change it in Settings → Protections.',
+          isError: false);
+    }
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Icon(Icons.hourglass_bottom, color: theme.colorScheme.primary),
+            const SizedBox(width: 8),
+            const Expanded(
+                child: Text('Make new payees wait? (recommended)', style: TextStyle(fontWeight: FontWeight.w700))),
+          ]),
+          const SizedBox(height: 6),
+          Text(
+            'Scammers rush you. With cooling-off, the CheeseKeeper holds back a first payment to an '
+            'address it has never paid for ${coolingText(_minutes)}; send it again after that to '
+            'sign it. Addresses you paid before are never delayed. Turning it off later also waits '
+            'out the delay, so nobody can talk you out of it in a hurry.',
+            style: theme.textTheme.bodySmall,
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 6),
+            Text(_error!, style: TextStyle(color: theme.colorScheme.error, fontSize: 12)),
+          ],
+          const SizedBox(height: 10),
+          Row(children: [
+            Expanded(
+              child: ElevatedButton(
+                onPressed: _busy ? null : _turnOn,
+                child: Text(_busy ? 'Confirm on the device…' : 'Turn on (${coolingText(_minutes)})'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+                onPressed: _busy ? null : () => setState(() => _dismissed = true), child: const Text('Not now')),
+          ]),
+        ]),
+      ),
+    );
+  }
 }
 
 // ------------------------------------------------- wallet made on device --
@@ -956,14 +1091,17 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
           if (mounted) setState(() => _progress = p);
         },
         onButton: (ms) {
-          if (mounted) setState(() => _progress = 'Press the BOOT button on your CheeseKeeper…');
+          if (mounted) setState(() => _progress = 'On your CheeseKeeper, ${confirmOnDevice(dm)}…');
           prompt.show(ms);
         },
       );
       prompt.close();
       _done = true;
       session.setWallet(record);
-      if (mounted) setState(() => _progress = null);
+      if (mounted) {
+        setState(() => _progress = null);
+        celebrate(context);
+      }
     } on CkDeviceException catch (e) {
       prompt.close();
       if (!mounted) return;
@@ -989,7 +1127,7 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
 
   @override
   Widget build(BuildContext context) {
-    if (_done) return _setupDone(context, seedOnDevice: true);
+    if (_done) return _setupDone(context, seedOnDevice: true, password: widget.password);
     final dm = context.watch<DeviceManager>();
     if (_error != null) {
       return _StepScaffold(
@@ -1015,9 +1153,10 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
       hero: const Keeper(size: 110, mood: KeeperMood.shy),
       title: s.checked ? 'Backup checked' : 'Write down your words',
       subtitle: s.checked
-          ? 'Store the wallet: the CheeseKeeper asks you to press BOOT.'
+          ? 'Store the wallet: the CheeseKeeper asks you to ${confirmOnDevice(dm).replaceFirst('its screen', 'the screen')}.'
           : 'Your CheeseKeeper shows your recovery phrase on its screen, three words at a time. '
-              'Write each word on paper, in order (1 to 12). Press BOOT for the next three. '
+              'Write each word on paper, in order (1 to 12). '
+              '${deviceHasTouch(dm) ? 'Tap NEXT (or press BOOT)' : 'Press BOOT'} for the next three. '
               'Do not photograph them or type them anywhere.',
       actions: [
         if (s.checked)

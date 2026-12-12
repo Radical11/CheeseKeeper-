@@ -75,6 +75,31 @@ with a 2.x record counts as empty and is set up again from the recovery phrase.
 - One phone at a time. A new connection, or a disconnect, ends the session
   and cancels any pending request.
 
+### USB cable (firmware 4.3+)
+
+The same lines also travel over the board's USB serial port (115200 baud,
+8N1), for a computer without Bluetooth: the web app uses Web Serial (Chrome
+or Edge). The port also carries the device's log lines (`[ck] ...`) and,
+after a reset, the boot ROM's text, so **only lines that start with `{` are
+protocol lines**; everything else is skipped. Lines end in `\n` (a `\r`
+before it is ignored).
+
+- The link starts with the first `{` line, if no phone is connected over
+  Bluetooth (otherwise the answer is `{"link":"busy"}`). While it lasts the
+  device does not advertise. It ends after 60 s without a line, or on
+  `{"link":"close"}`; either way the session ends as on a Bluetooth
+  disconnect.
+- Two link lines never reach the protocol: `{"link":"ping"}`, answered
+  `{"link":"pong"}`, is the app's keepalive (every 20 s) and its check that
+  a CheeseKeeper is on the port; and `{"link":"close"}`.
+- Everything else is exactly as over Bluetooth: the `hello` handshake, the
+  pinned identity key, the pairing key and sealed messages. The cable is no
+  more trusted than the radio.
+- On a DevKit, the USB chip's RTS line resets the ESP32 and DTR selects
+  download mode. The app sets both on after opening the port (neither has
+  an effect then) and pings for up to 12 s, so a board that did reset on
+  open has time to boot.
+
 ## Plaintext and sealed messages
 
 Only two commands work in plaintext: `info` and `hello`. Everything else must
@@ -104,8 +129,9 @@ session is open the phone ignores plaintext lines other than `bad_session` /
 ```
 
 `display` (also in `info`) says the device has its own screen; the app then
-tells the user to check the request there. It is informational only: nothing
-in the protocol depends on it.
+tells the user to check the request there. `touch` (firmware 4.3+, sent only
+when true) says that screen is a touch screen with NO / OK buttons beside
+BOOT. Both are informational only: nothing in the protocol depends on them.
 
 Both sides compute (`‖` is concatenation, labels are ASCII, MACs are
 HMAC-SHA256):
@@ -444,6 +470,7 @@ forgets the paired phone.
 | `bad_tx`, `unsupported_tx` | the transaction was refused (see the table above) |
 | `cooling_off` | the request waits out the cooling-off delay; `retryMs`, `coolMin`, `payee` |
 | `busy`, `button_timeout`, `cancelled` | button flow |
+| `user_refused` | the user tapped NO on the device's touch screen (firmware 4.3+) |
 | `no_display`, `no_setup`, `not_shown`, `stale`, `wrong_word`, `not_checked` | wallet created on the device (above) |
 | `storage_error`, `crypto_error`, `fault` | device problem (flash, crypto, failed self-test) |
 

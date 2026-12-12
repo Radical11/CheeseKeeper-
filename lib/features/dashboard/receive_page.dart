@@ -1,14 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:web3dart/web3dart.dart' show EthereumAddress;
 
 import '../../core/chain/erc20.dart';
 import '../../core/chain/payment_request.dart';
 import '../../core/chain/units.dart';
+import '../../core/device/ck_protocol.dart';
+import '../../core/device/device_manager.dart';
 import '../../core/services/chain_service.dart';
 import '../../core/services/token_service.dart';
 import '../../core/state/wallet_session.dart';
+import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/fun.dart';
 
 /// Shows the address as a QR code. With an amount it becomes an EIP-681
 /// payment request that wallets (including this one) fill in automatically.
@@ -23,6 +28,93 @@ class _ReceivePageState extends State<ReceivePage> {
   final _amount = TextEditingController();
   List<TokenInfo> _tokens = [];
   String _asset = 'native';
+
+  // Checking the address on the device's own screen.
+  bool _checking = false;
+  String? _deviceAddress; // what the device computed from its stored key
+  String? _checkError;
+
+  /// Malware on this phone could show someone else's address here. The
+  /// CheeseKeeper computes the address from the key it holds and shows it
+  /// on its own screen: the user compares the two.
+  Future<void> _checkOnDevice(String shown) async {
+    final session = context.read<WalletSession>();
+    final dm = context.read<DeviceManager>();
+    final record = session.record;
+    if (record == null) return;
+    setState(() {
+      _checking = true;
+      _deviceAddress = null;
+      _checkError = null;
+    });
+    try {
+      await dm.connectSaved(record.deviceId, record.deviceIdentity, record.pairingKey);
+      final a = await dm.client.showAddress();
+      if (mounted) {
+        setState(() => _deviceAddress = a);
+        // A match is worth a little party; a mismatch gets the red warning.
+        if (a.toLowerCase() == (session.address ?? '').toLowerCase()) celebrate(context);
+      }
+    } on CkDeviceException catch (e) {
+      if (mounted) {
+        setState(() => _checkError = e.code == 'old_firmware'
+            ? 'Your CheeseKeeper needs firmware 4.3 or newer to show the address.'
+            : e.message);
+      }
+    } catch (e) {
+      if (mounted) setState(() => _checkError = e.toString());
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  Widget _deviceCheck(BuildContext context, String shown) {
+    final theme = Theme.of(context);
+    final device = _deviceAddress;
+    if (device == null) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        OutlinedButton.icon(
+          onPressed: _checking || shown.isEmpty ? null : () => _checkOnDevice(shown),
+          icon: _checking
+              ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.screen_search_desktop_outlined, size: 18),
+          label: Text(_checking ? 'Asking your CheeseKeeper…' : 'Check on your CheeseKeeper'),
+        ),
+        if (_checkError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(_checkError!, style: TextStyle(color: theme.colorScheme.error, fontSize: 12)),
+          ),
+      ]);
+    }
+    final same = device.toLowerCase() == shown.toLowerCase();
+    final color = same ? CkColors.chive : theme.colorScheme.error;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        border: Border.all(color: color.withValues(alpha: 0.6)),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(same ? 'Your CheeseKeeper shows this address' : 'DIFFERENT ADDRESS: DO NOT USE IT',
+            style: TextStyle(color: color, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 4),
+        Text(
+          same
+              ? 'Its screen now shows the address for a minute. Compare every group below with '
+                  'the device itself (${deviceHasTouch(context.read<DeviceManager>()) ? 'tap DONE or press BOOT' : 'press BOOT'} '
+                  'when done). Only the device screen can be trusted.'
+              : 'The device computed a different address from the key it holds. This app may have '
+                  'been tampered with: do not give the address above to anyone. The device says:',
+          style: theme.textTheme.bodySmall,
+        ),
+        const SizedBox(height: 6),
+        SelectableText(screenAddress(EthereumAddress.fromHex(device).hexEip55),
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 13, height: 1.4)),
+      ]),
+    );
+  }
 
   @override
   void initState() {
@@ -115,6 +207,8 @@ class _ReceivePageState extends State<ReceivePage> {
                   ),
                 ],
               ]),
+              const SizedBox(height: 8),
+              _deviceCheck(context, address),
               const SizedBox(height: 24),
               Text('Request a specific amount (optional)', style: Theme.of(context).textTheme.titleSmall),
               const SizedBox(height: 8),

@@ -39,6 +39,7 @@ class SimulatedDevice implements CkTransport {
     this.holdTime = const Duration(seconds: 5),
     this.coolUnit = const Duration(minutes: 1),
     this.display = false,
+    this.touch = false,
     bool? seedGen,
     this.setupTimeout = const Duration(minutes: 10),
   })  : seedGen = seedGen ?? display,
@@ -46,7 +47,7 @@ class SimulatedDevice implements CkTransport {
         _save = save;
 
   static const String simulatorId = 'simulator';
-  static const String firmware = '4.2.0-sim';
+  static const String firmware = '4.3.0-sim';
   static const int backupPerPage = 3;
   static const int backupPages = 4;
   static const int checkWords = 2;
@@ -72,11 +73,17 @@ class SimulatedDevice implements CkTransport {
   /// How long the button must be held to sign for a lookalike address.
   final Duration holdTime;
 
+  /// `show`: how long the receive address stays on the screen.
+  static const showTime = Duration(seconds: 60);
+
   /// One cooling-off "minute" (tests shorten it).
   final Duration coolUnit;
 
   /// Reports a screen (OLED/TFT) like a real device with one fitted.
   final bool display;
+
+  /// Pretends to have a touch screen (NO / OK buttons) as well as BOOT.
+  final bool touch;
 
   /// Can create the wallet itself. The in-app simulator shows its "screen"
   /// ([screenLines]) in the app, so it offers this without [display].
@@ -166,6 +173,15 @@ class SimulatedDevice implements CkTransport {
   /// there is nothing of that kind to show.
   List<String> get screenLines {
     _expireSetup();
+    if (_pendingKind == null && showingAddress && _walletPub != null) {
+      final a = HdWallet.addressOfPublic(_walletPub!);
+      final groups = [for (var i = 0; i < a.length; i += 4) a.substring(i, i + 4 > a.length ? a.length : i + 4)];
+      return [
+        'RECEIVE ADDRESS',
+        for (var i = 0; i < groups.length; i += 4) groups.skip(i).take(4).join(' '),
+        'Same in the app?',
+      ];
+    }
     final notice = _notice, at = _noticeAt;
     if (notice != null && at != null && DateTime.now().difference(at) < noticeTime) {
       if (notice == 'wrong_word') {
@@ -197,8 +213,14 @@ class SimulatedDevice implements CkTransport {
     ];
   }
 
-  /// The pending payment goes to a lookalike address (needs a hold).
-  bool get needsHold => _pendingKind == 'sign' && _pendingPayee == 'lookalike';
+  /// The pending payment goes to a lookalike address or has a high fee
+  /// (needs a hold).
+  bool get needsHold => _pendingKind == 'sign' && (_pendingPayee == 'lookalike' || _pendingFeeHigh);
+  bool _pendingFeeHigh = false;
+
+  /// `show`: the receive address is on the screen until then.
+  DateTime? _showUntil;
+  bool get showingAddress => _showUntil != null && DateTime.now().isBefore(_showUntil!);
 
   Future<void> connect() async {
     if (!_started) {
@@ -236,6 +258,11 @@ class SimulatedDevice implements CkTransport {
 
   /// The button goes down: confirms at once, or (lookalike) starts the hold.
   void buttonDown() {
+    if (_pendingKind == null && showingAddress) {
+      _showUntil = null; // the address was checked
+      _changed();
+      return;
+    }
     if (_pendingKind == null) {
       // Creating a wallet: BOOT turns the pages; after the last one comes
       // the quiz, and from the quiz BOOT goes back to the words.
@@ -262,6 +289,25 @@ class SimulatedDevice implements CkTransport {
     }
     _replySealed = true; // pending requests always came in sealed
     _completePending();
+  }
+
+  /// The touch screen's NO button: the request waiting for the button is
+  /// refused (`user_refused`); on the receive address it only closes it.
+  void refuse() {
+    if (_pendingKind == null) {
+      if (showingAddress) {
+        _showUntil = null;
+        _changed();
+      }
+      return;
+    }
+    _hold?.cancel();
+    _hold = null;
+    final pid = _pendingId;
+    _clearPending();
+    _replySealed = true;
+    _error(pid, 'user_refused');
+    _changed();
   }
 
   /// The button comes up: a hold that has not finished is abandoned.
@@ -526,6 +572,7 @@ class SimulatedDevice implements CkTransport {
         'session': _session != null,
         'display': display,
         'seedgen': seedGen,
+        if (touch) 'touch': true,
         if (sealed && _session != null && _setup != null)
           'setup': _setup!.page < backupPages
               ? 'words'
@@ -574,6 +621,12 @@ class SimulatedDevice implements CkTransport {
     }
 
     switch (cmd) {
+      case 'show':
+        final pub = _walletPub;
+        if (!_provisioned || pub == null) return _error(id, 'not_provisioned');
+        _showUntil = DateTime.now().add(showTime);
+        _changed();
+        return _ok(id, {'address': HdWallet.addressOfPublic(pub), 'showMs': showTime.inMilliseconds});
       case 'generate':
         return _generate(id, req, hex);
       case 'confirm':
@@ -734,7 +787,8 @@ class SimulatedDevice implements CkTransport {
     _pendingTx = summary;
     _pendingPayee = payee;
     _pendingLike = like;
-    lastShownTransaction = '$summary [$payee payee]';
+    _pendingFeeHigh = isHighFee(summary.maxFee);
+    lastShownTransaction = '$summary [$payee payee]${_pendingFeeHigh ? ' [HIGH FEE]' : ''}';
     return _startPending('sign', id);
   }
 
@@ -889,6 +943,7 @@ class SimulatedDevice implements CkTransport {
         'paired': paired,
         'display': display,
         'seedgen': seedGen,
+        if (touch) 'touch': true,
         'epk': toHex(eph.publicKey),
         'idk': toHex(_identity.publicKey),
         'conf': toHex(conf),
@@ -967,6 +1022,7 @@ class SimulatedDevice implements CkTransport {
   }
 
   void _startPending(String kind, int id) {
+    _showUntil = null; // a request needs the screen
     _pendingKind = kind;
     _pendingId = id;
     _pendingSince = DateTime.now();
@@ -981,10 +1037,9 @@ class SimulatedDevice implements CkTransport {
       if (kind == 'sign' && tx != null) ...{
         'tx': tx.toJson(),
         'payee': _pendingPayee,
-        if (_pendingPayee == 'lookalike') ...{
-          'like': '0x${toHex(_pendingLike!)}',
-          'holdMs': holdTime.inMilliseconds,
-        },
+        if (_pendingPayee == 'lookalike') 'like': '0x${toHex(_pendingLike!)}',
+        if (_pendingFeeHigh) 'feeHigh': true,
+        if (needsHold) 'holdMs': holdTime.inMilliseconds,
       },
       if (kind == 'policy') 'coolMin': _pendingMinutes,
     });
@@ -1092,6 +1147,7 @@ class SimulatedDevice implements CkTransport {
     _pendingTx = null;
     _pendingPayee = 'none';
     _pendingLike = null;
+    _pendingFeeHigh = false;
     _pendingMinutes = 0;
     _pendingShare = 0;
     _pendingFromSetup = false;

@@ -12,6 +12,7 @@ import '../../core/state/wallet_session.dart';
 import '../../core/utils/validators.dart';
 import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/fun.dart';
 import '../../widgets/keeper.dart';
 import '../../widgets/signing_log_alert.dart';
 import '../metamask/metamask_page.dart';
@@ -32,6 +33,7 @@ class _DashboardPageState extends State<DashboardPage> {
   List<WalletTransaction> _recent = [];
   bool _loading = true;
   bool _funding = false;
+  int _tip = -1; // which tip the Keeper is on after a poke (-1: a greeting)
 
   @override
   void initState() {
@@ -73,6 +75,7 @@ class _DashboardPageState extends State<DashboardPage> {
     setState(() => _funding = true);
     try {
       await ChainService.requestTestEth(address);
+      if (mounted) celebrate(context);
       messenger.showSnackBar(const SnackBar(content: Text('10 test ETH received')));
       await _load();
     } catch (e) {
@@ -129,6 +132,16 @@ class _DashboardPageState extends State<DashboardPage> {
     }
   }
 
+  /// What the Keeper says above the balance.
+  String _line(BigInt? eth) {
+    final net = ChainService.network;
+    if (_error != null) return "I can't reach the network. Pull down to try again.";
+    if (_loading && _assets.isEmpty) return 'Counting your cheese…';
+    if (_tip >= 0) return keeperTips[_tip % keeperTips.length];
+    if (eth == BigInt.zero && (net.isLocal || net.faucet != null)) return 'Empty cellar! Free test ETH is below.';
+    return '${greeting()} All locked up tight.';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -136,6 +149,7 @@ class _DashboardPageState extends State<DashboardPage> {
     final address = session.address ?? '';
     final net = ChainService.network;
     final eth = _assets.isEmpty ? null : _assets.first.balance;
+    final mood = _loading ? KeeperMood.thinking : (_error != null ? KeeperMood.sleepy : KeeperMood.idle);
     return Scaffold(
       appBar: AppBar(
         title: const Wordmark(),
@@ -145,19 +159,33 @@ class _DashboardPageState extends State<DashboardPage> {
         onRefresh: _load,
         child: ListView(padding: const EdgeInsets.all(16), children: [
           const SigningLogAlert(),
-          // The Keeper peeks over the top of the balance card.
-          Stack(clipBehavior: Clip.none, children: [
-            Positioned(
-              right: 14,
-              top: 0,
-              child: Keeper(
-                size: 116,
-                mood: _loading ? KeeperMood.thinking : (_error != null ? KeeperMood.sleepy : KeeperMood.idle),
-                playful: true,
+          // The Keeper peeks over the top of the balance card (the card is
+          // painted after it, over its bottom) and says hello; poke it for tips.
+          Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 18, top: 4),
+                child: Align(
+                  alignment: Alignment.bottomRight,
+                  child: SpeechBubble(_line(eth), tailSide: AxisDirection.right),
+                ),
               ),
             ),
+            Padding(
+              padding: const EdgeInsets.only(right: 14),
+              child: SizedBox(
+                width: 116,
+                height: 74,
+                child: OverflowBox(
+                  alignment: Alignment.topCenter,
+                  maxHeight: 116 / KeeperPainter.aspect,
+                  child: Keeper(size: 116, mood: mood, playful: true, onPoke: () => setState(() => _tip++)),
+                ),
+              ),
+            ),
+          ]),
+          Column(children: [
             Container(
-              margin: const EdgeInsets.only(top: 74),
               padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
               decoration: BoxDecoration(
                 color: CkColors.rind,
@@ -209,26 +237,32 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 16),
           Row(children: [
             Expanded(
-              child: ElevatedButton.icon(
-                onPressed: () => MainNavShell.goTo(context, MainNavShell.send),
-                icon: const Icon(Icons.north_east),
-                label: const Text('Send'),
+              child: Squishy(
+                child: ElevatedButton.icon(
+                  onPressed: () => MainNavShell.goTo(context, MainNavShell.send),
+                  icon: const Icon(Icons.north_east),
+                  label: const Text('Send'),
+                ),
               ),
             ),
             const SizedBox(width: 12),
             Expanded(
-              child: OutlinedButton.icon(
-                onPressed: () => MainNavShell.goTo(context, MainNavShell.receive),
-                icon: const Icon(Icons.south_west),
-                label: const Text('Receive'),
+              child: Squishy(
+                child: OutlinedButton.icon(
+                  onPressed: () => MainNavShell.goTo(context, MainNavShell.receive),
+                  icon: const Icon(Icons.south_west),
+                  label: const Text('Receive'),
+                ),
               ),
             ),
           ]),
           const SizedBox(height: 10),
-          OutlinedButton.icon(
-            onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MetaMaskPage())),
-            icon: const Icon(Icons.qr_code_scanner),
-            label: const Text('Use with MetaMask'),
+          Squishy(
+            child: OutlinedButton.icon(
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MetaMaskPage())),
+              icon: const Icon(Icons.qr_code_scanner),
+              label: const Text('Use with MetaMask'),
+            ),
           ),
           if (net.isLocal) ...[
             const SizedBox(height: 8),

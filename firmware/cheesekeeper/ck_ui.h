@@ -23,13 +23,22 @@ constexpr int SCREEN_PAGES = 8;   // the controller's 8-pixel-high memory rows
 constexpr int SCREEN_COLS = 21;   // 6-pixel character cells per line
 constexpr int CANVAS_LINES = 16;
 
+// How the colour screen paints a row of the frame (the OLED ignores it):
+// ordinary text, the lit title bar, big text, or the button hint below the
+// dotted line. Set by the drawing helpers, so every screen gets it for free.
+enum class RowStyle : uint8_t { Body, Bar, Accent, Foot };
+
 // A frame in the controller's own memory layout: bit n of px[page][x] is the
 // pixel at (x, 8 * page + n). Also keeps the text it shows, line by line,
 // for logs and tests.
 struct Canvas {
   uint8_t px[SCREEN_PAGES][SCREEN_W];
+  uint8_t style[SCREEN_H];  // RowStyle of each row
   char text[CANVAS_LINES][64];
   int lines;
+
+  void setStyle(int y0, int y1, RowStyle s);  // rows [y0, y1)
+  RowStyle rowStyle(int y) const { return static_cast<RowStyle>(style[y]); }
 
   void clear();
   void setPixel(int x, int y, bool on);
@@ -56,6 +65,7 @@ struct UiExtras {
   // Bluetooth visibility while no phone is connected: -1 not reported (always
   // visible), 0 hidden until BOOT is pressed, > 0 visible for that long.
   int32_t visibleMsLeft = -1;
+  bool touch = false;  // a calibrated touch screen: "tap" works like BOOT
 };
 
 // How long the outcome of a request ("SIGNED", "REFUSED", ...) stays up.

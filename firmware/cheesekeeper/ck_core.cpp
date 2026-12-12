@@ -228,6 +228,16 @@ unsigned lookalikeScore(const uint8_t addr[20], const uint8_t known[20]) {
   return like ? lead + trail : 0;
 }
 
+bool isHighFee(const uint8_t maxFee[32]) {
+  // 10^16 = 0x2386f26fc10000: compare the 256-bit big-endian value.
+  for (int i = 0; i < 24; i++) {
+    if (maxFee[i] != 0) return true;
+  }
+  uint64_t v = 0;
+  for (int i = 24; i < 32; i++) v = (v << 8) | maxFee[i];
+  return v > 10000000000000000ull;
+}
+
 uint32_t lockoutDelayMs(uint32_t failures) {
   static const uint32_t table[] = {0, 0, 0, 5000, 15000, 30000, 60000, 300000, 900000, 3600000};
   const size_t n = sizeof(table) / sizeof(table[0]);
@@ -381,8 +391,9 @@ Status Device::status() const {
     if (pending_ == Pending::Sign) {
       st.tx = &pendingTx_;
       st.payee = pendingPayee_;
-      if (pendingPayee_ == Payee::Lookalike) {
-        st.like = pendingLike_;
+      st.highFee = pendingHighFee_;
+      if (pendingPayee_ == Payee::Lookalike) st.like = pendingLike_;
+      if (holdNeeded()) {
         st.holdMs = cfg_.holdMs;
         if (buttonDown_) {
           uint32_t held = now - buttonDownAt_;
@@ -428,6 +439,11 @@ Status Device::status() const {
   st.logCount = logCount_;
   st.logHead = provisioned_ ? logHead_ : nullptr;
   st.phoneShare = share_ != 0;
+  if (st.prompt == Prompt::None && showing_ && !timeReached(now, showUntil_)) {
+    st.prompt = Prompt::Address;
+    st.address = showAddr_;
+    st.promptMsLeft = showUntil_ - now;
+  }
   return st;
 }
 
@@ -467,7 +483,8 @@ void Device::tick() {
   if (haveChallenge_ && timeReached(now, challengeAt_ + cfg_.challengeTtlMs)) {
     clearChallenge();
   }
-  // A lookalike payment held down long enough: sign it.
+  if (showing_ && timeReached(now, showUntil_)) showing_ = false;
+  // A lookalike or high-fee payment held down long enough: sign it.
   if (pending_ == Pending::Sign && buttonDown_ && timeReached(now, buttonDownAt_ + cfg_.holdMs)) {
     buttonDown_ = false;
     replySealed_ = true;  // pending requests always came in sealed
@@ -499,6 +516,10 @@ void Device::tick() {
 }
 
 void Device::onButtonPress() {
+  if (pending_ == Pending::None && showing_) {  // the address was checked
+    showing_ = false;
+    return;
+  }
   if (pending_ == Pending::None) {
     // Creating a wallet: BOOT turns the pages of the phrase; after the last
     // one comes the quiz, and from the quiz BOOT goes back to the words.
@@ -514,10 +535,10 @@ void Device::onButtonPress() {
     }
     return;
   }
-  // A payment to an address that imitates a known payee is signed only if
-  // the user holds the button down (tick() completes it): a reflex press
-  // does nothing.
-  if (pending_ == Pending::Sign && pendingPayee_ == Payee::Lookalike) {
+  // A payment to an address that imitates a known payee, or with a fee far
+  // above normal, is signed only if the user holds the button down (tick()
+  // completes it): a reflex press does nothing.
+  if (holdNeeded()) {
     if (!buttonDown_) {
       buttonDown_ = true;
       buttonDownAt_ = p_.nowMs();
@@ -530,8 +551,21 @@ void Device::onButtonPress() {
 
 void Device::onButtonRelease() { buttonDown_ = false; }
 
+void Device::refuse() {
+  if (pending_ == Pending::None) {
+    showing_ = false;  // "done" for the receive address; nothing else to refuse
+    return;
+  }
+  const int32_t id = pendingId_;
+  clearPending();
+  note("user_refused");
+  replySealed_ = true;  // pending requests always came in sealed
+  sendError(id, "user_refused");
+}
+
 bool Device::factoryReset() {
   endSetup();
+  showing_ = false;
   clearPending();
   clearChallenge();
   bool ok = p_.storeErase();
@@ -577,6 +611,7 @@ void Device::clearPending() {
   pendingMinutes_ = 0;
   pendingShare_ = 0;
   pendingFromSetup_ = false;
+  pendingHighFee_ = false;
   buttonDown_ = false;
   forgetPayees();
 }
@@ -684,6 +719,7 @@ void Device::dispatch(const char* line, size_t len, bool sealed) {
                       doc["pick"].is<int32_t>() ? doc["pick"].as<int32_t>() : -1);
   }
   if (strcmp(cmd, "finish") == 0) return cmdFinish(id);
+  if (strcmp(cmd, "show") == 0) return cmdShow(id);
   if (strcmp(cmd, "provision") == 0) {
     return cmdProvision(id, doc["auth"] | "", doc["unwrap"] | "", doc["key"] | "",
                         doc["pub"] | "", doc["phone"] | "", doc["share"] | "");
@@ -759,6 +795,7 @@ void Device::cmdHello(int32_t id, const char* epkHex) {
   doc["paired"] = paired;
   doc["display"] = display_;
   doc["seedgen"] = display_;  // can create the wallet itself (needs a screen)
+  if (touch_) doc["touch"] = true;
   doc["epk"] = epk;
   doc["idk"] = idk;
   doc["conf"] = confHex;
@@ -792,6 +829,7 @@ void Device::cmdInfo(int32_t id) {
   doc["session"] = session_;
   doc["display"] = display_;
   doc["seedgen"] = display_;
+  if (touch_) doc["touch"] = true;
   if (session_ && replySealed_ && setup_.active) {
     doc["setup"] = setup_.page < BACKUP_PAGES ? "words"
                    : setup_.answered < CHECK_WORDS ? "check"
@@ -1021,6 +1059,28 @@ void Device::cmdFinish(int32_t id) {
   startPending(Pending::Provision, id);
 }
 
+// Shows the wallet's own address on the screen, so the user can check the
+// one the app displays for receiving (malware on the phone could swap it).
+// The address is computed here from the stored public key.
+void Device::cmdShow(int32_t id) {
+  if (!provisioned_) return sendError(id, "not_provisioned");
+  uint8_t h[32];
+  keccak256(walletPub_ + 1, PUB_LEN - 1, h);
+  memcpy(showAddr_, h + 12, 20);
+  showing_ = true;
+  showUntil_ = p_.nowMs() + SHOW_MS;
+  char addr[43];
+  checksumAddress(showAddr_, addr);
+  JsonDocument doc;
+  if (id >= 0) doc["id"] = id;
+  doc["ok"] = true;
+  doc["address"] = addr;
+  doc["showMs"] = SHOW_MS;
+  char out[128];
+  serializeJson(doc, out, sizeof(out));
+  emit(out);
+}
+
 void Device::cmdChallenge(int32_t id) {
   if (!provisioned_) return sendError(id, "not_provisioned");
   p_.randomBytes(challenge_, NONCE_LEN);
@@ -1170,11 +1230,17 @@ void Device::cmdSign(int32_t id, const char* proofHex, const char* unwrapHex,
   memcpy(pendingHash_, hash, sizeof(hash));
   pendingTx_ = summary;
   pendingPayee_ = payee;
+  pendingHighFee_ = isHighFee(summary.maxFee);
   memcpy(pendingLike_, like, sizeof(like));
   secureZero(unwrap, sizeof(unwrap));
   static char text[512];
   describeTransaction(summary, text, sizeof(text));
   size_t n = strlen(text);
+  if (pendingHighFee_) {
+    snprintf(text + n, sizeof(text) - n, " [HIGH FEE: hold BOOT %u s to sign anyway]",
+             static_cast<unsigned>(cfg_.holdMs / 1000));
+    n = strlen(text);
+  }
   if (payee == Payee::New) {
     snprintf(text + n, sizeof(text) - n, " [NEW PAYEE: never paid from this device]");
   } else if (payee == Payee::Lookalike) {
@@ -1237,6 +1303,7 @@ void Device::cmdPolicy(int32_t id, const char* proofHex, int32_t minutes) {
 }
 
 void Device::startPending(Pending kind, int32_t id) {
+  showing_ = false;  // a request needs the screen
   pending_ = kind;
   pendingId_ = id;
   pendingSince_ = p_.nowMs();
@@ -1661,8 +1728,9 @@ void Device::sendPendingButton(int32_t id) {
       char like[43];
       hexAddress(pendingLike_, like);
       doc["like"] = like;
-      doc["holdMs"] = cfg_.holdMs;
     }
+    if (pendingHighFee_) doc["feeHigh"] = true;
+    if (holdNeeded()) doc["holdMs"] = cfg_.holdMs;
   }
   if (pending_ == Pending::Policy) doc["coolMin"] = pendingMinutes_;
   static char out[MAX_OUT];

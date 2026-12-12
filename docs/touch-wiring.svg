@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 880" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <rect width="1000" height="880" rx="18" fill="#FFF8E7"/>
+
+  <text x="40" y="52" font-size="28" font-weight="700" fill="#3B2A1A">Touch wiring: 5 new wires</text>
+  <text x="40" y="80" font-size="15" fill="#6B5B4B">Unplug the USB cable first. The 8 display wires you already have stay exactly as they are.</text>
+
+  <!-- TFT module -->
+  <rect x="40" y="110" width="290" height="520" rx="16" fill="#C0392B" stroke="#8E2A20" stroke-width="2"/>
+  <rect x="60" y="140" width="130" height="460" rx="6" fill="#101418"/>
+  <text transform="translate(132 370) rotate(-90)" text-anchor="middle" font-size="15" fill="#9AA5B1">2.8" TFT screen (ILI9341 + XPT2046 touch)</text>
+  <rect x="300" y="150" width="30" height="430" rx="4" fill="#1A1A1A"/>
+  <g font-size="14" fill="#FFFFFF" text-anchor="end">
+    <text x="290" y="175">VCC</text>
+    <text x="290" y="205">GND</text>
+    <text x="290" y="235">CS</text>
+    <text x="290" y="265">RESET</text>
+    <text x="290" y="295">DC</text>
+    <text x="290" y="325">SDI (MOSI)</text>
+    <text x="290" y="355">SCK</text>
+    <text x="290" y="385">LED</text>
+    <text x="290" y="415">SDO (MISO)</text>
+    <g font-weight="700" font-size="15">
+      <text x="290" y="445">T_CLK</text>
+      <text x="290" y="475">T_CS</text>
+      <text x="290" y="505">T_DIN</text>
+      <text x="290" y="535">T_DO</text>
+      <text x="290" y="565">T_IRQ</text>
+    </g>
+  </g>
+  <g fill="#E8C35A" stroke="#9C7A1E" stroke-width="1.5">
+    <circle cx="315" cy="170" r="7"/><circle cx="315" cy="200" r="7"/><circle cx="315" cy="230" r="7"/>
+    <circle cx="315" cy="260" r="7"/><circle cx="315" cy="290" r="7"/><circle cx="315" cy="320" r="7"/>
+    <circle cx="315" cy="350" r="7"/><circle cx="315" cy="380" r="7"/><circle cx="315" cy="410" r="7"/>
+    <circle cx="315" cy="440" r="7"/><circle cx="315" cy="470" r="7"/><circle cx="315" cy="500" r="7"/>
+    <circle cx="315" cy="530" r="7"/><circle cx="315" cy="560" r="7"/>
+  </g>
+  <text x="185" y="655" text-anchor="middle" font-size="13" fill="#6B5B4B">pin names as printed next to the header</text>
+
+  <!-- the display wires you already have: short grey stubs -->
+  <g stroke="#A3A8AF" stroke-width="5" stroke-linecap="round">
+    <line x1="322" y1="170" x2="372" y2="170"/><line x1="322" y1="200" x2="372" y2="200"/>
+    <line x1="322" y1="230" x2="372" y2="230"/><line x1="322" y1="260" x2="372" y2="260"/>
+    <line x1="322" y1="290" x2="372" y2="290"/><line x1="322" y1="320" x2="372" y2="320"/>
+    <line x1="322" y1="350" x2="372" y2="350"/><line x1="322" y1="380" x2="372" y2="380"/>
+  </g>
+  <g font-size="14" fill="#7A7F87">
+    <text x="382" y="175">VIN (5 V)</text>
+    <text x="382" y="205">GND</text>
+    <text x="382" y="235">D5</text>
+    <text x="382" y="265">TX2</text>
+    <text x="382" y="295">RX2</text>
+    <text x="382" y="325">D23</text>
+    <text x="382" y="355">D18</text>
+    <text x="382" y="385">D4</text>
+    <text x="382" y="415">not connected</text>
+  </g>
+  <path d="M470 160 h8 v230 h-8" fill="none" stroke="#A3A8AF" stroke-width="2"/>
+  <text x="490" y="262" font-size="14" fill="#7A7F87">already wired:</text>
+  <text x="490" y="282" font-size="14" fill="#7A7F87">leave these</text>
+
+  <!-- ESP32 DevKit V1 (30 pins), seen from the top, USB at the bottom -->
+  <rect x="640" y="100" width="220" height="550" rx="12" fill="#1F2933" stroke="#0B1015" stroke-width="2"/>
+  <path d="M712 112 h12 v14 h12 v-14 h12 v14 h12 v-14 h12 v14 h12" fill="none" stroke="#C9A227" stroke-width="2.5"/>
+  <rect x="705" y="135" width="90" height="140" rx="4" fill="#C9CED6" stroke="#8A929C"/>
+  <text x="750" y="200" text-anchor="middle" font-size="17" font-weight="700" fill="#39424E">ESP32</text>
+  <text x="750" y="220" text-anchor="middle" font-size="11" fill="#5B6573">WROOM-32</text>
+  <text x="750" y="330" text-anchor="middle" font-size="13" fill="#9AA5B1">DevKit V1</text>
+  <text x="750" y="348" text-anchor="middle" font-size="13" fill="#9AA5B1">30 pins</text>
+  <rect x="664" y="606" width="28" height="20" rx="3" fill="#3A4654"/>
+  <text x="678" y="642" text-anchor="middle" font-size="11" fill="#9AA5B1">EN</text>
+  <rect x="808" y="606" width="28" height="20" rx="3" fill="#3A4654"/>
+  <text x="822" y="642" text-anchor="middle" font-size="11" fill="#9AA5B1">BOOT</text>
+  <rect x="722" y="640" width="56" height="26" rx="3" fill="#B8BEC6" stroke="#80868E"/>
+  <text x="750" y="688" text-anchor="middle" font-size="13" fill="#6B5B4B">USB</text>
+
+  <g fill="#E8C35A" stroke="#9C7A1E" stroke-width="1.5">
+    <circle cx="658" cy="170" r="7"/><circle cx="658" cy="200" r="7"/><circle cx="658" cy="230" r="7"/>
+    <circle cx="658" cy="260" r="7"/><circle cx="658" cy="290" r="7"/><circle cx="658" cy="320" r="7"/>
+    <circle cx="658" cy="350" r="7"/><circle cx="658" cy="380" r="7"/><circle cx="658" cy="410" r="7"/>
+    <circle cx="658" cy="440" r="7"/><circle cx="658" cy="470" r="7"/><circle cx="658" cy="500" r="7"/>
+    <circle cx="658" cy="530" r="7"/><circle cx="658" cy="560" r="7"/><circle cx="658" cy="590" r="7"/>
+    <circle cx="842" cy="170" r="7"/><circle cx="842" cy="200" r="7"/><circle cx="842" cy="230" r="7"/>
+    <circle cx="842" cy="260" r="7"/><circle cx="842" cy="290" r="7"/><circle cx="842" cy="320" r="7"/>
+    <circle cx="842" cy="350" r="7"/><circle cx="842" cy="380" r="7"/><circle cx="842" cy="410" r="7"/>
+    <circle cx="842" cy="440" r="7"/><circle cx="842" cy="470" r="7"/><circle cx="842" cy="500" r="7"/>
+    <circle cx="842" cy="530" r="7"/><circle cx="842" cy="560" r="7"/><circle cx="842" cy="590" r="7"/>
+  </g>
+  <g font-size="13" fill="#E5E7EB">
+    <g text-anchor="start">
+      <text x="674" y="175">EN</text><text x="674" y="205">VP</text><text x="674" y="235">VN</text>
+      <text x="674" y="265">D34</text><text x="674" y="295">D35</text>
+      <text x="674" y="325" font-weight="700" fill="#FFFFFF">D32</text>
+      <text x="674" y="355" font-weight="700" fill="#FFFFFF">D33</text>
+      <text x="674" y="385" font-weight="700" fill="#FFFFFF">D25</text>
+      <text x="674" y="415" font-weight="700" fill="#FFFFFF">D26</text>
+      <text x="674" y="445" font-weight="700" fill="#FFFFFF">D27</text>
+      <text x="674" y="475">D14</text><text x="674" y="505">D12</text><text x="674" y="535">D13</text>
+      <text x="674" y="565">GND</text><text x="674" y="595">VIN</text>
+    </g>
+    <g text-anchor="end">
+      <text x="826" y="175">D23</text><text x="826" y="205">D22</text><text x="826" y="235">TX0</text>
+      <text x="826" y="265">RX0</text><text x="826" y="295">D21</text><text x="826" y="325">D19</text>
+      <text x="826" y="355">D18</text><text x="826" y="385">D5</text><text x="826" y="415">TX2</text>
+      <text x="826" y="445">RX2</text><text x="826" y="475">D4</text><text x="826" y="505">D2</text>
+      <text x="826" y="535">D15</text><text x="826" y="565">GND</text><text x="826" y="595">3V3</text>
+    </g>
+  </g>
+  <!-- pins the display already uses -->
+  <g fill="none" stroke="#A3A8AF" stroke-width="3">
+    <circle cx="658" cy="560" r="11"/><circle cx="658" cy="590" r="11"/>
+    <circle cx="842" cy="170" r="11"/><circle cx="842" cy="350" r="11"/><circle cx="842" cy="380" r="11"/>
+    <circle cx="842" cy="410" r="11"/><circle cx="842" cy="440" r="11"/><circle cx="842" cy="470" r="11"/>
+  </g>
+  <text x="872" y="300" font-size="12" fill="#7A7F87">grey rings:</text>
+  <text x="872" y="316" font-size="12" fill="#7A7F87">already used</text>
+  <text x="872" y="332" font-size="12" fill="#7A7F87">by the display</text>
+
+  <!-- the five new touch wires: in the same order on both boards -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke="#FFFFFF" stroke-width="12">
+      <path d="M322 440 H450 L570 320 H651"/><path d="M322 470 H450 L570 350 H651"/>
+      <path d="M322 500 H450 L570 380 H651"/><path d="M322 530 H450 L570 410 H651"/>
+      <path d="M322 560 H450 L570 440 H651"/>
+    </g>
+    <path d="M322 440 H450 L570 320 H651" stroke="#F4B400" stroke-width="7"/>
+    <path d="M322 470 H450 L570 350 H651" stroke="#FF7F11" stroke-width="7"/>
+    <path d="M322 500 H450 L570 380 H651" stroke="#2EBD59" stroke-width="7"/>
+    <path d="M322 530 H450 L570 410 H651" stroke="#2D7FF9" stroke-width="7"/>
+    <path d="M322 560 H450 L570 440 H651" stroke="#A259FF" stroke-width="7"/>
+  </g>
+  <g font-size="13" font-weight="700" fill="#FFFFFF" text-anchor="middle">
+    <rect x="352" y="429" width="74" height="22" rx="11" fill="#F4B400"/><text x="389" y="445">to D32</text>
+    <rect x="352" y="459" width="74" height="22" rx="11" fill="#FF7F11"/><text x="389" y="475">to D33</text>
+    <rect x="352" y="489" width="74" height="22" rx="11" fill="#2EBD59"/><text x="389" y="505">to D25</text>
+    <rect x="352" y="519" width="74" height="22" rx="11" fill="#2D7FF9"/><text x="389" y="535">to D26</text>
+    <rect x="352" y="549" width="74" height="22" rx="11" fill="#A259FF"/><text x="389" y="565">to D27</text>
+  </g>
+  <g fill="none" stroke-width="3">
+    <circle cx="658" cy="320" r="11" stroke="#F4B400"/><circle cx="658" cy="350" r="11" stroke="#FF7F11"/>
+    <circle cx="658" cy="380" r="11" stroke="#2EBD59"/><circle cx="658" cy="410" r="11" stroke="#2D7FF9"/>
+    <circle cx="658" cy="440" r="11" stroke="#A259FF"/>
+  </g>
+  <text x="372" y="612" font-size="14" fill="#3B2A1A">Five pins in a row on both boards:</text>
+  <text x="372" y="632" font-size="14" fill="#3B2A1A">one 5-wire ribbon, no crossings.</text>
+
+  <!-- what happens next -->
+  <rect x="40" y="712" width="450" height="140" rx="14" fill="#FFFFFF" stroke="#E8D9B5" stroke-width="2"/>
+  <text x="62" y="744" font-size="17" font-weight="700" fill="#3B2A1A">Then, on the first start</text>
+  <g font-size="14" fill="#4A3B2C">
+    <text x="62" y="772">The screen says TOUCH SETUP. Tap the middle of</text>
+    <text x="62" y="792">each cross: three, then one more to check.</text>
+    <text x="62" y="812">Want to redo it? Keep a finger on the screen</text>
+    <text x="62" y="832">while you plug the USB cable in.</text>
+  </g>
+  <rect x="510" y="712" width="450" height="140" rx="14" fill="#FFFFFF" stroke="#E8D9B5" stroke-width="2"/>
+  <text x="532" y="744" font-size="17" font-weight="700" fill="#3B2A1A">Using it</text>
+  <g font-size="14" fill="#4A3B2C">
+    <text x="532" y="772">Big NO and OK buttons beside the Keeper. A tap on</text>
+    <text x="532" y="792">OK = a BOOT press; for the 5 s holds, keep a finger</text>
+    <text x="532" y="812">on HOLD. Poke the Keeper on the home screen.</text>
+    <text x="532" y="832">Factory reset stays on the BOOT button only.</text>
+  </g>
+</svg>

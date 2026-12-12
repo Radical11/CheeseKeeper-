@@ -1,5 +1,5 @@
-// Owns the connection to the CheeseKeeper (real over BLE, or the debug-only
-// simulator) and exposes it to the UI.
+// Owns the connection to the CheeseKeeper (real over Bluetooth or a USB
+// cable, or the debug-only simulator) and exposes it to the UI.
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../crypto/ck_crypto.dart' show P256KeyPair;
 import 'ble_transport.dart';
 import 'ck_protocol.dart';
+import 'serial_transport.dart';
 import 'simulated_device.dart';
 
 enum DeviceLinkState { disconnected, connecting, connected }
@@ -38,6 +39,7 @@ class DeviceManager extends ChangeNotifier {
   String? get deviceId => _transport?.id;
   String? get deviceName => _transport?.name;
   bool get isSimulator => _transport is SimulatedDevice;
+  bool get isUsb => _transport is SerialTransport;
   SimulatedDevice? get simulator => _transport is SimulatedDevice ? _transport as SimulatedDevice : null;
 
   CkClient get client {
@@ -52,14 +54,21 @@ class DeviceManager extends ChangeNotifier {
 
   Future<DeviceInfo> connectSimulator() => _connect(_openSimulator);
 
+  /// Connects over a USB cable, to a port the user picked
+  /// ([SerialTransport.choose]). With [pin], only the device with that
+  /// identity key is accepted, as for Bluetooth.
+  Future<DeviceInfo> connectUsb(UsbPort port, {Uint8List? pin, P256KeyPair? pairing}) =>
+      _connect(() => SerialTransport.open(port), pin: pin, pairing: pairing);
+
   /// Makes sure we have an encrypted session with the device a wallet was
   /// paired with, reconnecting if needed. [identity] is the key pinned at
   /// pairing: any other device is refused (`wrong_device`). [pairing] is
   /// this phone's pairing key, without which the device opens no session.
   Future<DeviceInfo> connectSaved(String deviceId, Uint8List identity, P256KeyPair pairing) async {
     final c = _client;
-    if (isConnected && _transport!.id == deviceId && c != null && c.hasSession &&
-        _hello != null && listEquals(_hello!.identity, identity)) {
+    // The pinned identity key, not the link, says which device this is: one
+    // paired over Bluetooth may be on the cable now, and the other way round.
+    if (isConnected && c != null && c.hasSession && _hello != null && listEquals(_hello!.identity, identity)) {
       try {
         return await refreshInfo();
       } on CkDeviceException {
@@ -72,10 +81,27 @@ class DeviceManager extends ChangeNotifier {
       }
       return _connect(_openSimulator, pin: identity, pairing: pairing);
     }
+    // A cable the user allowed before comes first: no radio, no browser
+    // window. Anything that is not our device is skipped.
+    for (final port in await SerialTransport.granted()) {
+      try {
+        return await _connect(() => SerialTransport.open(port, answerTimeout: const Duration(seconds: 6)),
+            pin: identity, pairing: pairing);
+      } on UsbLinkException {
+        // not plugged in, busy, or not a CheeseKeeper
+      } on CkDeviceException catch (e) {
+        if (e.code != 'wrong_device') rethrow;
+      }
+    }
+    if (deviceId == usbDeviceId && !BleTransport.isPlatformSupported) {
+      throw UsbLinkException('Your CheeseKeeper was not found on a USB port. Plug it in and tap '
+          '"Use a USB cable" to pick its port.');
+    }
     final devices = await BleTransport.candidates(deviceId);
     if (devices.isEmpty) {
       throw BleUnavailableException('Your CheeseKeeper was not found. Press BOOT on it (it shows '
-          'itself for a minute after a press), keep it nearby, and try again.');
+          'itself for a minute after a press), keep it nearby, and try again'
+          '${SerialTransport.supported ? ', or plug it in and tap "Use a USB cable"' : ''}.');
     }
     // Its address changes every time it advertises: the pinned identity key
     // is what proves which one is ours (`wrong_device` for any other).

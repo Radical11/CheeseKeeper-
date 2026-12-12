@@ -12,6 +12,7 @@ import '../core/chain/networks.dart';
 import '../core/device/ble_transport.dart';
 import '../core/device/ck_protocol.dart';
 import '../core/device/device_manager.dart';
+import '../core/device/serial_transport.dart';
 import '../theme.dart';
 import 'keeper.dart';
 
@@ -49,13 +50,14 @@ class ButtonPrompt {
     final dm = context.read<DeviceManager>();
     final sim = dm.simulator;
     final screen = dm.hello?.display ?? dm.info?.display ?? false;
+    final touch = dm.hello?.touch ?? dm.info?.touch ?? false;
     ButtonRequest? request;
     try {
       request = dm.client.lastButtonRequest;
     } on CkDeviceException {
       request = null;
     }
-    final hold = request?.payee == 'lookalike';
+    final hold = (request?.holdMs ?? 0) > 0;
     showDialog<void>(
       context: context,
       useRootNavigator: true,
@@ -67,9 +69,12 @@ class ButtonPrompt {
         screen: screen,
         payee: request?.payee,
         like: request?.like,
+        feeHigh: request?.feeHigh ?? false,
         holdMs: request?.holdMs ?? 0,
         isSimulator: sim != null,
+        touch: touch,
         onSimPress: sim == null ? null : (hold ? sim.holdButton : sim.pressButton),
+        onSimRefuse: sim?.refuse,
         onCancel: onCancel == null
             ? null
             : () async {
@@ -97,9 +102,12 @@ class _ButtonPromptDialog extends StatefulWidget {
     this.screen = false,
     this.payee,
     this.like,
+    this.feeHigh = false,
     this.holdMs = 0,
     this.onCancel,
     this.onSimPress,
+    this.onSimRefuse,
+    this.touch = false,
   });
 
   final int timeoutMs;
@@ -112,10 +120,19 @@ class _ButtonPromptDialog extends StatefulWidget {
 
   /// For a lookalike: the address paid before that it imitates.
   final String? like;
+
+  /// The network fee is above 0.01 ETH: the device asks for a hold.
+  final bool feeHigh;
+
+  /// How long BOOT must be held (lookalike or high fee); 0 for a press.
   final int holdMs;
   final bool isSimulator;
   final VoidCallback? onCancel;
   final VoidCallback? onSimPress;
+  final VoidCallback? onSimRefuse;
+
+  /// The device has touch buttons (NO / OK) as well as BOOT.
+  final bool touch;
 
   @override
   State<_ButtonPromptDialog> createState() => _ButtonPromptDialogState();
@@ -154,8 +171,7 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
           'LOOKALIKE ADDRESS',
           'It starts and ends like ${widget.like == null ? 'an address' : screenAddress(EthereumAddress.fromHex(widget.like!).hexEip55)}, '
               'which you paid before, but it is a DIFFERENT address. This is how address-poisoning '
-              'scams work: check where you copied it from. To sign anyway, HOLD the BOOT button '
-              'for ${(widget.holdMs / 1000).ceil()} seconds.'
+              'scams work: check where you copied it from. To sign anyway, ${_holdText()}.'
         ),
       _ => (
           Icons.new_releases_outlined,
@@ -187,17 +203,61 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
     );
   }
 
+  String _holdText() {
+    final secs = (widget.holdMs / 1000).ceil();
+    return widget.touch
+        ? 'keep a finger on HOLD on its screen (or hold BOOT) for $secs seconds'
+        : 'HOLD the BOOT button for $secs seconds';
+  }
+
+  Widget _feeBanner(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = theme.colorScheme.error;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        border: Border.all(color: color.withValues(alpha: 0.6)),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Icon(Icons.local_gas_station_outlined, color: color, size: 22),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('HIGH NETWORK FEE', style: TextStyle(color: color, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 2),
+            Text(
+                'The fee can reach more than 0.01 ETH, far above a normal payment. The device '
+                'shows the exact amount first. If you did not choose a fast fee on a busy '
+                'network, refuse. To sign anyway, ${_holdText()}.',
+                style: theme.textTheme.bodySmall),
+          ]),
+        ),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final gold = Theme.of(context).colorScheme.primary;
-    final lookalike = widget.payee == 'lookalike';
-    final press = lookalike ? 'hold its BOOT button for ${(widget.holdMs / 1000).ceil()} s' : 'press its BOOT button';
+    final hold = widget.holdMs > 0;
+    final secs = (widget.holdMs / 1000).ceil();
+    final press = switch ((hold, widget.touch)) {
+      (true, true) => 'keep a finger on HOLD on its screen (or hold BOOT) for $secs s',
+      (true, false) => 'hold its BOOT button for $secs s',
+      (false, true) => 'tap OK on its screen (or press BOOT)',
+      (false, false) => 'press its BOOT button',
+    };
     return PopScope(
       canPop: false,
       child: AlertDialog(
         icon: Keeper(
           size: 104,
           mood: switch (widget.payee) {
+            _ when widget.feeHigh => KeeperMood.alarmed,
             'lookalike' => KeeperMood.alarmed,
             'known' => KeeperMood.idle,
             _ => KeeperMood.watching,
@@ -208,15 +268,16 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (widget.feeHigh) _feeBanner(context),
             if (widget.payee != null) _payeeBanner(context),
             Text(
               widget.isSimulator
-                  ? (lookalike
+                  ? (hold
                       ? 'The simulated device needs a hold for this one: use "Hold (simulator)".'
                       : 'The simulated device will "press" its button automatically.')
                   : widget.screen
                       ? 'Check the CheeseKeeper\'s own screen, then $press to '
-                          '${widget.action}. Do not confirm if the screen shows anything else.'
+                          '${widget.action}. ${widget.touch ? 'If anything looks different, tap NO there.' : 'Do not confirm if the screen shows anything else.'}'
                       : 'On the device, $press to ${widget.action}.\n'
                           'Its LED blinks fast while it waits. Do not confirm if you '
                           'did not start this.',
@@ -250,10 +311,12 @@ class _ButtonPromptDialogState extends State<_ButtonPromptDialog> {
           ],
         ),
         actions: [
+          if (widget.onSimRefuse != null)
+            TextButton(onPressed: widget.onSimRefuse, child: const Text('NO (simulator)')),
           if (widget.onSimPress != null)
             TextButton(
                 onPressed: widget.onSimPress,
-                child: Text(lookalike ? 'Hold (simulator)' : 'Press now (simulator)')),
+                child: Text(hold ? 'Hold (simulator)' : 'Press now (simulator)')),
           if (widget.onCancel != null)
             TextButton(onPressed: widget.onCancel, child: const Text('Cancel')),
         ],
@@ -276,7 +339,7 @@ class DeviceStatusChip extends StatelessWidget {
       DeviceLinkState.disconnected => CkColors.wax,
     };
     final label = switch (dm.state) {
-      DeviceLinkState.connected => dm.isSimulator ? 'Simulator' : 'Connected',
+      DeviceLinkState.connected => dm.isSimulator ? 'Simulator' : (dm.isUsb ? 'USB' : 'Connected'),
       DeviceLinkState.connecting => 'Connecting…',
       DeviceLinkState.disconnected => 'Not connected',
     };
@@ -298,6 +361,13 @@ class DeviceStatusChip extends StatelessWidget {
   }
 }
 
+/// The device has a touch screen with NO / OK buttons (firmware 4.3+).
+bool deviceHasTouch(DeviceManager dm) => dm.hello?.touch ?? dm.info?.touch ?? false;
+
+/// "press its BOOT button", or the touch version: what confirms on the device.
+String confirmOnDevice(DeviceManager dm) =>
+    deviceHasTouch(dm) ? 'tap OK on its screen (or press BOOT)' : 'press its BOOT button';
+
 /// Result of [showDevicePicker].
 sealed class PickedDevice {}
 
@@ -307,6 +377,11 @@ class PickedBle extends PickedDevice {
 }
 
 class PickedSimulator extends PickedDevice {}
+
+class PickedUsb extends PickedDevice {
+  PickedUsb(this.port);
+  final UsbPort port;
+}
 
 /// Bottom sheet that scans for CheeseKeepers and lets the user pick one.
 Future<PickedDevice?> showDevicePicker(BuildContext context) => showModalBottomSheet<PickedDevice>(
@@ -328,10 +403,23 @@ class _DevicePickerState extends State<_DevicePicker> {
   String? _error;
   StreamSubscription<List<ScanResult>>? _sub;
 
+  /// In a browser with Web Serial the user chooses Bluetooth or the cable
+  /// first: each opens the browser's own window, which needs a click.
+  final bool _offerUsb = SerialTransport.supported;
+
   @override
   void initState() {
     super.initState();
-    if (BleTransport.isPlatformSupported) _scan();
+    if (BleTransport.isPlatformSupported && !_offerUsb) _scan();
+  }
+
+  Future<void> _pickUsb() async {
+    try {
+      final port = await SerialTransport.choose();
+      if (port != null && mounted) Navigator.pop(context, PickedUsb(port));
+    } on UsbLinkException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    }
   }
 
   void _scan() {
@@ -388,7 +476,29 @@ class _DevicePickerState extends State<_DevicePicker> {
             if (!BleTransport.isPlatformSupported)
               const _Note('Bluetooth is not available in this build. Run the app on Android to use a real device.'),
             if (_error != null) _Note(_error!, error: true),
-            if (BleTransport.isPlatformSupported && !_scanning && _results.isEmpty && _error == null)
+            if (_offerUsb) ...[
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.bluetooth),
+                  title: const Text('Bluetooth'),
+                  subtitle: const Text('Press BOOT on the board, then pick CheeseKeeper-XXXX in the '
+                      'window your browser opens.'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _scanning ? null : _scan,
+                ),
+              ),
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.usb),
+                  title: const Text('USB cable'),
+                  subtitle: const Text('Plug the board into this computer, then pick its port '
+                      '(CP210x or CH340). No Bluetooth needed.'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _pickUsb,
+                ),
+              ),
+            ],
+            if (BleTransport.isPlatformSupported && !_scanning && _results.isEmpty && _error == null && !_offerUsb)
               _Note(kIsWeb
                   ? 'No CheeseKeeper chosen. Press BOOT on the board first (a set-up board shows itself '
                       'for a minute after a press). Your browser should then open its own Bluetooth window listing '

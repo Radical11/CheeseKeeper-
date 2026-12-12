@@ -440,10 +440,27 @@ void pbkdf2Sha512(const uint8_t* pw, size_t pwLen, const uint8_t* salt, size_t s
   s.update(ih, 64);
   s.final(u);
   memcpy(out, u, 64);
+  // U2..Uc: every message is the previous U (64 bytes), so each inner and
+  // outer hash is exactly one block whose padding never changes. Build that
+  // block once and run the compression on it directly: two per round, with
+  // no buffering, byte-wise padding or state copies in between.
+  uint8_t block[128];
+  memset(block, 0, sizeof(block));
+  memcpy(block, u, 64);
+  block[64] = 0x80;
+  putBe64(block + 120, (128 + 64) * 8);  // key block + message, in bits
+  uint64_t st[8];
   for (uint32_t r = 1; r < iterations; r++) {
-    h.mac(u, 64, u);
-    for (int i = 0; i < 64; i++) out[i] ^= u[i];
+    memcpy(st, h.inner.h, sizeof(st));
+    sha512Block(st, block);
+    for (int i = 0; i < 8; i++) putBe64(block + 8 * i, st[i]);
+    memcpy(st, h.outer.h, sizeof(st));
+    sha512Block(st, block);
+    for (int i = 0; i < 8; i++) putBe64(block + 8 * i, st[i]);
+    for (int i = 0; i < 64; i++) out[i] ^= block[i];
   }
+  secureZero(block, sizeof(block));
+  secureZero(st, sizeof(st));
   secureZero(u, sizeof(u));
   secureZero(ih, sizeof(ih));
   h.wipe();
@@ -456,11 +473,21 @@ void bip39Word(uint16_t i, char out[9]) {
   out[8] = 0;
 }
 
+// The English list is in strcmp order: binary search, 11 comparisons.
 int bip39Index(const char* word) {
+  if (strlen(word) > 8) return -1;
   char w[9];
-  for (int i = 0; i < 2048; i++) {
-    bip39Word(static_cast<uint16_t>(i), w);
-    if (strcmp(w, word) == 0) return i;
+  int lo = 0, hi = 2047;
+  while (lo <= hi) {
+    const int mid = (lo + hi) / 2;
+    bip39Word(static_cast<uint16_t>(mid), w);
+    const int c = strcmp(word, w);
+    if (c == 0) return mid;
+    if (c < 0) {
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
   }
   return -1;
 }
@@ -673,6 +700,18 @@ bool hdSelfTest() {
   ok = ok && w[0] == 0 && strcmp(word, "about") == 0 && bip39Valid(w);
   w[11] ^= 1;
   ok = ok && !bip39Valid(w);
+  // The list is strictly in strcmp order (bip39Index relies on it), and
+  // every word is found where it is.
+  char prev[9];
+  bip39Word(0, prev);
+  for (uint16_t i = 1; ok && i < 2048; i++) {
+    bip39Word(i, word);
+    ok = strcmp(prev, word) < 0 && bip39Index(word) == i;
+    memcpy(prev, word, sizeof(word));
+  }
+  ok = ok && bip39Index("abandon") == 0 && bip39Index("zoo") == 2047 &&
+       bip39Index("cheese") >= 0 && bip39Index("abandonx") < 0 && bip39Index("") < 0 &&
+       bip39Index("zzzzzzzzz") < 0;
   return ok;
 }
 

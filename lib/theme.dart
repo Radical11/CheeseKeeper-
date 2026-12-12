@@ -56,6 +56,15 @@ ThemeData buildCheeseKeeperTheme() {
       outlineVariant: Color(0xFF453827),
     ),
     scaffoldBackgroundColor: CkColors.cellar,
+    // The same gentle zoom between pages everywhere (web included).
+    pageTransitionsTheme: const PageTransitionsTheme(builders: {
+      TargetPlatform.android: ZoomPageTransitionsBuilder(),
+      TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
+      TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
+      TargetPlatform.windows: ZoomPageTransitionsBuilder(),
+      TargetPlatform.linux: ZoomPageTransitionsBuilder(),
+      TargetPlatform.fuchsia: ZoomPageTransitionsBuilder(),
+    }),
     canvasColor: CkColors.cellar,
     dividerColor: CkColors.rindEdge,
     appBarTheme: const AppBarTheme(

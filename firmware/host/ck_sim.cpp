@@ -20,6 +20,7 @@
 //   !button      press and release the confirmation button
 //   !press       press it and keep it down (a lookalike payment needs a hold)
 //   !release     let it go
+//   !refuse      say no on the device (the touch screen's NO button)
 //   !hold        hold the button long enough for a factory reset
 //   !disconnect  drop the "Bluetooth" connection (and reconnect)
 //   !screen      print {"screen":[...]}: the text the screen shows now
@@ -340,11 +341,11 @@ bool writePbm(const std::string& path, const ck::Canvas& c) {
 }
 
 // Binary PPM (P6): what the colour TFT shows for this frame (ck_tftui.h).
-bool writeTftPpm(const std::string& path, const ck::Canvas& c, ck::Mood m) {
+bool writeTftPpm(const std::string& path, const ck::Canvas& c, const ck::Chrome& ch, int lift = 0) {
   static uint16_t px[ck::TFT_W * ck::TFT_H];
   float lx, ly;
-  ck::defaultLook(m, lx, ly);
-  ck::composeTft(c, m, lx, ly, 0, px);
+  ck::defaultLook(ch.mood, lx, ly);
+  ck::composeTft(c, ch, lx, ly, 0, lift, px);
   FILE* f = fopen(path.c_str(), "wb");
   if (!f) return false;
   fprintf(f, "P6\n%d %d\n255\n", ck::TFT_W, ck::TFT_H);
@@ -501,8 +502,21 @@ int renderSamples(const std::string& dir) {
     ck::renderScreen(st, e, *c);
     writePbm(dir + "/" + name + ".pbm", *c);
     appendText(dir, name, *c);
+    // The colour screen with a touch panel (tft/) and without (tft-boot/).
     CreateDirectoryA((dir + "/tft").c_str(), nullptr);
-    writeTftPpm(dir + "/tft/" + name + ".ppm", *c, ck::moodFor(st, e));
+    CreateDirectoryA((dir + "/tft-boot").c_str(), nullptr);
+    writeTftPpm(dir + "/tft-boot/" + name + ".ppm", *c, ck::chromeFor(st, e, false));
+    ck::UiExtras touch = e;
+    touch.touch = true;
+    ck::renderScreen(st, touch, *c);
+    writeTftPpm(dir + "/tft/" + name + ".ppm", *c, ck::chromeFor(st, touch, true));
+  };
+  // Moments only the touch screen has, drawn with their own decorations.
+  auto touchShot = [&](const char* name, const ck::Status& st, ck::Chrome ch, int lift) {
+    ck::UiExtras touch = ex;
+    touch.touch = true;
+    ck::renderScreen(st, touch, *c);
+    writeTftPpm(dir + "/tft/" + name + ".ppm", *c, ch, lift);
   };
 
   // A signing log head as it might look after a few payments.
@@ -670,6 +684,77 @@ int renderSamples(const std::string& dir) {
   wrong.notice = "wrong_word";
   shot("29-backup-wrong", wrong, ex);
 
+  // A fee far above normal (0.0525 ETH for a plain transfer): held, like a lookalike.
+  ck::TxSummary dear = eth;
+  setU256("52500000000000000", dear.maxFee);
+  ck::Status fee = sign;
+  fee.tx = &dear;
+  fee.payee = ck::Payee::Known;
+  fee.highFee = true;
+  fee.holdMs = 5000;
+  fee.promptMsLeft = 28000;
+  fee.promptElapsedMs = 1000;
+  shot("30-high-fee", fee, ex);
+  fee.holdMsLeft = 3100;
+  shot("31-high-fee-hold", fee, ex);
+
+  // `show`: the receive address, to compare with the app.
+  ck::Status show = idle;
+  uint8_t mine[20];
+  setAddress("9858effd232b4033e47d90003d41ec34ecaeda94", mine);
+  show.prompt = ck::Prompt::Address;
+  show.address = mine;
+  show.promptMsLeft = 54000;
+  shot("32-receive-address", show, ex);
+
+  {
+    ck::UiExtras touch = ex;
+    touch.touch = true;
+    ck::Status home = idle;
+    home.notice = nullptr;
+    ck::Chrome poke = ck::chromeFor(home, touch, true);
+    poke.right = ck::Side::Bubble;
+    poke.bubble = 1;
+    poke.mood = ck::Mood::Happy;
+    touchShot("40-poked", home, poke, 5);
+    ck::Status yay = idle;
+    yay.notice = "signed";
+    yay.noticeAgeMs = 300;
+    ck::Chrome party = ck::chromeFor(yay, touch, true);
+    party.fx = 9;
+    touchShot("41-signed-confetti", yay, party, 6);
+    ck::Status push = sign;
+    push.tx = &eth;
+    push.payee = ck::Payee::New;
+    ck::Chrome pushed = ck::chromeFor(push, touch, true);
+    pushed.pressed = 1;
+    touchShot("42-sign-ok-pushed", push, pushed, 0);
+    ck::Chrome holding = ck::chromeFor(fee, touch, true);
+    holding.pressed = 1;
+    touchShot("43-high-fee-holding", fee, holding, 0);
+  }
+
+  // The high-fee rule: above 10^16 wei.
+  struct FeeCase {
+    const char* wei;
+    bool high;
+  };
+  const FeeCase fees[] = {{"0", false},
+                          {"441000000021000", false},
+                          {"10000000000000000", false},
+                          {"10000000000000001", true},
+                          {"52500000000000000", true},
+                          {"18446744073709551616", true},
+                          {"1000000000000000000000000000000", true}};
+  for (const FeeCase& f : fees) {
+    uint8_t v[32];
+    setU256(f.wei, v);
+    if (ck::isHighFee(v) != f.high) {
+      fprintf(stderr, "isHighFee(%s) should be %d\n", f.wei, f.high);
+      failures++;
+    }
+  }
+
   // Lookalike rule: 3 + 3 matching end digits (or 8 together) flag; equal or
   // unrelated addresses do not.
   struct Look {
@@ -801,6 +886,8 @@ int main(int argc, char** argv) {
         device->onButtonPress();
       } else if (line == "!release") {
         device->onButtonRelease();
+      } else if (line == "!refuse") {
+        device->refuse();
       } else if (line == "!hold") {
         // Like the ESP32: reset, then drop the link (ends the session).
         device->factoryReset();

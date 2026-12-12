@@ -165,6 +165,9 @@ Bluetooth LE, or run `flutter run` with the phone connected.
 
 1. *Get started* → *Find device* → pick `CheeseKeeper-XXXX`. Compare the
    fingerprint shown with the ID on the device's screen (or serial console).
+   On a computer, the web app in Chrome or Edge can use the **USB cable**
+   instead of Bluetooth: *Find device* → *USB cable* → pick the board's port
+   (CP210x or CH340). Same encryption and pairing as over the radio.
 2. Choose *Create on your CheeseKeeper* (offered when the device has a
    screen), then a password. The device shows your 12 words three at a time:
    write them down, pressing BOOT for the next three. After word 12 it asks

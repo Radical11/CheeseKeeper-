@@ -1,11 +1,19 @@
 // Layout and drawing for the optional colour screen: a 320x240 (landscape)
-// SPI TFT such as the common red 2.4" ILI9341 module.
+// SPI TFT such as the common red 2.4" / 2.8" ILI9341 module, with or without
+// its resistive touch panel (XPT2046).
 //
 // The colour screen shows exactly the same screens as the 128x64 OLED
-// (ck_ui.cpp draws them, at twice the size here) with the Keeper, the app's
-// cheese mascot, peeking over the top of the panel. Its face follows what the
-// device is doing: it watches a payment, looks alarmed at a lookalike address
-// or a refusal, and cheers when a signature goes out.
+// (ck_ui.cpp draws them, at twice the size here, in colour: a lit title bar,
+// big words in the accent colour, the button hint below) with the Keeper,
+// the app's cheese mascot, peeking over the top of the panel. Its face
+// follows what the device is doing: it watches a payment, looks alarmed at a
+// lookalike address or a refusal, and cheers (with confetti) when a
+// signature goes out.
+//
+// Left and right of the Keeper sit the answers: with a touch panel, big NO
+// and OK buttons (OK fills up while it is held for a lookalike or a high
+// fee); without one, how to answer with the BOOT button. A thin bar under
+// the frame runs down while a request waits.
 //
 // Pure C++ like ck_ui: the ESP32 driver (ck_tft.h) pushes the pixels, the PC
 // simulator writes them to image files.
@@ -35,7 +43,22 @@ constexpr int KEEPER_W = 132;
 constexpr int KEEPER_H = 110;  // KEEPER_W / 1.2
 constexpr int KEEPER_X = (TFT_W - KEEPER_W) / 2;
 constexpr int KEEPER_Y = PANEL_Y - 87;               // eyes clear of the panel
-constexpr int KEEPER_ROWS = PANEL_Y - KEEPER_Y;      // rows actually drawn
+constexpr int KEEPER_ROWS = PANEL_Y - KEEPER_Y;      // rows shown at rest
+// It hops up to this many pixels (and rises from behind the panel at
+// power-up), so its picture keeps that many rows more.
+constexpr int KEEPER_LIFT_MAX = KEEPER_Y;
+constexpr int KEEPER_SPRITE_ROWS = KEEPER_ROWS + KEEPER_LIFT_MAX;
+
+// The two areas left and right of the Keeper, above the panel.
+constexpr int SIDE_W = KEEPER_X;                    // 94
+constexpr int SIDE_H = PANEL_Y;                     // 94
+constexpr int SIDE_RIGHT_X = KEEPER_X + KEEPER_W;   // 226
+
+// The time bar inside the panel, under the frame.
+constexpr int TIMEBAR_X = FRAME_X;
+constexpr int TIMEBAR_Y = FRAME_Y + SCREEN_H * FRAME_SCALE + 2;
+constexpr int TIMEBAR_W = SCREEN_W * FRAME_SCALE;
+constexpr int TIMEBAR_H = 3;
 
 enum class Mood : uint8_t { Idle, Watching, Thinking, Shy, Alarmed, Happy, Sleepy };
 
@@ -50,12 +73,21 @@ constexpr uint16_t TFT_RIND_EDGE = rgb565(0x57, 0x48, 0x33);
 constexpr uint16_t TFT_CHEDDAR = rgb565(0xFF, 0xC8, 0x3D);
 constexpr uint16_t TFT_WAX = rgb565(0xF0, 0x5A, 0x50);
 constexpr uint16_t TFT_CHIVE = rgb565(0x9D, 0xCB, 0x6A);
+constexpr uint16_t TFT_BRIE = rgb565(0xFF, 0xF5, 0xDD);
+constexpr uint16_t TFT_CURD = rgb565(0xFF, 0xE8, 0x9A);
+constexpr uint16_t TFT_INK = rgb565(0x24, 0x19, 0x0E);
 
 // What the Keeper's face shows for this state.
 Mood moodFor(const Status& st, const UiExtras& ex);
 
-// Colour of the lit pixels of the 128x64 screen: red for warnings and
-// refusals, green after a signature, cheese yellow otherwise.
+// The colours of the frame for a mood: the title bar and its text, big
+// words, ordinary text and the button hint. Red for warnings and refusals,
+// green after a signature, cheese yellow otherwise.
+struct InkSet {
+  uint16_t bar, barText, accent, body, foot;
+};
+InkSet inkSetFor(Mood m);
+// The accent colour alone (the time bar, the OLED-era single colour).
 uint16_t inkFor(Mood m);
 
 // Where the pupils point (-1..1) when the mood decides it.
@@ -70,14 +102,115 @@ void renderKeeper(uint16_t* buf, int rows, Mood m, float lookX, float lookY, flo
 // The part of the Keeper that changes when only its eyes move or blink.
 void keeperEyeBox(int& x0, int& y0, int& x1, int& y1);
 
-// One row (0..63) of the 128x64 screen at FRAME_SCALE: SCREEN_W * 2 pixels.
-void frameRow(const Canvas& c, int y, uint16_t on, uint16_t off, uint16_t* out);
+// One row (0..63) of the 128x64 screen at FRAME_SCALE: SCREEN_W * 2 pixels,
+// coloured by the row's style.
+void frameRow(const Canvas& c, int y, const InkSet& ink, uint16_t* out);
 
-// True if (x, y) lies on the panel's rounded rectangle; *edge says whether it
-// is on its outline.
+// True if (x, y) lies on the panel's rounded rectangle; *edge (if given)
+// says whether it is on its outline.
 bool panelPixel(int x, int y, bool* edge);
 
+// ------------------------------------------------------------ the sides --
+
+// What one side area shows.
+enum class Side : uint8_t {
+  Empty,
+  // Touch buttons.
+  No,     // red: refuse now
+  Ok,     // green: confirm (a rule change)
+  Sign,   // green: sign the payment
+  Pair,   // green: pair with this phone
+  Erase,  // red: confirm erasing the device
+  Hold,   // green, fills up while held: sign a lookalike / high-fee payment
+  Done,   // the receive address was checked
+  Next,   // next page of the recovery phrase
+  Words,  // back from the quiz to the words
+  // Without a touch panel: how to answer with BOOT.
+  BootPress,
+  BootHold,
+  WaitNo,
+  // Decoration.
+  Zzz,     // dozing: no phone connected
+  Bubble,  // the Keeper says something (it was poked)
+  Warn,    // factory-reset hold, fault
+};
+
+// Everything the sides and the time bar show, worked out from the state.
+struct Chrome {
+  Side left = Side::Empty;
+  Side right = Side::Empty;
+  Mood mood = Mood::Idle;
+  uint8_t holdPct = 0;   // Hold / BootHold / Warn: how far the hold has got
+  uint8_t timePct = 0;   // time left on the request (0: no time bar)
+  int8_t pressed = -1;   // 0: the left button is down, 1: the right one
+  uint16_t frame = 0;    // animation clock (frames of ANIM_MS)
+  uint16_t fx = 0;       // confetti: frames since it started (0: none)
+  uint8_t bubble = 0;    // which phrase the speech bubble says
+};
+
+constexpr uint32_t ANIM_MS = 40;      // 25 frames a second while animating
+constexpr uint16_t FX_FRAMES = 50;    // confetti lasts two seconds
+constexpr int BUBBLE_PHRASES = 8;
+
+// `touch`: a calibrated touch panel is fitted (buttons instead of hints).
+Chrome chromeFor(const Status& st, const UiExtras& ex, bool touch);
+
+// True when the side shows something that moves (it is redrawn every frame).
+bool sideAnimates(const Chrome& ch, bool right);
+
+// Draws one side area (SIDE_W x SIDE_H, row-major RGB565).
+void renderSide(const Chrome& ch, bool right, uint16_t* buf);
+
+// One row of the time bar (TIMEBAR_W pixels).
+void renderTimeBar(const Chrome& ch, uint16_t* row);
+
+// Where a touch landed.
+enum class Zone : uint8_t { None, Left, Right, Keeper, Panel };
+Zone zoneAt(int x, int y);
+
 // The whole picture (TFT_W x TFT_H RGB565), for the simulator and tests.
-void composeTft(const Canvas& c, Mood m, float lookX, float lookY, float blink, uint16_t* out);
+// lift: how far the Keeper hops (pixels up; negative: hidden behind the panel).
+void composeTft(const Canvas& c, const Chrome& ch, float lookX, float lookY, float blink, int lift, uint16_t* out);
+
+// ---------------------------------------------------------------- touch --
+
+// Maps raw touch-controller readings to screen pixels: an affine transform
+// from three taps on known targets, so it copes with any panel orientation.
+struct TouchCal {
+  float a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;  // x = a*rx + b*ry + c; y = d*rx + e*ry + f
+  bool valid = false;
+};
+
+// The calibration targets (screen pixels): spread out, not in a line.
+constexpr int TOUCH_CAL_POINTS = 3;
+constexpr int TOUCH_CAL_XY[TOUCH_CAL_POINTS][2] = {{36, 34}, {286, 120}, {110, 212}};
+// A fourth tap checks the result.
+constexpr int TOUCH_CHECK_XY[2] = {200, 60};
+constexpr int TOUCH_CHECK_TOLERANCE = 24;
+
+// raw[i] is where target TOUCH_CAL_XY[i] was tapped. False if the taps are
+// too close together or in a line (a mis-tap).
+bool solveTouchCal(const int raw[TOUCH_CAL_POINTS][2], TouchCal& out);
+void mapTouch(const TouchCal& cal, int rx, int ry, int& x, int& y);
+
+// Turns raw samples (taken every TOUCH_POLL_MS) into clean presses: a touch
+// counts after two pressed samples in a row, and ends only after three
+// released ones (resistive panels drop out for a moment under a moving
+// finger). The position is a running average.
+constexpr uint32_t TOUCH_POLL_MS = 15;
+struct TouchEvent {
+  enum Type : uint8_t { None, Down, Move, Up } type = None;
+  int x = 0, y = 0;
+};
+class TouchFilter {
+ public:
+  TouchEvent feed(bool pressed, int x, int y);
+  bool down() const { return down_; }
+
+ private:
+  bool down_ = false;
+  int on_ = 0, off_ = 0;
+  float x_ = 0, y_ = 0;
+};
 
 }  // namespace ck
