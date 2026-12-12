@@ -1,18 +1,14 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:web3dart/web3dart.dart' show EthereumAddress;
 
 import '../core/chain/networks.dart';
-import '../core/device/ble_transport.dart';
 import '../core/device/ck_protocol.dart';
 import '../core/device/device_manager.dart';
-import '../core/device/serial_transport.dart';
 import '../theme.dart';
 import 'keeper.dart';
 
@@ -367,191 +363,6 @@ bool deviceHasTouch(DeviceManager dm) => dm.hello?.touch ?? dm.info?.touch ?? fa
 /// "press its BOOT button", or the touch version: what confirms on the device.
 String confirmOnDevice(DeviceManager dm) =>
     deviceHasTouch(dm) ? 'tap OK on its screen (or press BOOT)' : 'press its BOOT button';
-
-/// Result of [showDevicePicker].
-sealed class PickedDevice {}
-
-class PickedBle extends PickedDevice {
-  PickedBle(this.device);
-  final BluetoothDevice device;
-}
-
-class PickedSimulator extends PickedDevice {}
-
-class PickedUsb extends PickedDevice {
-  PickedUsb(this.port);
-  final UsbPort port;
-}
-
-/// Bottom sheet that scans for CheeseKeepers and lets the user pick one.
-Future<PickedDevice?> showDevicePicker(BuildContext context) => showModalBottomSheet<PickedDevice>(
-      context: context,
-      isScrollControlled: true,
-      builder: (_) => const _DevicePicker(),
-    );
-
-class _DevicePicker extends StatefulWidget {
-  const _DevicePicker();
-
-  @override
-  State<_DevicePicker> createState() => _DevicePickerState();
-}
-
-class _DevicePickerState extends State<_DevicePicker> {
-  List<ScanResult> _results = [];
-  bool _scanning = false;
-  String? _error;
-  StreamSubscription<List<ScanResult>>? _sub;
-
-  /// In a browser with Web Serial the user chooses Bluetooth or the cable
-  /// first: each opens the browser's own window, which needs a click.
-  final bool _offerUsb = SerialTransport.supported;
-
-  @override
-  void initState() {
-    super.initState();
-    if (BleTransport.isPlatformSupported && !_offerUsb) _scan();
-  }
-
-  Future<void> _pickUsb() async {
-    try {
-      final port = await SerialTransport.choose();
-      if (port != null && mounted) Navigator.pop(context, PickedUsb(port));
-    } on UsbLinkException catch (e) {
-      if (mounted) setState(() => _error = e.message);
-    }
-  }
-
-  void _scan() {
-    _sub?.cancel();
-    setState(() {
-      _scanning = true;
-      _error = null;
-      _results = [];
-    });
-    _sub = BleTransport.scan().listen(
-      (r) {
-        if (mounted) setState(() => _results = r);
-      },
-      onError: (Object e) {
-        if (mounted) {
-          setState(() {
-            _error = e.toString();
-            _scanning = false;
-          });
-        }
-      },
-      onDone: () {
-        if (mounted) setState(() => _scanning = false);
-      },
-    );
-  }
-
-  @override
-  void dispose() {
-    _sub?.cancel();
-    if (_scanning) BleTransport.stopScan();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(children: [
-              Text('Choose your CheeseKeeper', style: theme.textTheme.titleLarge),
-              const Spacer(),
-              if (_scanning)
-                const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-              else if (BleTransport.isPlatformSupported)
-                IconButton(onPressed: _scan, icon: const Icon(Icons.refresh), tooltip: 'Scan again'),
-            ]),
-            const SizedBox(height: 8),
-            if (!BleTransport.isPlatformSupported)
-              const _Note('Bluetooth is not available in this build. Run the app on Android to use a real device.'),
-            if (_error != null) _Note(_error!, error: true),
-            if (_offerUsb) ...[
-              Card(
-                child: ListTile(
-                  leading: const Icon(Icons.bluetooth),
-                  title: const Text('Bluetooth'),
-                  subtitle: const Text('Press BOOT on the board, then pick CheeseKeeper-XXXX in the '
-                      'window your browser opens.'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: _scanning ? null : _scan,
-                ),
-              ),
-              Card(
-                child: ListTile(
-                  leading: const Icon(Icons.usb),
-                  title: const Text('USB cable'),
-                  subtitle: const Text('Plug the board into this computer, then pick its port '
-                      '(CP210x or CH340). No Bluetooth needed.'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: _pickUsb,
-                ),
-              ),
-            ],
-            if (BleTransport.isPlatformSupported && !_scanning && _results.isEmpty && _error == null && !_offerUsb)
-              _Note(kIsWeb
-                  ? 'No CheeseKeeper chosen. Press BOOT on the board first (a set-up board shows itself '
-                      'for a minute after a press). Your browser should then open its own Bluetooth window listing '
-                      'CheeseKeeper-XXXX: pick it and click Pair. If no window appeared, open this page in '
-                      'Chrome or Edge (embedded browsers cannot do Bluetooth), check Bluetooth is on, and '
-                      'tap the refresh button.'
-                  : 'No CheeseKeeper found. Check that it is powered and press its BOOT button: a '
-                      'set-up device shows itself for a minute after a press. It must not be connected '
-                      'to another phone.'),
-            for (final r in _results)
-              Card(
-                child: ListTile(
-                  leading: const Icon(Icons.memory),
-                  title: Text(r.device.platformName.isNotEmpty
-                      ? r.device.platformName
-                      : (r.advertisementData.advName.isNotEmpty ? r.advertisementData.advName : 'CheeseKeeper')),
-                  subtitle: Text('${r.device.remoteId.str}   signal ${r.rssi} dBm'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.pop(context, PickedBle(r.device)),
-                ),
-              ),
-            if (DeviceManager.simulatorAllowed) ...[
-              const SizedBox(height: 8),
-              Card(
-                color: theme.colorScheme.surfaceContainerHighest,
-                child: ListTile(
-                  leading: const Icon(Icons.science_outlined),
-                  title: const Text('Simulated CheeseKeeper'),
-                  subtitle: const Text('Demo and debug builds only. Runs inside the app: no '
-                      'hardware protection - never use with real funds.'),
-                  onTap: () => Navigator.pop(context, PickedSimulator()),
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _Note extends StatelessWidget {
-  const _Note(this.text, {this.error = false});
-  final String text;
-  final bool error;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Text(text,
-            style: TextStyle(color: error ? Theme.of(context).colorScheme.error : null)),
-      );
-}
 
 /// Error/info banner used across screens.
 class MessageBanner extends StatelessWidget {

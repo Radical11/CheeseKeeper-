@@ -14,6 +14,7 @@ import '../../core/state/wallet_session.dart';
 import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
 import '../../widgets/fun.dart';
+import '../../widgets/keeper.dart';
 
 /// Shows the address as a QR code. With an amount it becomes an EIP-681
 /// payment request that wallets (including this one) fill in automatically.
@@ -53,7 +54,10 @@ class _ReceivePageState extends State<ReceivePage> {
       if (mounted) {
         setState(() => _deviceAddress = a);
         // A match is worth a little party; a mismatch gets the red warning.
-        if (a.toLowerCase() == (session.address ?? '').toLowerCase()) celebrate(context);
+        if (a.toLowerCase() == (session.address ?? '').toLowerCase()) {
+          celebrate(context);
+          awardHat(context, KeeperHat.detective);
+        }
       }
     } on CkDeviceException catch (e) {
       if (mounted) {

@@ -62,6 +62,15 @@ abstract class DeviceHarness {
 
   /// The touch screen's NO button.
   Future<void> refuse();
+
+  /// The touch screen: taps quiz candidate [pick] (0 = A) on the device /
+  /// swipes back one page of the recovery phrase.
+  Future<void> tapChoice(int pick);
+  Future<void> swipeBack();
+
+  /// The phone reconnects over the radio ([wired] false) or the USB cable;
+  /// the session must be opened again ([hello]).
+  Future<void> setWired(bool wired);
   Future<void> reboot();
 
   /// The text lines the device's screen shows now (as a person reads it).
@@ -193,6 +202,16 @@ class FirmwareSimHarness extends DeviceHarness {
   @override
   Future<void> refuse() => _t.control('!refuse');
   @override
+  Future<void> tapChoice(int pick) => _t.control('!pick $pick');
+  @override
+  Future<void> swipeBack() => _t.control('!back');
+  @override
+  Future<void> setWired(bool wired) async {
+    await _t.control(wired ? '!cable' : '!radio');
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+
+  @override
   Future<void> holdButtonForReset() async {
     await _t.control('!hold');
     await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -253,6 +272,7 @@ class DartSimHarness extends DeviceHarness {
         coolUnit: Duration(milliseconds: _options.coolUnitMs),
         display: _options.display,
         setupTimeout: Duration(milliseconds: _options.setupTimeoutMs),
+        wired: _wired,
       );
 
   SimulatedDevice get device => _device;
@@ -272,6 +292,18 @@ class DartSimHarness extends DeviceHarness {
   Future<void> buttonUp() async => _device.buttonUp();
   @override
   Future<void> refuse() async => _device.refuse();
+  @override
+  Future<void> tapChoice(int pick) async => _device.answerOnScreen(pick);
+  @override
+  Future<void> swipeBack() async => _device.pageBack();
+  @override
+  Future<void> setWired(bool wired) async {
+    _wired = wired;
+    _device.wired = wired;
+    await _device.dropLink();
+  }
+
+  bool _wired = true;
   @override
   Future<void> holdButtonForReset() => _device.factoryReset();
 

@@ -40,6 +40,7 @@ class SimulatedDevice implements CkTransport {
     this.coolUnit = const Duration(minutes: 1),
     this.display = false,
     this.touch = false,
+    this.wired = true,
     bool? seedGen,
     this.setupTimeout = const Duration(minutes: 10),
   })  : seedGen = seedGen ?? display,
@@ -47,10 +48,11 @@ class SimulatedDevice implements CkTransport {
         _save = save;
 
   static const String simulatorId = 'simulator';
-  static const String firmware = '4.3.0-sim';
+  static const String firmware = '4.3.1-sim';
   static const int backupPerPage = 3;
   static const int backupPages = 4;
-  static const int checkWords = 2;
+  static const int checkWords = 3;
+  static const int checkTries = 3; // wrong answers before the words are thrown away
   static const int checkChoices = 3;
   static const Duration noticeTime = Duration(seconds: 5);
   static const int payeeMax = 64;
@@ -84,6 +86,11 @@ class SimulatedDevice implements CkTransport {
 
   /// Pretends to have a touch screen (NO / OK buttons) as well as BOOT.
   final bool touch;
+
+  /// The phone is on the USB cable, not the radio. As on the device,
+  /// pairing (provision, generate, finish) is refused otherwise
+  /// (`cable_only`). The in-app simulator counts as a cable.
+  bool wired;
 
   /// Can create the wallet itself. The in-app simulator shows its "screen"
   /// ([screenLines]) in the app, so it offers this without [display].
@@ -185,7 +192,10 @@ class SimulatedDevice implements CkTransport {
     final notice = _notice, at = _noticeAt;
     if (notice != null && at != null && DateTime.now().difference(at) < noticeTime) {
       if (notice == 'wrong_word') {
-        return ['CheeseKeeper', 'WRONG', 'Not that one. Press BOOT and read your words again.'];
+        return ['CheeseKeeper', 'WRONG', 'Not that one. Read your words again: the quiz starts over.'];
+      }
+      if (notice == 'backup_failed') {
+        return ['CheeseKeeper', 'WORDS GONE', 'Three wrong answers: those words are thrown away. Start again.'];
       }
       if (notice == 'setup_expired') {
         return ['CheeseKeeper', 'TIMED OUT', 'Setup took too long: nothing was stored. Start again.'];
@@ -241,6 +251,38 @@ class SimulatedDevice implements CkTransport {
     if (!_done.isCompleted) _done.complete();
     await _out.close();
     await _screen.close();
+  }
+
+  /// The touch screen's quiz: the user tapped candidate [pick] (0 = A) on
+  /// the device. 0 right, 1 wrong (the quiz starts over), 2 the words were
+  /// thrown away, -1 no question on the screen. As on the device.
+  int answerOnScreen(int pick) {
+    final st = _setup;
+    if (_pendingKind != null || st == null || st.answered >= checkWords || st.page != backupPages) return -1;
+    if (pick < 0 || pick >= checkChoices) return -1;
+    final err = _quizAnswer(st, pick);
+    _changed();
+    return err == null ? 0 : (err == 'wrong_word' ? 1 : 2);
+  }
+
+  /// The touch screen: back one page of the recovery phrase (a swipe).
+  void pageBack() {
+    final st = _setup;
+    if (_pendingKind != null || st == null || st.answered >= checkWords) return;
+    if (st.page > 0 && st.page < backupPages) st.page--;
+    st.touched = DateTime.now();
+    _notice = null;
+    _changed();
+  }
+
+  /// The link drops and the phone comes back (as a reconnect over another
+  /// link): the session, a pending request and an unfinished setup end.
+  Future<void> dropLink() async {
+    _endSetup();
+    _clearPending();
+    _closeSession();
+    _challenge = null;
+    _changed();
   }
 
   /// Simulates a short press of the confirmation button (enough for
@@ -635,6 +677,7 @@ class SimulatedDevice implements CkTransport {
         final st = _setup;
         if (st == null) return _error(id, 'no_setup');
         if (st.answered < checkWords) return _error(id, 'not_checked');
+        if (!wired) return _error(id, 'cable_only');
         _pending = {
           'auth': Uint8List.fromList(st.auth),
           'unwrap': Uint8List.fromList(st.unwrap),
@@ -650,6 +693,7 @@ class SimulatedDevice implements CkTransport {
         return;
       case 'provision':
         if (_provisioned) return _error(id, 'already_provisioned');
+        if (!wired) return _error(id, 'cable_only');
         if (_setup != null) return _error(id, 'busy');
         final auth = hex('auth', 32), unwrap = hex('unwrap', 32), key = hex('key', 32);
         final pub = hex('pub', 65), phone = hex('phone', 65);
@@ -825,6 +869,37 @@ class SimulatedDevice implements CkTransport {
 
   static final _rng = Random.secure();
 
+  /// A quiz answer from the phone or the touch screen: null when right.
+  /// As on the device: a wrong one starts the quiz over with other words,
+  /// and [checkTries] wrong ones throw the phrase away.
+  String? _quizAnswer(_Setup st, int pick) {
+    st.touched = DateTime.now();
+    if (pick != st.answer) {
+      if (++st.wrong >= checkTries) {
+        _setup = null;
+        _note('backup_failed');
+        return 'backup_failed';
+      }
+      st.answered = 0;
+      st.page = 0;
+      _drawPositions(st);
+      _newQuestion(st);
+      _note('wrong_word');
+      return 'wrong_word';
+    }
+    st.answered++;
+    if (st.answered < checkWords) _newQuestion(st);
+    return null;
+  }
+
+  void _drawPositions(_Setup st) {
+    final pos = <int>{};
+    while (pos.length < checkWords) {
+      pos.add(_rng.nextInt(12));
+    }
+    st.pos = pos.toList()..sort();
+  }
+
   void _newQuestion(_Setup st) {
     final right = st.words[st.pos[st.answered]];
     st.answer = _rng.nextInt(checkChoices);
@@ -843,6 +918,7 @@ class SimulatedDevice implements CkTransport {
 
   void _generate(int id, Map<String, dynamic> req, Uint8List? Function(String, int) hex) {
     if (_provisioned) return _error(id, 'already_provisioned');
+    if (!wired) return _error(id, 'cable_only');
     if (!seedGen) return _error(id, 'no_display');
     _endSetup(); // a new request starts over with new words
     final auth = hex('auth', 32), unwrap = hex('unwrap', 32), phone = hex('phone', 65);
@@ -878,12 +954,7 @@ class SimulatedDevice implements CkTransport {
       pub: ethPublicKey(priv),
       account: HdWallet.accountKeyFromMnemonic(mnemonic),
     );
-    final a = _rng.nextInt(12);
-    int b;
-    do {
-      b = _rng.nextInt(12);
-    } while (b == a);
-    st.pos = a < b ? [a, b] : [b, a];
+    _drawPositions(st);
     _newQuestion(st);
     _setup = st;
     _notice = null;
@@ -899,18 +970,10 @@ class SimulatedDevice implements CkTransport {
     // The letters mean something only while the device shows them.
     if (st.page != backupPages) return _error(id, 'not_shown');
     if (pick is! int || pick < 0 || pick >= checkChoices) return _error(id, 'bad_param');
-    st.touched = DateTime.now();
-    if (pick != st.answer) {
-      // Back to the words, and the same question later with new candidates.
-      st.page = 0;
-      _newQuestion(st);
-      _note('wrong_word');
-      return _error(id, 'wrong_word');
-    }
-    st.answered++;
-    final done = st.answered >= checkWords;
-    if (!done) _newQuestion(st);
+    final err = _quizAnswer(st, pick);
     _changed();
+    if (err != null) return _error(id, err);
+    final done = st.answered >= checkWords;
     _ok(id, {'done': done, if (!done) 'next': st.answered + 1});
   }
 
@@ -1179,7 +1242,8 @@ class _Setup {
   final AccountKey account;
   int page = 0; // 0-3 words, 4 quiz
   int answered = 0;
-  List<int> pos = [0, 1]; // the two words asked for (0-based)
+  int wrong = 0; // wrong answers so far
+  List<int> pos = [0, 1, 2]; // the words asked for (0-based, in order)
   final List<int> choices = [0, 0, 0];
   int answer = 0;
   DateTime touched;

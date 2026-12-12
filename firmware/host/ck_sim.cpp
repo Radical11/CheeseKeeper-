@@ -10,6 +10,7 @@
 //               [--cool-unit MS]   (length of one cooling-off "minute", for tests)
 //               [--setup-timeout MS] (drop an unfinished on-device wallet)
 //               [--display]        (act as if a screen is fitted, no recording)
+//               [--radio]          (the phone is on the radio, not the cable)
 //               [--derive HEX32]   (print the wallet of 16 bytes of entropy, exit)
 //               [--screen-dir DIR] (act as if an OLED is fitted: every new
 //                                   frame goes to DIR/screen-NNN.pbm, its
@@ -23,6 +24,10 @@
 //   !refuse      say no on the device (the touch screen's NO button)
 //   !hold        hold the button long enough for a factory reset
 //   !disconnect  drop the "Bluetooth" connection (and reconnect)
+//   !radio       the phone reconnects over the radio (pairing is refused)
+//   !pick N      tap candidate N (0 = A) of the quiz on the touch screen
+//   !back        swipe back one page of the recovery phrase
+//   !cable       the phone reconnects over the USB cable (the default)
 //   !screen      print {"screen":[...]}: the text the screen shows now
 //   !reboot      power-cycle the device (state reloads from --state)
 //   !quit        exit
@@ -71,6 +76,10 @@ class HostPlatform : public ck::Platform {
   explicit HostPlatform(std::string statePath) : statePath_(std::move(statePath)) { load(); }
 
   void reboot() { boot_ = Clock::now(); }
+
+  // The phone's link: the USB cable unless --radio or !radio.
+  bool wired = true;
+  bool wiredLink() override { return wired; }
 
   void randomBytes(uint8_t* out, size_t len) override {
     BCryptGenRandom(nullptr, out, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
@@ -307,6 +316,7 @@ struct Options {
   std::string screenDir;
   std::string samplesDir;
   bool display = false;      // act as if a screen is fitted (no recording)
+  bool radio = false;        // the phone starts on the radio, not the cable
   std::string deriveHex;     // --derive: print the wallet of this entropy and exit
 };
 
@@ -341,10 +351,12 @@ bool writePbm(const std::string& path, const ck::Canvas& c) {
 }
 
 // Binary PPM (P6): what the colour TFT shows for this frame (ck_tftui.h).
-bool writeTftPpm(const std::string& path, const ck::Canvas& c, const ck::Chrome& ch, int lift = 0) {
+bool writeTftPpm(const std::string& path, const ck::Canvas& c, const ck::Chrome& ch, int lift = 0,
+                 const float* look = nullptr) {
   static uint16_t px[ck::TFT_W * ck::TFT_H];
   float lx, ly;
   ck::defaultLook(ch.mood, lx, ly);
+  if (look != nullptr) lx = look[0], ly = look[1];
   ck::composeTft(c, ch, lx, ly, 0, lift, px);
   FILE* f = fopen(path.c_str(), "wb");
   if (!f) return false;
@@ -512,11 +524,12 @@ int renderSamples(const std::string& dir) {
     writeTftPpm(dir + "/tft/" + name + ".ppm", *c, ck::chromeFor(st, touch, true));
   };
   // Moments only the touch screen has, drawn with their own decorations.
-  auto touchShot = [&](const char* name, const ck::Status& st, ck::Chrome ch, int lift) {
+  auto touchShot = [&](const char* name, const ck::Status& st, ck::Chrome ch, int lift,
+                       const float* look = nullptr) {
     ck::UiExtras touch = ex;
     touch.touch = true;
     ck::renderScreen(st, touch, *c);
-    writeTftPpm(dir + "/tft/" + name + ".ppm", *c, ch, lift);
+    writeTftPpm(dir + "/tft/" + name + ".ppm", *c, ch, lift, look);
   };
 
   // A signing log head as it might look after a few payments.
@@ -732,6 +745,88 @@ int renderSamples(const std::string& dir) {
     ck::Chrome holding = ck::chromeFor(fee, touch, true);
     holding.pressed = 1;
     touchShot("43-high-fee-holding", fee, holding, 0);
+    // Touch play: tickled (three quick pokes), stroked, eyes on a finger
+    // at the bottom left.
+    ck::Chrome tickled = ck::chromeFor(home, touch, true);
+    tickled.right = ck::Side::Bubble;
+    tickled.bubble = 4;
+    tickled.mood = ck::Mood::Laugh;
+    touchShot("44-tickled", home, tickled, 4);
+    ck::Chrome purr = ck::chromeFor(home, touch, true);
+    purr.right = ck::Side::Hearts;
+    purr.frame = 20;
+    purr.mood = ck::Mood::Purr;
+    touchShot("45-stroked", home, purr, 0);
+    ck::Status calm = idle;
+    calm.notice = nullptr;
+    calm.connected = true;
+    float look[2];
+    ck::keeperLookAt(30, ck::TFT_H - 20, 0, look[0], look[1]);
+    touchShot("46-looks-at-finger", calm, ck::chromeFor(calm, touch, true), 0, look);
+    // A hug (a finger held still on it), and a crumb to feed it.
+    ck::Chrome hug = ck::chromeFor(home, touch, true);
+    hug.left = ck::Side::Hearts;
+    hug.right = ck::Side::Bubble;
+    hug.bubble = ck::BUBBLE_HUG;
+    hug.frame = 30;
+    hug.mood = ck::Mood::Purr;
+    touchShot("47-hugged", home, hug, 0);
+    ck::Chrome snack = ck::chromeFor(calm, touch, true);
+    snack.left = ck::Side::Snack;
+    snack.frame = 10;
+    const float atSnack[2] = {-0.85f, 0.25f};
+    touchShot("48-snack", calm, snack, 0, atSnack);
+    ck::Chrome nom = ck::chromeFor(home, touch, true);
+    nom.right = ck::Side::Bubble;
+    nom.bubble = ck::BUBBLE_NOM;
+    nom.mood = ck::Mood::Happy;
+    touchShot("49-nom", home, nom, 12);
+  }
+
+  // Touch play rules: a stroke is two turns of STROKE_MIN_PX or more; three
+  // pokes in quick succession tickle; the eyes turn towards the finger.
+  {
+    auto expect = [&](bool ok, const char* what) {
+      if (!ok) {
+        fprintf(stderr, "touch play: %s\n", what);
+        failures++;
+      }
+    };
+    ck::StrokeDetector sd;
+    sd.start(100);
+    bool petted = false;
+    for (int x : {110, 120, 110, 100}) petted = sd.move(x);
+    expect(!petted, "one turn is not a stroke");
+    for (int x : {110, 120}) petted = sd.move(x);
+    expect(petted, "two turns are a stroke");
+    sd.start(100);
+    petted = false;
+    for (int x : {103, 100, 103, 100, 103, 100, 103}) petted = petted || sd.move(x);
+    expect(!petted, "a trembling finger is not a stroke");
+    ck::PokeCounter pc;
+    const bool p1 = pc.poke(1000), p2 = pc.poke(1500), p3 = pc.poke(2000);
+    expect(!p1 && !p2 && p3, "three quick pokes tickle");
+    const bool s1 = pc.poke(10000), s2 = pc.poke(11500), s3 = pc.poke(13000);
+    expect(!s1 && !s2 && !s3, "slow pokes do not tickle");
+    float lx, ly;
+    ck::keeperLookAt(0, ck::TFT_H - 1, 0, lx, ly);
+    expect(lx < -0.5f && ly > 0.5f, "a finger at the bottom left: looks down and left");
+    ck::keeperLookAt(ck::TFT_W - 1, 0, 0, lx, ly);
+    expect(lx > 0.5f && ly < 0, "a finger at the top right: looks up and right");
+    expect(lx * lx + ly * ly <= 1.0001f, "the look stays inside the eye");
+    // The quiz on the panel: one candidate per big line (the panel starts
+    // at FRAME_Y; lines at rows 12, 27, 42 of the 128x64 screen, 14 tall).
+    const int cx = ck::TFT_W / 2;
+    expect(ck::checkChoiceAt(cx, ck::FRAME_Y + 2 * 13) == 0, "a tap on line A picks A");
+    expect(ck::checkChoiceAt(cx, ck::FRAME_Y + 2 * 30) == 1, "a tap on line B picks B");
+    expect(ck::checkChoiceAt(cx, ck::FRAME_Y + 2 * 55) == 2, "a tap on line C picks C");
+    expect(ck::checkChoiceAt(cx, ck::FRAME_Y + 2 * 26 + 1) == -1, "between two lines picks nothing");
+    expect(ck::checkChoiceAt(cx, ck::FRAME_Y + 2 * 5) == -1, "the title picks nothing");
+    expect(ck::checkChoiceAt(20, 20) == -1, "outside the panel picks nothing");
+    expect(ck::swipeOf(250, 150, 120, 165) == -1, "a swipe to the left");
+    expect(ck::swipeOf(60, 150, 200, 130) == 1, "a swipe to the right");
+    expect(ck::swipeOf(100, 150, 130, 150) == 0, "too short for a swipe");
+    expect(ck::swipeOf(100, 60, 160, 200) == 0, "mostly downwards is no swipe");
   }
 
   // The high-fee rule: above 10^16 wei.
@@ -823,6 +918,8 @@ bool parseArgs(int argc, char** argv, Options& o) {
       o.samplesDir = argv[++i];
     } else if (a == "--display") {
       o.display = true;
+    } else if (a == "--radio") {
+      o.radio = true;
     } else if (a == "--derive" && i + 1 < argc) {
       o.deriveHex = argv[++i];
     } else {
@@ -841,6 +938,7 @@ int main(int argc, char** argv) {
   if (!opt.samplesDir.empty()) return renderSamples(opt.samplesDir);
 
   HostPlatform platform(opt.statePath);
+  platform.wired = !opt.radio;
   if (!opt.deriveHex.empty()) return deriveMode(platform, opt.deriveHex);
   auto device = std::make_unique<ck::Device>(platform, opt.config);
   const bool screen = !opt.screenDir.empty() || opt.display;
@@ -899,6 +997,14 @@ int main(int argc, char** argv) {
         platform.sendLine(screenJson(*device).c_str());
       } else if (line == "!disconnect") {
         device->onDisconnect();
+        device->onConnect();
+      } else if (line.rfind("!pick ", 0) == 0) {
+        device->answerOnScreen(static_cast<uint8_t>(atoi(line.c_str() + 6)));
+      } else if (line == "!back") {
+        device->pageBack();
+      } else if (line == "!radio" || line == "!cable") {
+        device->onDisconnect();
+        platform.wired = line == "!cable";
         device->onConnect();
       } else if (line == "!reboot") {
         platform.reboot();

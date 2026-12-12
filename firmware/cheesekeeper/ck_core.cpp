@@ -872,6 +872,7 @@ void Device::cmdProvision(int32_t id, const char* authHex, const char* unwrapHex
                           const char* keyHex, const char* pubHex, const char* phoneHex,
                           const char* share) {
   if (provisioned_) return sendError(id, "already_provisioned");
+  if (!p_.wiredLink()) return sendError(id, "cable_only");
   if (setup_.active) return sendError(id, "busy");
   uint8_t probe[KEY_LEN];
   // The phone's pairing key must be a valid P-256 point (ECDH rejects others).
@@ -919,6 +920,25 @@ uint32_t Device::randomBelow(uint32_t n) {
 
 void Device::endSetup() { secureZero(&setup_, sizeof(setup_)); }
 
+// The words the quiz asks for: CHECK_WORDS different ones, in order.
+void Device::drawPositions() {
+  for (uint8_t i = 0; i < CHECK_WORDS; i++) {
+    bool taken;
+    do {
+      setup_.pos[i] = static_cast<uint8_t>(randomBelow(MNEMONIC_WORDS));
+      taken = false;
+      for (uint8_t j = 0; j < i; j++) taken = taken || setup_.pos[j] == setup_.pos[i];
+    } while (taken);
+  }
+  for (uint8_t i = 1; i < CHECK_WORDS; i++) {  // insertion sort: three numbers
+    for (uint8_t j = i; j > 0 && setup_.pos[j - 1] > setup_.pos[j]; j--) {
+      const uint8_t t = setup_.pos[j];
+      setup_.pos[j] = setup_.pos[j - 1];
+      setup_.pos[j - 1] = t;
+    }
+  }
+}
+
 // Three candidates for the current question, the right one at a random place.
 void Device::newQuestion() {
   const uint16_t right = setup_.words[setup_.pos[setup_.answered]];
@@ -942,6 +962,7 @@ void Device::newQuestion() {
 void Device::cmdGenerate(int32_t id, const char* authHex, const char* unwrapHex,
                          const char* phoneHex, const char* share, const char* entropyHex) {
   if (provisioned_) return sendError(id, "already_provisioned");
+  if (!p_.wiredLink()) return sendError(id, "cable_only");
   // The words can only be shown on the device's own screen.
   if (!display_) return sendError(id, "no_display");
   endSetup();  // a new request starts over with new words
@@ -983,15 +1004,7 @@ void Device::cmdGenerate(int32_t id, const char* authHex, const char* unwrapHex,
     endSetup();
     return sendError(id, "crypto_error");
   }
-  s.pos[0] = static_cast<uint8_t>(randomBelow(MNEMONIC_WORDS));
-  do {
-    s.pos[1] = static_cast<uint8_t>(randomBelow(MNEMONIC_WORDS));
-  } while (s.pos[1] == s.pos[0]);
-  if (s.pos[1] < s.pos[0]) {
-    uint8_t t = s.pos[0];
-    s.pos[0] = s.pos[1];
-    s.pos[1] = t;
-  }
+  drawPositions();
   s.active = true;
   s.page = 0;
   s.answered = 0;
@@ -1027,27 +1040,62 @@ void Device::cmdConfirm(int32_t id, int32_t question, int32_t pick) {
   // The letters mean something only while the device shows them.
   if (setup_.page != BACKUP_PAGES) return sendError(id, "not_shown");
   if (pick < 0 || pick >= CHECK_CHOICES) return sendError(id, "bad_param");
-  setup_.touched = p_.nowMs();
-  if (static_cast<uint8_t>(pick) != setup_.answer) {
-    // Back to the words, and the same question later with new candidates.
-    setup_.page = 0;
-    newQuestion();
-    note("wrong_word");
-    return sendError(id, "wrong_word");
-  }
-  setup_.answered++;
+  const char* err = quizAnswer(static_cast<uint8_t>(pick));
+  if (err != nullptr) return sendError(id, err);
   const bool done = setup_.answered >= CHECK_WORDS;
-  if (!done) newQuestion();
   doc["done"] = done;
   if (!done) doc["next"] = setup_.answered + 1;
   serializeJson(doc, out, sizeof(out));
   emit(out);
 }
 
+// The user picked candidate `pick` for the question on the screen, in the
+// app or on the touch screen. nullptr when it was right, else the error.
+const char* Device::quizAnswer(uint8_t pick) {
+  setup_.touched = p_.nowMs();
+  if (pick != setup_.answer) {
+    // Guessing does not get past the quiz: a wrong answer starts it over
+    // (other words asked, after the words again), and CHECK_TRIES of them
+    // throw the phrase away, so the user starts again with new words.
+    if (++setup_.wrong >= CHECK_TRIES) {
+      endSetup();
+      note("backup_failed");
+      return "backup_failed";
+    }
+    setup_.answered = 0;
+    setup_.page = 0;
+    drawPositions();
+    newQuestion();
+    note("wrong_word");
+    return "wrong_word";
+  }
+  setup_.answered++;
+  if (setup_.answered < CHECK_WORDS) newQuestion();
+  return nullptr;
+}
+
+int Device::answerOnScreen(uint8_t pick) {
+  if (pending_ != Pending::None || !setup_.active || setup_.answered >= CHECK_WORDS ||
+      setup_.page != BACKUP_PAGES || pick >= CHECK_CHOICES) {
+    return -1;
+  }
+  const char* err = quizAnswer(pick);
+  if (err == nullptr) return 0;
+  return strcmp(err, "wrong_word") == 0 ? 1 : 2;
+}
+
+void Device::pageBack() {
+  if (pending_ != Pending::None || !setup_.active || setup_.answered >= CHECK_WORDS) return;
+  if (setup_.page > 0 && setup_.page < BACKUP_PAGES) setup_.page--;
+  setup_.touched = p_.nowMs();
+  notice_ = nullptr;
+}
+
 // Backup checked: store the wallet after the usual pairing prompt.
 void Device::cmdFinish(int32_t id) {
   if (!setup_.active) return sendError(id, "no_setup");
   if (setup_.answered < CHECK_WORDS) return sendError(id, "not_checked");
+  if (!p_.wiredLink()) return sendError(id, "cable_only");
   memcpy(pendingAuth_, setup_.auth, KEY_LEN);
   memcpy(pendingUnwrap_, setup_.unwrap, KEY_LEN);
   memcpy(pendingKey_, setup_.account.priv, KEY_LEN);

@@ -604,7 +604,8 @@ const NoticeText NOTICES[] = {
     {"policy_set", "CHANGED", nullptr},
     {"paired", "PAIRED", "The wallet is set up. Only your phone can talk to this device."},
     {"erased", "ERASED", "The wallet key is gone from this device."},
-    {"wrong_word", "WRONG", "Not that one. Press BOOT and read your words again."},
+    {"wrong_word", "WRONG", "Not that one. Read your words again: the quiz starts over."},
+    {"backup_failed", "WORDS GONE", "Three wrong answers: those words are thrown away. Start again."},
     {"setup_expired", "TIMED OUT", "Setup took too long: nothing was stored. Start again."},
     {"wiped", "ERASED", "Too many wrong passwords: the wallet key is gone."},
     {"button_timeout", "TIMED OUT", "No button press. Nothing was signed or changed."},
@@ -690,7 +691,7 @@ void idleScreen(const Status& st, const UiExtras& ex, Canvas& c) {
   const char* link = st.session       ? "Phone connected."
                      : st.connected   ? "Phone connecting..."
                      : st.provisioned ? waiting
-                                      : "Set me up in the app.";
+                                      : "Plug in USB to set up";
   char cooling[32];
   if (st.coolMsLeft > 0) {  // whole minutes: the idle screen stays still
     snprintf(cooling, sizeof(cooling), "Cooling off: %u min",
@@ -710,6 +711,8 @@ void idleScreen(const Status& st, const UiExtras& ex, Canvas& c) {
     snprintf(log, sizeof(log), "log %02X%02X%02X%02X", st.logHead[0], st.logHead[1],
              st.logHead[2], st.logHead[3]);
     c.print(SCREEN_W - textWidth(log), 55, log);
+  } else if (!st.provisioned) {
+    c.print(0, 55, "Bluetooth after setup");
   } else if (ex.name) {
     c.print(0, 55, ex.name);
   }

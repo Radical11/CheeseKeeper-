@@ -60,7 +60,8 @@ constexpr int TIMEBAR_Y = FRAME_Y + SCREEN_H * FRAME_SCALE + 2;
 constexpr int TIMEBAR_W = SCREEN_W * FRAME_SCALE;
 constexpr int TIMEBAR_H = 3;
 
-enum class Mood : uint8_t { Idle, Watching, Thinking, Shy, Alarmed, Happy, Sleepy };
+// Laugh (tickled) and Purr (stroked) only come from touch play.
+enum class Mood : uint8_t { Idle, Watching, Thinking, Shy, Alarmed, Happy, Sleepy, Laugh, Purr };
 
 constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
   return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
@@ -102,6 +103,35 @@ void renderKeeper(uint16_t* buf, int rows, Mood m, float lookX, float lookY, flo
 // The part of the Keeper that changes when only its eyes move or blink.
 void keeperEyeBox(int& x0, int& y0, int& x1, int& y1);
 
+// Where the pupils point (-1..1) to look at a touch at (x, y) on the screen,
+// with the Keeper lifted by `lift` pixels.
+void keeperLookAt(int x, int y, int lift, float& lookX, float& lookY);
+
+// Stroking the Keeper: a finger going back and forth across it.
+class StrokeDetector {
+ public:
+  void start(int x);
+  // True once the finger has turned back twice, each way at least
+  // STROKE_MIN_PX (and from then on until the next start).
+  bool move(int x);
+
+ private:
+  int lastX_ = 0, dir_ = 0, flips_ = 0, since_ = 0;
+};
+constexpr int STROKE_MIN_PX = 8;
+
+// Three pokes within TICKLE_MS of each other make a tickle.
+class PokeCounter {
+ public:
+  // True on the poke that makes it a tickle (the count starts again).
+  bool poke(uint32_t now);
+
+ private:
+  uint32_t last_ = 0;
+  uint8_t count_ = 0;
+};
+constexpr uint32_t TICKLE_MS = 1300;
+
 // One row (0..63) of the 128x64 screen at FRAME_SCALE: SCREEN_W * 2 pixels,
 // coloured by the row's style.
 void frameRow(const Canvas& c, int y, const InkSet& ink, uint16_t* out);
@@ -132,6 +162,8 @@ enum class Side : uint8_t {
   // Decoration.
   Zzz,     // dozing: no phone connected
   Bubble,  // the Keeper says something (it was poked)
+  Hearts,  // hearts float up (it is being stroked or hugged)
+  Snack,   // a cheese crumb to feed it: tap it
   Warn,    // factory-reset hold, fault
 };
 
@@ -150,7 +182,12 @@ struct Chrome {
 
 constexpr uint32_t ANIM_MS = 40;      // 25 frames a second while animating
 constexpr uint16_t FX_FRAMES = 50;    // confetti lasts two seconds
-constexpr int BUBBLE_PHRASES = 8;
+constexpr int BUBBLE_PHRASES = 13;
+// Phrases for touch play (indexes into the bubble's phrase list).
+constexpr uint8_t BUBBLE_TICKLE = 4;
+constexpr uint8_t BUBBLE_HUG = 8;
+constexpr uint8_t BUBBLE_NOM = 9;  // 9..11: said in turn when fed
+constexpr uint8_t BUBBLE_TAP = 12;  // the quiz on the touch screen
 
 // `touch`: a calibrated touch panel is fitted (buttons instead of hints).
 Chrome chromeFor(const Status& st, const UiExtras& ex, bool touch);
@@ -167,6 +204,19 @@ void renderTimeBar(const Chrome& ch, uint16_t* row);
 // Where a touch landed.
 enum class Zone : uint8_t { None, Left, Right, Keeper, Panel };
 Zone zoneAt(int x, int y);
+
+// The backup quiz on the panel: which candidate (0 = A) a touch at (x, y)
+// is on, or -1 between or outside them (ck_ui.cpp checkScreen: one big
+// line each, 15 rows apart from row 12).
+int checkChoiceAt(int x, int y);
+
+// A horizontal swipe from (x0, y0) to (x1, y1): -1 to the left, 1 to the
+// right, 0 neither (too short, or more up/down than across).
+int swipeOf(int x0, int y0, int x1, int y1);
+constexpr int SWIPE_MIN_PX = 50;
+
+// Holding a finger still on the Keeper this long is a hug.
+constexpr uint32_t HUG_MS = 800;
 
 // The whole picture (TFT_W x TFT_H RGB565), for the simulator and tests.
 // lift: how far the Keeper hops (pixels up; negative: hidden behind the panel).

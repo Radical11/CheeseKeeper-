@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -372,4 +373,158 @@ class _CheeseBarPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_CheeseBarPainter old) => old.value != value;
+}
+
+/// What the Keeper says when it is played with (null: let the page decide).
+String? keeperPlayLine(KeeperPlay play) => switch (play) {
+      KeeperPlay.poke => null,
+      KeeperPlay.tickle => 'Hehe! Stop, stop, that tickles!',
+      KeeperPlay.pet => 'Mmm… purrr. More of that, please.',
+      KeeperPlay.hug => 'Aww, a hug! Want to try on a hat?',
+      KeeperPlay.sleep => 'Zzz… poke me if you need me.',
+      KeeperPlay.wake => "Huh? I'm up! I was guarding. With my eyes closed.",
+    };
+
+/// For a page whose Keeper answers play with a line in its speech bubble
+/// ([keeperSaid], for four seconds; "Zzz" until it wakes up).
+mixin KeeperChatter<T extends StatefulWidget> on State<T> {
+  String? keeperSaid;
+  Timer? _saidTimer;
+
+  void onKeeperPlay(KeeperPlay play) {
+    final line = keeperPlayLine(play);
+    if (line == null || !mounted) return;
+    _saidTimer?.cancel();
+    setState(() => keeperSaid = line);
+    if (play == KeeperPlay.sleep) return;
+    _saidTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted) setState(() => keeperSaid = null);
+    });
+  }
+
+  /// Forgets the line (call inside setState).
+  void hushKeeper() {
+    _saidTimer?.cancel();
+    keeperSaid = null;
+  }
+
+  @override
+  void dispose() {
+    _saidTimer?.cancel();
+    super.dispose();
+  }
+}
+
+/// Gives the Keeper [hat] for doing the safe thing; says so if it is new.
+Future<void> awardHat(BuildContext context, KeeperHat hat) async {
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  if (!await KeeperCloset.instance.earn(hat)) return;
+  messenger?.showSnackBar(SnackBar(
+    content: Text('New hat! The Keeper earned a ${hat.title.toLowerCase()}. '
+        'Hold the Keeper on the home screen to change hats.'),
+  ));
+}
+
+/// The hat closet: try on the hats earned so far, see how to earn the rest.
+Future<void> showKeeperCloset(BuildContext context) {
+  KeeperCloset.instance.load();
+  return showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    backgroundColor: CkColors.rind,
+    builder: (context) => ListenableBuilder(
+      listenable: KeeperCloset.instance,
+      builder: (context, _) {
+        final closet = KeeperCloset.instance;
+        final theme = Theme.of(context);
+        final count = closet.earned.length;
+        return SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Padding(
+                padding: EdgeInsets.only(top: 18, bottom: 4),
+                child: Keeper(size: 132, mood: KeeperMood.happy, playful: true),
+              ),
+              Text('Hat closet', style: theme.textTheme.titleLarge),
+              const SizedBox(height: 4),
+              Text(
+                count == 0
+                    ? 'No hats yet. Do the safe thing and the Keeper earns one.'
+                    : '$count of ${KeeperHat.values.length} hats earned. Tap one to wear it.',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium?.copyWith(color: CkColors.parchment),
+              ),
+              const SizedBox(height: 16),
+              GridView.count(
+                crossAxisCount: 2,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                childAspectRatio: 1.25,
+                children: [
+                  for (final hat in KeeperHat.values) _HatTile(hat: hat, closet: closet),
+                ],
+              ),
+              if (closet.worn != null)
+                TextButton(onPressed: () => closet.wear(null), child: const Text('Take the hat off')),
+            ]),
+          ),
+        );
+      },
+    ),
+  );
+}
+
+class _HatTile extends StatelessWidget {
+  const _HatTile({required this.hat, required this.closet});
+  final KeeperHat hat;
+  final KeeperCloset closet;
+
+  @override
+  Widget build(BuildContext context) {
+    final have = closet.earned.contains(hat);
+    final on = closet.worn == hat;
+    return Semantics(
+      button: have,
+      selected: on,
+      label: have ? hat.title : '${hat.title}, locked. ${hat.howTo}',
+      child: Material(
+        color: on ? CkColors.cheddar.withValues(alpha: 0.16) : CkColors.rindHigh,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(color: on ? CkColors.cheddar : CkColors.rindEdge, width: on ? 2 : 1),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: have ? () => closet.wear(on ? null : hat) : null,
+          child: ExcludeSemantics(
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                Opacity(
+                  opacity: have ? 1 : 0.3,
+                  child: Keeper(size: 64, hat: hat, mood: on ? KeeperMood.happy : KeeperMood.idle),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  have ? hat.title : hat.howTo,
+                  textAlign: TextAlign.center,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: have ? 14 : 12,
+                    height: 1.25,
+                    fontWeight: have ? FontWeight.w700 : FontWeight.w500,
+                    color: have ? CkColors.brie : CkColors.parchment,
+                  ),
+                ),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

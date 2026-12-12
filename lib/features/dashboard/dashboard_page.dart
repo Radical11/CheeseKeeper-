@@ -27,7 +27,7 @@ class DashboardPage extends StatefulWidget {
   State<DashboardPage> createState() => _DashboardPageState();
 }
 
-class _DashboardPageState extends State<DashboardPage> {
+class _DashboardPageState extends State<DashboardPage> with KeeperChatter {
   List<AssetBalance> _assets = [];
   String? _error;
   List<WalletTransaction> _recent = [];
@@ -40,6 +40,7 @@ class _DashboardPageState extends State<DashboardPage> {
     super.initState();
     _load();
   }
+
 
   Future<void> _load() async {
     final address = context.read<WalletSession>().address;
@@ -137,6 +138,7 @@ class _DashboardPageState extends State<DashboardPage> {
     final net = ChainService.network;
     if (_error != null) return "I can't reach the network. Pull down to try again.";
     if (_loading && _assets.isEmpty) return 'Counting your cheese…';
+    if (keeperSaid != null) return keeperSaid!;
     if (_tip >= 0) return keeperTips[_tip % keeperTips.length];
     if (eth == BigInt.zero && (net.isLocal || net.faucet != null)) return 'Empty cellar! Free test ETH is below.';
     return '${greeting()} All locked up tight.';
@@ -179,7 +181,17 @@ class _DashboardPageState extends State<DashboardPage> {
                 child: OverflowBox(
                   alignment: Alignment.topCenter,
                   maxHeight: 116 / KeeperPainter.aspect,
-                  child: Keeper(size: 116, mood: mood, playful: true, onPoke: () => setState(() => _tip++)),
+                  child: Keeper(
+                    size: 116,
+                    mood: mood,
+                    playful: true,
+                    onPoke: () => setState(() {
+                      hushKeeper();
+                      _tip++;
+                    }),
+                    onPlay: onKeeperPlay,
+                    onHold: () => showKeeperCloset(context),
+                  ),
                 ),
               ),
             ),

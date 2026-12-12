@@ -22,8 +22,10 @@ how to harden it. Wire-level details are in [PROTOCOL.md](PROTOCOL.md).
 
 **Created on the device (recommended, firmware 4.2 with a screen):** the
 CheeseKeeper makes the recovery phrase from its own hardware random generator,
-shows it only on its screen, checks your paper copy with two questions whose
-answers are letters (A/B/C), derives the key and stores it. The phone never
+shows it only on its screen, checks your paper copy with three questions whose
+answers are letters (A/B/C), derives the key and stores it. A wrong answer
+starts the quiz over with other words, and three wrong answers throw the
+phrase away, so the check cannot be passed by guessing. The phone never
 holds the phrase or the private key, not even during setup, so malware on the
 phone at setup time learns nothing it could use later.
 
@@ -52,6 +54,16 @@ kind of wallet you have.
 | The recovery phrase | Everything. Keep it offline |
 
 ## Design choices
+
+- **Paired over the cable, used over the radio.** A device that is not set
+  up keeps Bluetooth off and refuses to pair on any link but its USB cable
+  (`cable_only`), so the first key exchange (the device identity the phone
+  pins, the phone's pairing key) never crosses the air. Every later session
+  over Bluetooth is checked against both keys.
+- **The backup quiz cannot be guessed.** Three questions, each with three
+  candidates; a wrong answer starts the quiz over with other words, and the
+  third throws the phrase away. With a touch screen the answers are tapped
+  on the device, so the phone learns nothing about them.
 
 - **The device makes the wallet.** With a screen, the seed comes from the
   ESP32's hardware random generator; the phone's 32 random bytes are mixed in

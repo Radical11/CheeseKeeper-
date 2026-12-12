@@ -3,8 +3,6 @@ import 'package:provider/provider.dart';
 
 import '../../core/device/ck_protocol.dart';
 import '../../core/device/device_manager.dart';
-import '../../core/device/serial_transport.dart';
-import '../../core/device/simulated_device.dart';
 import '../../core/services/wallet_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../../widgets/device_widgets.dart';
@@ -21,7 +19,7 @@ class LoginPage extends StatefulWidget {
   State<LoginPage> createState() => _LoginPageState();
 }
 
-class _LoginPageState extends State<LoginPage> {
+class _LoginPageState extends State<LoginPage> with KeeperChatter {
   final _password = TextEditingController();
   final _focus = FocusNode();
   String? _error;
@@ -54,6 +52,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   String get _bubble => switch (_mood) {
+        KeeperMood.watching when keeperSaid != null => keeperSaid!,
         KeeperMood.thinking => 'Waking up your CheeseKeeper…',
         KeeperMood.shy => "I'm not looking!",
         KeeperMood.alarmed => "Hmm, that didn't work. More below.",
@@ -100,31 +99,6 @@ class _LoginPageState extends State<LoginPage> {
     }
   }
 
-  /// Connects over the cable first; the password step then uses it.
-  Future<void> _useUsb() async {
-    final session = context.read<WalletSession>();
-    final dm = context.read<DeviceManager>();
-    final record = session.record;
-    if (record == null) return;
-    try {
-      final port = await SerialTransport.choose(); // first: the port list needs this click
-      if (port == null || !mounted) return;
-      setState(() {
-        _busy = true;
-        _error = null;
-        _status = 'Saying hi over the cable…';
-      });
-      await dm.connectUsb(port, pin: record.deviceIdentity, pairing: record.pairingKey);
-      if (mounted) setState(() => _status = 'Connected over USB. Now your password.');
-    } on CkDeviceException catch (e) {
-      if (mounted) setState(() => _error = e.message);
-    } catch (e) {
-      if (mounted) setState(() => _error = e.toString());
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
   Future<void> _startOver() async {
     final ok = await showDialog<bool>(
       context: context,
@@ -163,7 +137,7 @@ class _LoginPageState extends State<LoginPage> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 420),
               child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                Center(child: Keeper(size: 150, mood: _mood, playful: true)),
+                Center(child: Keeper(size: 150, mood: _mood, playful: true, onPlay: onKeeperPlay)),
                 const SizedBox(height: 8),
                 Center(child: SpeechBubble(_bubble, tailSide: AxisDirection.up)),
                 const SizedBox(height: 18),
@@ -171,8 +145,8 @@ class _LoginPageState extends State<LoginPage> {
                 const SizedBox(height: 10),
                 Center(child: AddressPill(addr)),
                 const SizedBox(height: 10),
-                Text('Keep ${record?.deviceName ?? 'your CheeseKeeper'} switched on and nearby, and '
-                    'press its BOOT button: it shows itself for a minute after a press. It checks '
+                Text('Keep your CheeseKeeper switched on and nearby. If the app cannot find it, tap '
+                    'its screen or press BOOT: it shows itself over Bluetooth for a minute. It checks '
                     'your password, not this phone.',
                     textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
                 const SizedBox(height: 24),
@@ -203,16 +177,6 @@ class _LoginPageState extends State<LoginPage> {
                   Text(_status!, textAlign: TextAlign.center),
                 ],
                 if (_error != null) ...[const SizedBox(height: 16), MessageBanner(_error!)],
-                if (SerialTransport.supported &&
-                    record?.deviceId != SimulatedDevice.simulatorId &&
-                    !context.watch<DeviceManager>().isUsb) ...[
-                  const SizedBox(height: 8),
-                  TextButton.icon(
-                    onPressed: _busy ? null : _useUsb,
-                    icon: const Icon(Icons.usb),
-                    label: const Text('Use a USB cable'),
-                  ),
-                ],
                 const SizedBox(height: 24),
                 TextButton(
                   onPressed: _busy ? null : _startOver,

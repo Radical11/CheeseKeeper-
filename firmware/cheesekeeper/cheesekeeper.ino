@@ -218,6 +218,8 @@ class Esp32Platform : public ck::Platform {
     Serial.println("[ck] Press BOOT to sign (hold it for a LOOKALIKE), or wait 30 s to refuse.");
   }
 
+  bool wiredLink() override { return usbLinkActive(); }
+
   void sendLine(const char* line) override {
     if (usbLinkActive()) {
       // One write per line, so a log line from another task cannot land in
@@ -259,8 +261,10 @@ static ck::Device device(platform, makeConfig());
 
 // ----------------------------------------------------- radio visibility --
 //
-// A set-up device advertises only on demand (see CK_ADV_ON_DEMAND), each
-// time from a fresh random address (CK_BLE_RANDOM_ADDRESS).
+// A device that is not set up keeps the radio silent: it is paired over the
+// USB cable only. A set-up device advertises only on demand (see
+// CK_ADV_ON_DEMAND), each time from a fresh random address
+// (CK_BLE_RANDOM_ADDRESS).
 
 static bool bleReady = false;
 static bool linkUp = false;       // a phone is connected over Bluetooth
@@ -279,7 +283,7 @@ static void newAddress() {
 }
 
 static void startAdvertising(const char* why) {
-  if (!bleReady || advertising || linkUp || usbActive) return;
+  if (!bleReady || advertising || linkUp || usbActive || !device.provisioned()) return;
   newAddress();
   BTStatus st = BLE.startAdvertising();
   advertising = static_cast<bool>(st);
@@ -306,12 +310,16 @@ static void updateVisibility(uint32_t now) {
     stopAdvertising();
     return;
   }
-#if CK_ADV_ON_DEMAND
-  if (!device.provisioned()) {
-    startAdvertising("not set up");  // setup must find it without a press
-  } else if (advertising && static_cast<int32_t>(now - advUntil) >= 0) {
-    stopAdvertising();
+  if (!device.provisioned()) {  // wiped or reset: silent until paired again
+    if (advertising) {
+      BLE.stopAdvertising();
+      advertising = false;
+      Serial.println("[ck] Bluetooth off: not set up (pair over the USB cable)");
+    }
+    return;
   }
+#if CK_ADV_ON_DEMAND
+  if (advertising && static_cast<int32_t>(now - advUntil) >= 0) stopAdvertising();
 #else
   startAdvertising("always");
 #endif
@@ -356,10 +364,27 @@ static uint32_t pageShiftMs = 0;    // taps on the panel turn a payment's pages
 static uint32_t lastPromptElapsed = 0;
 
 // The Keeper's antics: rising from behind the panel at power-up, hopping
-// when a signature goes out, giggling when poked.
+// when a signature goes out, giggling when poked, laughing when tickled
+// (three quick pokes), purring when stroked, blushing in a hug (a finger
+// held still on it), looking at your finger, and asking for cheese: after
+// some play a crumb pops up beside it now and then; tap it to feed it.
+// Play happens only on the idle screen and never answers anything.
 static uint32_t riseStart = 0;
 static uint32_t hopStart = 0;
 static uint32_t giggleUntil = 0;
+static uint32_t laughUntil = 0;
+static uint32_t purrUntil = 0;
+static uint32_t hugUntil = 0;
+static uint32_t chompUntil = 0;
+static uint32_t lastPlay = 0;       // last play on the idle screen (snacks follow it)
+static uint32_t snackUntil = 0;     // a crumb is showing until then
+static uint32_t nextSnack = 0;
+static int8_t snackSide = -1;       // 0 left, 1 right, -1 none
+static uint8_t snacks = 0;          // eaten since power-up
+static uint32_t touchLookUntil = 0;
+static float touchLookX = 0, touchLookY = 0;
+static ck::PokeCounter pokes;
+static ck::StrokeDetector stroke;
 static uint8_t bubbleWord = 0;
 static uint32_t fxStart = 0;        // confetti
 static uint32_t lastNoticeAt = 0;
@@ -392,10 +417,16 @@ static int keeperLift(uint32_t now) {
 static uint32_t nextBlink = 3000, blinkEnd = 0, nextGlance = 2000;
 static float glanceX = 0, glanceY = 0;
 
+static bool before(uint32_t now, uint32_t until) { return static_cast<int32_t>(until - now) > 0; }
+
 static void animateKeeper(uint32_t now, ck::Mood mood, int lift) {
   float lx, ly;
   ck::defaultLook(mood, lx, ly);
-  if (mood == ck::Mood::Idle) {
+  if (before(now, touchLookUntil) && mood != ck::Mood::Shy && mood != ck::Mood::Thinking) {
+    lx = touchLookX, ly = touchLookY;  // eyes on your finger
+  } else if (snackSide >= 0 && before(now, snackUntil)) {
+    lx = snackSide == 0 ? -0.85f : 0.85f, ly = 0.25f;  // eyes on the cheese
+  } else if (mood == ck::Mood::Idle) {
     if (static_cast<int32_t>(now - nextGlance) >= 0) {
       static const float spots[][2] = {{0, 0}, {-0.75f, 0.15f}, {0.75f, 0.1f}, {0.35f, -0.55f}, {-0.3f, 0.65f}, {0, 0}};
       const auto& s = spots[esp_random() % (sizeof(spots) / sizeof(spots[0]))];
@@ -405,7 +436,7 @@ static void animateKeeper(uint32_t now, ck::Mood mood, int lift) {
     lx = glanceX, ly = glanceY;
   }
   float blink = 0;
-  if (mood != ck::Mood::Shy && mood != ck::Mood::Happy) {
+  if (mood != ck::Mood::Shy && mood != ck::Mood::Happy && mood != ck::Mood::Laugh && mood != ck::Mood::Purr) {
     if (static_cast<int32_t>(now - nextBlink) >= 0) {
       blinkEnd = now + 140;
       nextBlink = now + 2200 + esp_random() % 3600;
@@ -413,6 +444,33 @@ static void animateKeeper(uint32_t now, ck::Mood mood, int lift) {
     if (static_cast<int32_t>(blinkEnd - now) > 0) blink = 1;
   }
   tft.drawKeeper(mood, lx, ly, blink, lift);
+}
+
+// The snack game: after play on the idle screen a crumb pops up beside the
+// Keeper every so often, for a few seconds. Anything else on the screen
+// (a request, a message) takes it away.
+static void updateSnack(uint32_t now, bool quiet, ck::Chrome& ch) {
+  if (!quiet || !touchReady) {
+    snackSide = -1;
+    return;
+  }
+  if (snackSide >= 0 && !before(now, snackUntil)) {
+    snackSide = -1;  // too slow: it is gone
+    nextSnack = now + 5000 + esp_random() % 6000;
+  }
+  const bool playing = lastPlay != 0 && now - lastPlay < 60000;
+  if (snackSide < 0 && playing && !before(now, nextSnack) && !before(now, hugUntil) && !before(now, chompUntil)) {
+    snackSide = static_cast<int8_t>(esp_random() & 1);
+    if (snackSide == 1 && ch.right != ck::Side::Empty) snackSide = 0;
+    snackUntil = now + 6000;
+  }
+  if (snackSide == 0 && ch.left == ck::Side::Empty) ch.left = ck::Side::Snack;
+  if (snackSide == 1 && ch.right == ck::Side::Empty) ch.right = ck::Side::Snack;
+}
+
+static bool snackAt(ck::Zone z, uint32_t now) {
+  if (snackSide < 0 || !before(now, snackUntil)) return false;
+  return z == (snackSide == 0 ? ck::Zone::Left : ck::Zone::Right);
 }
 
 static ck::UiExtras makeExtras(uint32_t now, uint32_t resetHoldLeft) {
@@ -463,10 +521,23 @@ static void updateScreen(uint32_t now, uint32_t resetHoldLeft) {
     }
     ck::Mood face = mood;
     const bool quiet = st.prompt == ck::Prompt::None && !(st.notice != nullptr && st.noticeAgeMs < ck::NOTICE_MS);
-    if (quiet && static_cast<int32_t>(giggleUntil - now) > 0) {
-      ch.right = ck::Side::Bubble;  // "Hehe!"
+    updateSnack(now, quiet, ch);
+    if (quiet && before(now, hugUntil)) {
+      ch.left = ck::Side::Hearts;
+      ch.right = ck::Side::Bubble;  // "Aww, hug!"
+      ch.bubble = ck::BUBBLE_HUG;
+      face = ck::Mood::Purr;
+    } else if (quiet && before(now, purrUntil)) {
+      ch.right = ck::Side::Hearts;
+      face = ck::Mood::Purr;
+    } else if (quiet && before(now, chompUntil)) {
+      ch.right = ck::Side::Bubble;  // "Nom nom!"
       ch.bubble = bubbleWord;
       face = ck::Mood::Happy;
+    } else if (quiet && before(now, giggleUntil)) {
+      ch.right = ck::Side::Bubble;  // "Hehe!"
+      ch.bubble = bubbleWord;
+      face = before(now, laughUntil) ? ck::Mood::Laugh : ck::Mood::Happy;
     }
     tft.drawChrome(ch);
     const int lift = keeperLift(now);
@@ -752,6 +823,11 @@ static struct {
   ck::Side side;  // the button it went down on
   uint32_t downAt;
   bool holding;   // holding OK for a lookalike / high fee
+  bool petting;   // stroking the Keeper
+  bool hugged;    // a finger held still on the Keeper
+  bool swipeable; // the recovery phrase: a swipe turns its pages
+  int8_t pick;    // the quiz: the candidate it went down on (-1 none)
+  int downX, downY, lastX, lastY;
 } tp = {};
 
 static bool touchButton(ck::Side s) { return s != ck::Side::Empty && s <= ck::Side::Words; }
@@ -762,12 +838,22 @@ static ck::Side sideAt(const ck::Chrome& ch, ck::Zone z) {
 
 static bool armed(const ck::Status& st) { return st.promptElapsedMs >= CK_TOUCH_ARM_MS; }
 
+static void lookAtTouch(int x, int y, uint32_t now) {
+  ck::keeperLookAt(x, y, 0, touchLookX, touchLookY);
+  touchLookUntil = now + 2500;
+}
+
 static void onTouchDown(int x, int y, uint32_t now) {
   const bool wasOff = !panelOn;
   wakeScreen(now);
+  lookAtTouch(x, y, now);
+  stroke.start(x);
   tp = {};
   tp.active = true;
   tp.downAt = now;
+  tp.downX = tp.lastX = x;
+  tp.downY = tp.lastY = y;
+  tp.pick = -1;
   if (wasOff) {  // the first touch only wakes the screen
     tp.swallow = true;
     return;
@@ -776,6 +862,8 @@ static void onTouchDown(int x, int y, uint32_t now) {
   const ck::Status st = device.status();
   const ck::Chrome ch = ck::chromeFor(st, makeExtras(now, 0), true);
   tp.side = sideAt(ch, tp.zone);
+  tp.swipeable = st.prompt == ck::Prompt::Backup;
+  if (st.prompt == ck::Prompt::Check) tp.pick = static_cast<int8_t>(ck::checkChoiceAt(x, y));
   if (touchButton(tp.side)) pressedSide = tp.zone == ck::Zone::Left ? 0 : 1;
   if (tp.side == ck::Side::Hold && armed(st)) {
     device.onButtonPress();
@@ -784,8 +872,26 @@ static void onTouchDown(int x, int y, uint32_t now) {
   }
 }
 
-static void onTouchMove(int x, int y) {
-  if (!tp.active || tp.swallow || ck::zoneAt(x, y) == tp.zone) return;
+static void onTouchMove(int x, int y, uint32_t now) {
+  lookAtTouch(x, y, now);
+  if (!tp.active || tp.swallow) return;
+  tp.lastX = x;
+  tp.lastY = y;
+  if (tp.swipeable) {  // a swipe may cross the whole screen
+    if (ck::zoneAt(x, y) != tp.zone) pressedSide = -1;
+    return;
+  }
+  if (tp.zone == ck::Zone::Keeper) {
+    // Back and forth across the Keeper: it purrs (only on the idle screen).
+    if (stroke.move(x) && device.status().prompt == ck::Prompt::None) {
+      if (!tp.petting) Serial.println("[ck] touch: purr");
+      tp.petting = true;
+      purrUntil = now + 1500;
+      lastPlay = now;
+    }
+    return;
+  }
+  if (ck::zoneAt(x, y) == tp.zone) return;
   // Slid off the button: nothing happens.
   if (tp.holding) {
     device.onButtonRelease();
@@ -807,9 +913,47 @@ static void onTouchUp(int x, int y, uint32_t now) {
     device.onButtonRelease();
     return;
   }
+  if (tp.hugged) return;  // the hug was the answer
+  if (tp.swipeable && device.status().prompt == ck::Prompt::Backup) {
+    const int sw = ck::swipeOf(tp.downX, tp.downY, x, y);
+    if (sw < 0) {
+      Serial.println("[ck] touch: swipe, next words");
+      device.onButtonPress();
+      return;
+    }
+    if (sw > 0) {
+      Serial.println("[ck] touch: swipe, previous words");
+      device.pageBack();
+      return;
+    }
+  }
   const ck::Zone zone = ck::zoneAt(x, y);
   if (zone != tp.zone) return;
   const ck::Status st = device.status();
+  if (st.prompt == ck::Prompt::Check && tp.pick >= 0 && ck::checkChoiceAt(x, y) == tp.pick) {
+    // The quiz answered on the device: the phone learns nothing about it.
+    switch (device.answerOnScreen(static_cast<uint8_t>(tp.pick))) {
+      case 0:
+        Serial.println("[ck] touch: quiz answer right");
+        hopStart = now;
+        break;
+      case 1: Serial.println("[ck] touch: quiz answer wrong: the quiz starts over"); break;
+      case 2: Serial.println("[ck] touch: third wrong answer: the words are thrown away"); break;
+      default: break;
+    }
+    return;
+  }
+  if (st.prompt == ck::Prompt::None && snackAt(zone, now)) {
+    snacks++;
+    snackSide = -1;
+    chompUntil = now + 1600;
+    hopStart = now;
+    lastPlay = now;
+    bubbleWord = static_cast<uint8_t>(ck::BUBBLE_NOM + snacks % 3);
+    nextSnack = now + 7000 + esp_random() % 9000;
+    Serial.printf("[ck] touch: fed the Keeper (snack %u)\n", static_cast<unsigned>(snacks));
+    return;
+  }
   const ck::Chrome ch = ck::chromeFor(st, makeExtras(now, 0), true);
   const ck::Side side = sideAt(ch, zone);
   if (side != tp.side) return;  // the screen changed under the finger
@@ -847,10 +991,18 @@ static void onTouchUp(int x, int y, uint32_t now) {
     return;
   }
   if (st.prompt != ck::Prompt::None) return;
-  if (zone == ck::Zone::Keeper) {  // poked: it giggles
-    giggleUntil = now + 1800;
+  if (zone == ck::Zone::Keeper) {
+    if (tp.petting) return;  // that was a stroke, not a poke
     hopStart = now;
-    bubbleWord = static_cast<uint8_t>(esp_random() % ck::BUBBLE_PHRASES);
+    lastPlay = now;
+    if (pokes.poke(now)) {  // tickled: it laughs
+      laughUntil = giggleUntil = now + 2000;
+      bubbleWord = ck::BUBBLE_TICKLE;  // "Hehe! Tickly"
+    } else {  // poked: it giggles
+      giggleUntil = now + 1800;
+      bubbleWord = static_cast<uint8_t>(esp_random() % 8);  // the greetings
+    }
+    if (lastPlay != 0 && snacks == 0 && nextSnack == 0) nextSnack = now + 4000;  // the first crumb comes soon
     return;
   }
   // Anywhere else on the idle screen: like a short BOOT press.
@@ -869,9 +1021,18 @@ static void pollTouch(uint32_t now) {
   const ck::TouchEvent ev = touchFilter.feed(pressed, x, y);
   switch (ev.type) {
     case ck::TouchEvent::Down: onTouchDown(ev.x, ev.y, now); break;
-    case ck::TouchEvent::Move: onTouchMove(ev.x, ev.y); break;
+    case ck::TouchEvent::Move: onTouchMove(ev.x, ev.y, now); break;
     case ck::TouchEvent::Up: onTouchUp(ev.x, ev.y, now); break;
     default: break;
+  }
+  // A finger held still on the Keeper on the idle screen: a hug.
+  if (tp.active && !tp.swallow && !tp.hugged && !tp.petting && tp.zone == ck::Zone::Keeper &&
+      now - tp.downAt >= ck::HUG_MS && abs(tp.lastX - tp.downX) < 14 && abs(tp.lastY - tp.downY) < 14 &&
+      device.status().prompt == ck::Prompt::None) {
+    tp.hugged = true;
+    hugUntil = now + 2600;
+    lastPlay = now;
+    Serial.println("[ck] touch: hug");
   }
 }
 
@@ -1000,7 +1161,13 @@ static void startTouch() {
   if (!tft.present()) return;
   const ck::Touch::Pins pins{CK_TOUCH_CLK, CK_TOUCH_CS, CK_TOUCH_DIN, CK_TOUCH_DOUT, CK_TOUCH_IRQ};
   if (!touchPanel.begin(pins)) {
+    const int z1 = touchPanel.probeZ1(), z2 = touchPanel.probeZ2();
     Serial.println("[ck] no touch panel answered (optional: see firmware/README.md for the 5 wires)");
+    Serial.printf("[ck]   T_DO read %d / %d: %s; T_IRQ (pin %d) is %s\n", z1, z2,
+                  z1 == 8191 && z2 == 8191 ? "no reply (check T_CS, T_CLK, T_DIN, T_DO and that T_DIN/T_DO are not swapped)"
+                  : z1 == 0 && z2 == 0     ? "T_DO held low (check the T_DO wire)"
+                                           : "garbled reply (loose wire or a long one?)",
+                  CK_TOUCH_IRQ, CK_TOUCH_IRQ < 0 ? "not used" : digitalRead(CK_TOUCH_IRQ) ? "high" : "low (touched?)");
     return;
   }
   touchPrefs.begin("ck-touch", false);
@@ -1162,7 +1329,11 @@ void setup() {
 #endif
   bleReady = true;
   Serial.printf("[ck] Bluetooth name %s, transmit power %d dBm\n", name, CK_BLE_TX_DBM);
-  openWindow(millis(), CK_ADV_WINDOW_MS, "power-up");
+  if (device.provisioned()) {
+    openWindow(millis(), CK_ADV_WINDOW_MS, "power-up");
+  } else {
+    Serial.println("[ck] not set up: Bluetooth stays off. Pair it over the USB cable.");
+  }
   flashLed(3, 120);
 }
 
@@ -1177,6 +1348,11 @@ void loop() {
       case EV_CONNECT:
         if (usbActive) {  // the USB link has the device: one link at a time
           Serial.println("[ck] Bluetooth connection refused: the USB link is in use");
+          for (const BLEConnInfo& c : bleServer.getConnections()) bleServer.disconnect(c.getHandle());
+          break;
+        }
+        if (!device.provisioned()) {  // pairing happens over the cable only
+          Serial.println("[ck] Bluetooth connection refused: not set up (pair over the USB cable)");
           for (const BLEConnInfo& c : bleServer.getConnections()) bleServer.disconnect(c.getHandle());
           break;
         }

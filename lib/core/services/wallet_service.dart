@@ -343,13 +343,31 @@ class DeviceSeedSetup {
   /// Returns true when the backup check is complete. Throws `wrong_word`
   /// (the device goes back to the words) or `not_shown`.
   Future<bool> answer(int pick) async {
-    final done = await _client.confirmWord(question, pick);
+    final bool done;
+    try {
+      done = await _client.confirmWord(question, pick);
+    } on CkDeviceException catch (e) {
+      if (e.code == 'wrong_word') question = 1; // the quiz starts over
+      rethrow;
+    }
     if (done) {
       checked = true;
     } else {
       question++;
     }
     return done;
+  }
+
+  /// With a touch screen the quiz is answered on the device itself (the
+  /// phone then learns nothing about the answers): asks it how far the user
+  /// got. True once every question was answered right. Throws `no_setup`
+  /// when the device dropped the words (three wrong answers, or it waited
+  /// too long).
+  Future<bool> syncFromDevice() async {
+    final stage = (await _client.info()).setupStage;
+    if (stage == null) throw CkDeviceException('no_setup');
+    if (stage == 'checked') checked = true;
+    return checked;
   }
 
   /// Stores the wallet on the device (pairing prompt + button press) and

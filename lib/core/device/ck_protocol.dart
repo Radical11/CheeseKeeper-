@@ -297,7 +297,13 @@ class CkDeviceException implements Exception {
             'it asks "WORD #… ?".';
       case 'wrong_word':
         return 'That is not the right word. The CheeseKeeper shows your words again: '
-            'check your paper against them, then press BOOT through to the question.';
+            'check your paper against them. The quiz then starts over with other words.';
+      case 'cable_only':
+        return 'Pairing works only over the USB cable, so nobody in radio range can watch it. '
+            'Plug your CheeseKeeper into this phone or computer and connect with the cable.';
+      case 'backup_failed':
+        return 'Three wrong answers, so your CheeseKeeper threw those words away. Nothing was '
+            'stored. Start again and write the new words down carefully.';
       case 'stale':
         return 'The question changed. Look at the CheeseKeeper\'s screen and answer again.';
       case 'not_checked':

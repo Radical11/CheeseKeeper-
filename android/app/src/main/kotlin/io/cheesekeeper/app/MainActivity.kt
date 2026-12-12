@@ -13,6 +13,7 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+    private var usbSerial: UsbSerial? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -27,6 +28,8 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // The USB cable link (pairing goes over it): UsbSerial.kt.
+        usbSerial = UsbSerial(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         // The phone key share (lib/core/crypto/phone_share.dart): an HMAC key
         // in the Android Keystore. Keystore calls can be slow (StrongBox), so
         // they run off the UI thread.
@@ -60,6 +63,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        usbSerial?.dispose()
+        usbSerial = null
         worker.shutdown()
         super.onDestroy()
     }

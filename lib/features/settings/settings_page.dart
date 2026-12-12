@@ -11,6 +11,7 @@ import '../../core/services/wallet_service.dart';
 import '../../core/state/wallet_session.dart';
 import '../../theme.dart';
 import '../../widgets/device_widgets.dart';
+import '../../widgets/fun.dart';
 import '../../widgets/keeper.dart';
 import '../../widgets/signing_log_alert.dart';
 
@@ -244,6 +245,7 @@ class _SettingsPageState extends State<SettingsPage> {
         onButton: prompt.show,
       ).whenComplete(prompt.close);
       await dm.refreshInfo();
+      if (now > 0 && mounted) awardHat(context, KeeperHat.crown);
       _snack(now == 0
           ? 'Cooling-off is off: new payees can be paid at once.'
           : 'First payments to new payees now wait ${coolingText(now)}.');

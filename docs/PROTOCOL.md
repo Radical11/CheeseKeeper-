@@ -96,9 +96,14 @@ before it is ignored).
   pinned identity key, the pairing key and sealed messages. The cable is no
   more trusted than the radio.
 - On a DevKit, the USB chip's RTS line resets the ESP32 and DTR selects
-  download mode. The app sets both on after opening the port (neither has
-  an effect then) and pings for up to 12 s, so a board that did reset on
-  open has time to boot.
+  download mode. The web app sets both on after opening the port, the
+  Android app leaves them off (CDC devices: both on); neither combination
+  resets the board. The app pings for up to 12 s, so a board that did reset
+  on open has time to boot.
+- **Pairing happens here only** (firmware 4.3.1): `provision`, `generate`
+  and `finish` on any other link answer `cable_only`, and a device that is
+  not set up does not advertise or accept Bluetooth connections. Once
+  paired, the app uses Bluetooth only.
 
 ## Plaintext and sealed messages
 
@@ -212,7 +217,7 @@ Every request has a `cmd` and an integer `id`, echoed in the response.
 | `info` | – | no | status (below); plaintext or sealed |
 | `hello` | `epk` | no | handshake (above); plaintext |
 | `provision` | `auth` = A, `unwrap` = U, `key` = wallet private key (32 bytes), `pub` = its secp256k1 public key (65 bytes), `phone` = the phone's P-256 pairing public key (65 bytes), `share` = `hardware` / `software` / `none` (optional) | yes | `pub` |
-| `generate` | `auth`, `unwrap`, `phone`, `share` as for `provision`; `entropy` = 32 bytes from the phone (optional) | no | `words` 12, `pages` 4, `checks` 2, `choices` 3 |
+| `generate` | `auth`, `unwrap`, `phone`, `share` as for `provision`; `entropy` = 32 bytes from the phone (optional) | no | `words` 12, `pages` 4, `checks` 3, `choices` 3 |
 | `confirm` | `q` = question number (1, 2), `pick` = 0 for A, 1 for B, 2 for C | no | `done`, `next` |
 | `finish` | – | yes | `pub`, `account` {`pub`, `cc`, `pfp`, `mfp`}, `seed`: `device` |
 | `challenge` | – | no | `nonce`: hex(16) |
@@ -286,9 +291,13 @@ key and the public account key.
 3. `confirm {q, pick}`: the phone sends only the letter the user tapped. It
    is accepted only while the question is on the screen (`not_shown`
    otherwise) and only for the current question (`stale`). A wrong letter
-   answers `wrong_word` and sends the screen back to the words (the first
-   press clears the "WRONG" message); the same position is asked later with
-   new candidates. After two right answers, `done: true`.
+   answers `wrong_word`, sends the screen back to the words (the first
+   press clears the "WRONG" message) and starts the quiz over: three new
+   positions, new candidates, question 1 again (firmware 4.3.1; before, the
+   same question came back and could be guessed until it passed). The third
+   wrong answer answers `backup_failed` and throws the phrase away: nothing
+   was stored, and `generate` starts again with new words. After three right
+   answers in a row, `done: true`.
 4. `finish` (`not_checked` before that): the usual pairing prompt and BOOT
    press, then the device stores everything exactly as `provision` does and
    answers `pub`, `account` and `seed: "device"`. The app checks that the
@@ -471,7 +480,8 @@ forgets the paired phone.
 | `cooling_off` | the request waits out the cooling-off delay; `retryMs`, `coolMin`, `payee` |
 | `busy`, `button_timeout`, `cancelled` | button flow |
 | `user_refused` | the user tapped NO on the device's touch screen (firmware 4.3+) |
-| `no_display`, `no_setup`, `not_shown`, `stale`, `wrong_word`, `not_checked` | wallet created on the device (above) |
+| `cable_only` | pairing asked for over the radio (above) |
+| `no_display`, `no_setup`, `not_shown`, `stale`, `wrong_word`, `backup_failed`, `not_checked` | wallet created on the device (above) |
 | `storage_error`, `crypto_error`, `fault` | device problem (flash, crypto, failed self-test) |
 
 The app adds `wrong_device` (identity key differs from the pinned one),

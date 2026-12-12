@@ -2,6 +2,8 @@
     <!-- Declare BLE features -->
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <!-- USB host (OTG): pairing goes over the cable -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <!-- Network + Camera permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -51,6 +53,14 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <!-- Plugging in a CheeseKeeper offers to open the app (and gives
+                 it the USB permission): res/xml/usb_devices.xml -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"/>
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_devices" />
         </activity>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

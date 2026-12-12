@@ -1169,7 +1169,8 @@ class Fuzzer {
   }
 
   void garbage() {
-    switch (U(15)) {
+    switch (U(16)) {
+      case 15: radioPairing(); break;
       // Wallet creation on the device: refused without a screen; with one
       // (seed mode) a hostile generate only starts the setup over.
       case 12: hostileSealed("{\"cmd\":\"generate\",\"auth\":\"" + hex(randBytes(U(40))) + "\",\"entropy\":" +
@@ -1213,6 +1214,49 @@ class Fuzzer {
         break;
       }
     }
+  }
+
+  // Pairing over the radio: always refused, and nothing changes.
+  void radioPairing() {
+    if (!open_) hello();
+    const bool wasProv = dev_->provisioned();
+    const ck::Device::Setup pre = dev_->setup_;
+    const bool pendBefore = pend_.active;
+    p_.wired = false;
+    const int which = static_cast<int>(U(3));
+    std::string body;
+    if (which == 0) {
+      body = "{\"cmd\":\"provision\",\"auth\":\"" + hex(randBytes(32)) + "\",\"unwrap\":\"" + hex(randBytes(32)) +
+             "\",\"key\":\"" + hex(walletPriv_, 32) + "\",\"pub\":\"" + hex(walletPub_, 65) + "\",\"phone\":\"" +
+             hex(pairPub_, 65) + "\",\"share\":\"hardware\"}";
+    } else if (which == 1) {
+      body = "{\"cmd\":\"generate\",\"auth\":\"" + hex(randBytes(32)) + "\",\"unwrap\":\"" + hex(randBytes(32)) +
+             "\",\"phone\":\"" + hex(pairPub_, 65) + "\",\"share\":\"hardware\"}";
+    } else {
+      body = "{\"cmd\":\"finish\"}";
+    }
+    Req q;
+    const int32_t id = sendSealed(body, q);
+    p_.wired = true;
+    const std::string raw = replyTo(id);
+    if (raw.empty()) return;  // the session was not open
+    JsonDocument d;
+    deserializeJson(d, raw);
+    const std::string err = d["err"] | "";
+    CHECK(!(d["ok"] | false), "pairing over the radio accepted: %s", raw.c_str());
+    if (!pendBefore) {
+      CHECK(err == "cable_only" || err == "already_provisioned" || err == "no_setup" || err == "not_checked" ||
+                err == "busy" || err == "no_display" || err == "bad_param",
+            "pairing over the radio: %s", raw.c_str());
+      if (!wasProv && (which != 2 || (pre.active && pre.answered >= ck::CHECK_WORDS))) {
+        CHECK(err == "cable_only" || (which == 0 && err == "busy") || (which == 1 && err == "no_display"),
+              "pairing over the radio not refused as cable_only: %s", raw.c_str());
+      }
+    }
+    CHECK(dev_->provisioned() == wasProv, "pairing over the radio changed the wallet");
+    CHECK(dev_->setup_.active == pre.active && dev_->setup_.answered == pre.answered &&
+              dev_->setup_.page == pre.page,
+          "pairing over the radio changed the setup");
   }
 
   // ---- wallet created on the device (fuzz seed) ----
@@ -1348,11 +1392,17 @@ class Fuzzer {
       CHECK(s.answered == pre.answered + 1, "a right answer was not counted");
       rights_++;
       checkQuestion();
-    } else if (err == "wrong_word") {
+    } else if (err == "wrong_word" || err == "backup_failed") {
       CHECK(q == pre.answered + 1 && pre.page == ck::BACKUP_PAGES && pick >= 0 &&
                 pick < ck::CHECK_CHOICES && pick != pre.answer,
-            "wrong_word for q=%d pick=%d (right %u)", q, pick, pre.answer);
-      CHECK(s.active && s.page == 0 && s.answered == pre.answered, "a wrong answer did not go back to the words");
+            "%s for q=%d pick=%d (right %u)", err.c_str(), q, pick, pre.answer);
+      if (pre.wrong + 1 >= ck::CHECK_TRIES) {
+        CHECK(err == "backup_failed" && !s.active, "the last wrong answer kept the words");
+      } else {
+        CHECK(err == "wrong_word" && s.active && s.page == 0 && s.answered == 0 && s.wrong == pre.wrong + 1,
+              "a wrong answer did not start the quiz over");
+        for (uint8_t i = 1; i < ck::CHECK_WORDS; i++) CHECK(s.pos[i - 1] < s.pos[i], "quiz words not in order");
+      }
       wrongs_++;
       checkQuestion();
     } else {

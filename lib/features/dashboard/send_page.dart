@@ -302,6 +302,7 @@ class _SendPageState extends State<SendPage> {
     _maxMode = false;
     if (!mounted) return;
     celebrate(context);
+    awardHat(context, KeeperHat.party);
     await _showSent(sent);
     _load();
   }

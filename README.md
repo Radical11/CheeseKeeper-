@@ -163,20 +163,28 @@ Bluetooth LE, or run `flutter run` with the phone connected.
 
 ### 3. Set up the wallet
 
-1. *Get started* → *Find device* → pick `CheeseKeeper-XXXX`. Compare the
-   fingerprint shown with the ID on the device's screen (or serial console).
-   On a computer, the web app in Chrome or Edge can use the **USB cable**
-   instead of Bluetooth: *Find device* → *USB cable* → pick the board's port
-   (CP210x or CH340). Same encryption and pairing as over the radio.
+1. **Pairing is over the USB cable only** (firmware 4.3.1): a device that
+   is not set up keeps its radio off, and refuses to pair over Bluetooth.
+   Plug the board into the phone (Android, with an OTG adapter if needed;
+   tap OK when Android asks to let CheeseKeeper use it) or, for the web app,
+   into the computer (Chrome or Edge). *Get started* → *Connect*. Compare
+   the ID shown with the one on the device's screen.
 2. Choose *Create on your CheeseKeeper* (offered when the device has a
    screen), then a password. The device shows your 12 words three at a time:
-   write them down, pressing BOOT for the next three. After word 12 it asks
-   for two of them with three candidates: tap the matching letter in the app.
+   write them down, pressing BOOT (or swiping / tapping NEXT) for the next
+   three. After word 12 it asks for three of them with three candidates:
+   with a touch screen you tap the right word on the device itself (the
+   phone learns nothing about it); without one, the matching letter in the
+   app. A wrong answer starts the quiz over; three wrong answers throw the
+   words away and you start again with new ones.
    Then **press BOOT** to store the wallet. The phone keeps only the address.
 
    Without a screen: create the wallet on the phone (or restore a recovery
    phrase / import a key), write down and confirm the 12 words, choose a
    password, *Move key into device* → **press BOOT** when the LED blinks fast.
+3. Unplug the cable. From then on the app reaches the device over
+   **Bluetooth only**: power it from a charger or power bank, keep it nearby,
+   and tap its screen or press BOOT if the app cannot find it.
 
 ### 4. Get test ETH and send
 

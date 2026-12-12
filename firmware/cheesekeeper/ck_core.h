@@ -43,7 +43,7 @@
 #include "ck_eth.h"
 #include "ck_hd.h"
 
-#define CK_FW_VERSION "4.3.0"
+#define CK_FW_VERSION "4.3.1"
 #define CK_PROTO_VERSION 4
 
 namespace ck {
@@ -62,7 +62,8 @@ constexpr size_t COOL_SLOTS = 4;      // new payees cooling off at the same time
 constexpr uint32_t COOL_MAX_MIN = 1440;  // longest cooling-off delay (24 h)
 constexpr uint8_t BACKUP_PER_PAGE = 3;   // recovery words on one screen page
 constexpr uint8_t BACKUP_PAGES = MNEMONIC_WORDS / BACKUP_PER_PAGE;
-constexpr uint8_t CHECK_WORDS = 2;       // words the backup quiz asks for
+constexpr uint8_t CHECK_WORDS = 3;       // words the backup quiz asks for
+constexpr uint8_t CHECK_TRIES = 3;       // wrong answers before the words are thrown away
 constexpr uint8_t CHECK_CHOICES = 3;     // candidates per question (A, B, C)
 constexpr uint32_t WRONG_NOTICE_MS = 5000;  // = NOTICE_MS (ck_ui.h)
 constexpr uint32_t SHOW_MS = 60000;      // `show`: the receive address stays on screen this long
@@ -143,6 +144,11 @@ class Platform {
   virtual bool storeErase() = 0;
   // Deliver one response line to the phone. The platform appends '\n'.
   virtual void sendLine(const char* line) = 0;
+  // The phone is on the USB cable, not the radio. Pairing (provision,
+  // generate, finish) is accepted only then: nobody in radio range can
+  // watch or meddle with the first key exchange. Defaults to false, so a
+  // platform that does not say refuses pairing.
+  virtual bool wiredLink() { return false; }
   // A transaction is waiting for the button: show the user, on the device's
   // own output (serial console, display), what will be signed.
   virtual void showTransaction(const char* text) { (void)text; }
@@ -240,6 +246,14 @@ class Device {
   // pending request at once (`user_refused`) instead of letting it time out,
   // or puts away the receive address. Nothing else.
   void refuse();
+  // Touch screen, wallet being created: the user tapped candidate `pick`
+  // (0 = A) of the quiz on the screen, instead of tapping the letter in the
+  // app (the phone then learns nothing about the answer). 0: right, 1: wrong
+  // (the quiz starts over), 2: the third wrong answer (the words are thrown
+  // away), -1: no question on the screen.
+  int answerOnScreen(uint8_t pick);
+  // Touch screen: back one page of the recovery phrase (a swipe).
+  void pageBack();
   // Something on the screen answers the button right now: a request waiting
   // for it, the receive address, or the pages of a new recovery phrase.
   bool wantsButton() const { return pending_ != Pending::None || showing_ || setup_.active; }
@@ -290,6 +304,7 @@ class Device {
     uint8_t pos[CHECK_WORDS] = {0};       // 0-based word numbers asked for
     uint16_t choices[CHECK_CHOICES] = {0};
     uint8_t answer = 0;            // index of the right word in choices
+    uint8_t wrong = 0;             // wrong answers so far
     uint32_t touched = 0;          // last button press or answer
     uint8_t auth[KEY_LEN] = {0};
     uint8_t unwrap[KEY_LEN] = {0};
@@ -320,6 +335,7 @@ class Device {
   void cmdGenerate(int32_t id, const char* authHex, const char* unwrapHex, const char* phoneHex,
                    const char* share, const char* entropyHex);
   void cmdConfirm(int32_t id, int32_t question, int32_t pick);
+  const char* quizAnswer(uint8_t pick);
   void cmdFinish(int32_t id);
   void cmdShow(int32_t id);
   // The pending payment needs BOOT held (lookalike payee or high fee).
@@ -327,6 +343,7 @@ class Device {
     return pending_ == Pending::Sign && (pendingPayee_ == Payee::Lookalike || pendingHighFee_);
   }
   void newQuestion();
+  void drawPositions();
   uint32_t randomBelow(uint32_t n);
   void endSetup();
 

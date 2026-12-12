@@ -20,6 +20,7 @@ class _CheeseKeeperAppState extends State<CheeseKeeperApp> with WidgetsBindingOb
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    KeeperCloset.instance.load();
   }
 
   @override
@@ -40,10 +41,16 @@ class _CheeseKeeperAppState extends State<CheeseKeeperApp> with WidgetsBindingOb
 
   @override
   Widget build(BuildContext context) {
-    // Any touch counts as activity for the auto-lock timer.
+    // Any touch counts as activity for the auto-lock timer. The Keeper's
+    // eyes follow the finger (or mouse).
     return Listener(
       behavior: HitTestBehavior.translucent,
-      onPointerDown: (_) => context.read<WalletSession>().touch(),
+      onPointerDown: (e) {
+        context.read<WalletSession>().touch();
+        KeeperGaze.update(e.position);
+      },
+      onPointerMove: (e) => KeeperGaze.update(e.position),
+      onPointerHover: (e) => KeeperGaze.update(e.position),
       child: MaterialApp(
         title: 'CheeseKeeper',
         theme: buildCheeseKeeperTheme(),

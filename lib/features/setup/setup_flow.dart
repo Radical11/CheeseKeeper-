@@ -9,6 +9,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -254,23 +255,31 @@ class _DeviceStepState extends State<_DeviceStep> {
   bool _busy = false;
   String? _error;
 
-  Future<void> _pick() async {
+  /// Pairing goes over the USB cable only: nobody in radio range can watch
+  /// or meddle with the first key exchange. Bluetooth comes after.
+  Future<void> _plugIn() async {
     final dm = context.read<DeviceManager>();
-    final picked = await showDevicePicker(context);
-    if (picked == null || !mounted) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      switch (picked) {
-        case PickedBle(:final device):
-          await dm.connectBle(device);
-        case PickedSimulator():
-          await dm.connectSimulator();
-        case PickedUsb(:final port):
-          await dm.connectUsb(port);
-      }
+      // First: the browser shows its port list only in answer to this tap.
+      final port = await SerialTransport.choose();
+      if (port != null) await dm.connectUsb(port);
+    } catch (e) {
+      _error = e.toString();
+    }
+    if (mounted) setState(() => _busy = false);
+  }
+
+  Future<void> _simulate() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await context.read<DeviceManager>().connectSimulator();
     } catch (e) {
       _error = e.toString();
     }
@@ -296,7 +305,9 @@ class _DeviceStepState extends State<_DeviceStep> {
   Widget build(BuildContext context) {
     final dm = context.watch<DeviceManager>();
     final info = dm.info;
-    final ready = dm.isConnected && info != null && !info.provisioned;
+    final connected = dm.isConnected && info != null;
+    final ready = connected && !info.provisioned;
+    final canCable = SerialTransport.supported;
     return _StepScaffold(
       hero: Column(children: [
         Keeper(
@@ -309,39 +320,45 @@ class _DeviceStepState extends State<_DeviceStep> {
           _busy
               ? 'Knock knock…'
               : ready
-                  ? 'Found it! Tap Continue.'
-                  : (dm.isConnected ? 'This one is already taken. See below.' : 'Zzz… tap Find device to wake me.'),
+                  ? 'Hi! I\'m plugged in. Check my ID below.'
+                  : (connected ? 'I already belong to someone. See below.' : 'Plug me in, I\'ll do the rest.'),
           tone: ready ? BubbleTone.good : BubbleTone.plain,
           tailSide: AxisDirection.up,
         ),
       ]),
-      title: 'Connect your CheeseKeeper',
-      subtitle: SerialTransport.supported
-          ? 'Power the ESP32, or plug it into this computer to use the cable instead of Bluetooth. '
-              'Either way the link is end-to-end encrypted.'
-          : 'Power the ESP32 (USB or battery). Its LED blinks briefly every 2 seconds '
-              'while it waits for the phone. The connection is end-to-end encrypted.',
+      title: 'Plug in your CheeseKeeper',
+      subtitle: kIsWeb
+          ? 'Connect it to this computer with a USB cable. Pairing happens over the cable only, '
+              'so nobody nearby can listen in. After that it talks to you over Bluetooth.'
+          : 'Connect it to this phone with a USB cable (through an OTG adapter if your phone needs '
+              'one). Pairing happens over the cable only, so nobody nearby can listen in. After '
+              'that it talks to this phone over Bluetooth.',
       actions: [
         if (ready)
           ElevatedButton(onPressed: widget.onNext, child: const Text('Continue'))
-        else
+        else if (!connected)
           ElevatedButton.icon(
-            onPressed: _busy ? null : _pick,
+            onPressed: _busy || !canCable ? null : _plugIn,
             icon: _busy
                 ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.bluetooth_searching),
-            label: Text(_busy ? 'Connecting…' : 'Find device'),
+                : const Icon(Icons.usb),
+            label: Text(_busy ? 'Connecting…' : 'Connect'),
           ),
+        if (!connected && DeviceManager.simulatorAllowed)
+          TextButton(onPressed: _busy ? null : _simulate, child: const Text('No device? Try the simulator')),
       ],
       children: [
+        if (!canCable)
+          const MessageBanner('Setting up needs a USB cable link: use the CheeseKeeper app on an '
+              'Android phone, or open this page in Chrome or Edge on a computer.'),
         if (_error != null) MessageBanner(_error!),
-        if (dm.isConnected && info != null) ...[
+        if (connected) ...[
           Card(
             child: ListTile(
               leading: const Icon(Icons.verified_user, color: CkColors.chive),
-              title: Text(dm.deviceName ?? 'CheeseKeeper'),
+              title: Text(dm.isSimulator ? 'Simulated CheeseKeeper' : 'CheeseKeeper on the cable'),
               subtitle: Text('Firmware ${info.firmware} · ${info.provisioned ? 'already paired' : 'ready to pair'}'
-                  '${dm.hello != null ? '\nDevice fingerprint ${dm.hello!.fingerprint}' : ''}'),
+                  '${dm.hello != null ? '\nID ${dm.hello!.fingerprint}' : ''}'),
               isThreeLine: dm.hello != null,
             ),
           ),
@@ -350,11 +367,8 @@ class _DeviceStepState extends State<_DeviceStep> {
               padding: const EdgeInsets.only(top: 4, bottom: 4),
               child: Text(
                 dm.hello!.display
-                    ? 'Check: the CheeseKeeper\'s screen shows its ID. It must be the same as the '
-                        'fingerprint above. A match proves you are talking to your own device and '
-                        'not to an impostor in radio range.'
-                    : 'Optional check: with the device on USB, its serial console (115200 baud) prints '
-                        'the same fingerprint at start-up. A match proves you are talking to your own device.',
+                    ? 'Check that the ID on the CheeseKeeper\'s screen is the same as the one above.'
+                    : 'Optional check: the device prints the same ID on its serial console at start-up.',
                 style: const TextStyle(fontSize: 12),
               ),
             ),
@@ -384,8 +398,6 @@ class _DeviceStepState extends State<_DeviceStep> {
                 child: const Text('Factory-reset the simulator'),
               ),
           ],
-          const SizedBox(height: 8),
-          TextButton(onPressed: _busy ? null : _pick, child: const Text('Use a different device')),
         ],
       ],
     );
@@ -757,6 +769,7 @@ class _PairingStepState extends State<_PairingStep> {
       if (mounted) {
         setState(() => _done = true);
         celebrate(context);
+        awardHat(context, KeeperHat.graduate);
       }
     } on CkDeviceException catch (e) {
       prompt.close();
@@ -811,11 +824,24 @@ Widget _setupDone(BuildContext context, {required bool seedOnDevice, required St
             : 'Your key is now inside your CheeseKeeper and was erased from this phone.',
         actions: [
           ElevatedButton(
-            onPressed: () => Navigator.of(context).pushNamedAndRemoveUntil('/main', (_) => false),
+            onPressed: () async {
+              // Paired: from now on the app reaches it over Bluetooth only.
+              final dm = context.read<DeviceManager>();
+              final nav = Navigator.of(context);
+              if (dm.isUsb) await dm.disconnect();
+              nav.pushNamedAndRemoveUntil('/main', (_) => false);
+            },
             child: const Text('Open wallet'),
           ),
         ],
         children: [
+          if (!context.read<DeviceManager>().isSimulator) ...[
+            const MessageBanner(
+                'Paired! You can unplug the cable now. From here on your CheeseKeeper talks to '
+                'this phone over Bluetooth only: power it from a charger or power bank and keep it nearby.',
+                isError: false),
+            const SizedBox(height: 8),
+          ],
           Card(
             child: ListTile(
               leading: const Icon(Icons.account_balance_wallet),
@@ -997,6 +1023,8 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
   bool _hintOk = false; // the hint is good news
   bool _busy = false;
   bool _done = false;
+  Timer? _follow; // touch screen: following the quiz on the device
+  bool _asking = false;
 
   @override
   void initState() {
@@ -1006,8 +1034,38 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
 
   @override
   void dispose() {
+    _follow?.cancel();
     if (!_done) _setup?.cancel();
     super.dispose();
+  }
+
+  /// With a touch screen the user answers on the device: the app only asks
+  /// it, once a second, whether the backup is checked.
+  void _followDevice() {
+    _follow?.cancel();
+    _follow = Timer.periodic(const Duration(seconds: 1), (_) async {
+      final s = _setup;
+      if (s == null || s.checked || _asking || _busy || !mounted) return;
+      _asking = true;
+      try {
+        if (await s.syncFromDevice()) {
+          _follow?.cancel();
+          if (mounted) setState(() => _hint = null);
+        }
+      } on CkDeviceException catch (e) {
+        _follow?.cancel();
+        if (mounted) {
+          setState(() => _error = e.code == 'no_setup'
+              ? 'Your CheeseKeeper threw those words away (three wrong answers, or it waited too '
+                  'long). Nothing was stored. Start again for new words.'
+              : e.message);
+        }
+      } catch (_) {
+        // a dropped poll: try again next second
+      } finally {
+        _asking = false;
+      }
+    });
   }
 
   Future<void> _start() async {
@@ -1035,6 +1093,7 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
         _setup = s;
         _progress = null;
       });
+      if (deviceHasTouch(dm) && !dm.isSimulator) _followDevice();
     } on CkDeviceException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (e) {
@@ -1064,7 +1123,7 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
       }
     } on CkDeviceException catch (e) {
       if (!mounted) return;
-      if (e.code == 'no_setup') {
+      if (e.code == 'no_setup' || e.code == 'backup_failed') {
         setState(() => _error = e.message);
       } else {
         setState(() => _hint = e.message);
@@ -1101,6 +1160,7 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
       if (mounted) {
         setState(() => _progress = null);
         celebrate(context);
+        awardHat(context, KeeperHat.graduate);
       }
     } on CkDeviceException catch (e) {
       prompt.close();
@@ -1177,11 +1237,25 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
           _SimulatedScreen(sim: sim),
           const SizedBox(height: 16),
         ],
-        if (!s.checked) ...[
+        if (!s.checked && deviceHasTouch(dm) && !dm.isSimulator) ...[
+          Text('Check your backup', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 6),
+          Text('After word 12 the CheeseKeeper asks "WORD #… ?" and shows three words. Tap the one '
+              'on your paper, right on its screen. It asks ${s.start.checks} times; a wrong answer '
+              'starts the questions over, and three wrong answers throw the words away.'),
+          const SizedBox(height: 12),
+          const Row(children: [
+            SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+            SizedBox(width: 12),
+            Expanded(child: Text('Waiting for your answers on the CheeseKeeper…')),
+          ]),
+        ],
+        if (!s.checked && !(deviceHasTouch(dm) && !dm.isSimulator)) ...[
           Text('Check your backup', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 6),
           Text('After word 12 the CheeseKeeper asks "WORD #… ?" and shows three words, A, B and C. '
-              'Tap the letter of the one on your paper. (Question ${s.question} of ${s.start.checks}.)'),
+              'Tap the letter of the one on your paper. (Question ${s.question} of ${s.start.checks}; '
+              'a wrong answer starts the questions over.)'),
           const SizedBox(height: 12),
           Row(children: [
             for (var i = 0; i < s.start.choices; i++) ...[
@@ -1201,8 +1275,10 @@ class _DeviceSeedStepState extends State<_DeviceSeedStep> {
         ],
         if (_hint != null) ...[const SizedBox(height: 12), MessageBanner(_hint!, isError: !_hintOk)],
         const SizedBox(height: 12),
-        const MessageBanner(
-            'Only the letter you tap goes to the device. The words never leave it.',
+        MessageBanner(
+            deviceHasTouch(dm) && !dm.isSimulator
+                ? 'You answer on the device: the words and your answers never reach this phone.'
+                : 'Only the letter you tap goes to the device. The words never leave it.',
             isError: false),
       ],
     );

@@ -47,6 +47,7 @@ class Touch {
       transfer16(0);
       digitalWrite(p.cs, HIGH);
       if (z1 <= 4095 && z2 >= 200 && z2 <= 4095) good++;
+      probeZ1_ = z1, probeZ2_ = z2;
       delay(1);
     }
     present_ = good >= 3;
@@ -54,6 +55,11 @@ class Touch {
   }
 
   bool present() const { return present_; }
+
+  // What the last probe in begin() read, for the serial console: 8191 is no
+  // reply at all (T_DO pulled up), 0 a T_DO line held low.
+  int probeZ1() const { return probeZ1_; }
+  int probeZ2() const { return probeZ2_; }
 
   // One reading. Returns true if the panel is pressed, with the raw 12-bit
   // position and the pressure.
@@ -115,6 +121,7 @@ class Touch {
   Pins pins_{-1, -1, -1, -1, -1};
   bool present_ = false;
   bool irqWorks_ = false;
+  int probeZ1_ = -1, probeZ2_ = -1;
 };
 
 }  // namespace ck

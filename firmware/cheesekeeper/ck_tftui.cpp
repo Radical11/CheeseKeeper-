@@ -7,6 +7,7 @@
 #include "ck_tftui.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ck_font.h"
@@ -86,6 +87,9 @@ bool inEllipse(float cx, float cy, float rx, float ry, float x, float y) {
 struct Scene {
   float w, h, line;
   Mood mood;
+  bool joy;      // ^ ^ eyes: happy, purring
+  bool squeeze;  // > < eyes: laughing
+  bool blush;
   P top[3], front[4];
   struct Hole {
     float cx, cy, rx, ry;
@@ -95,10 +99,20 @@ struct Scene {
     float px, py, pr;  // pupil
     float lidY;        // lid edge (only if 0 < lid)
     float lid;
-    P curve[N + 1];    // closed / happy eye, or the lid edge
+    P curve[N + 1];    // closed / happy / squeezed eye, or the lid edge
+    P brow[N + 1];
   } eye[2];
   P mouth[N + 1];
+  // Rubber-hose arms: a thick curve from the shoulder to a round mitten.
+  struct Arm {
+    P curve[N + 1];
+    P hand;
+    float x0, y0, x1, y1;  // bounding box
+  } arm[2];
+  float armR, armInnerR, handR;
 };
+
+P lerpP(P a, P b, float t) { return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t}; }
 
 Scene makeScene(Mood m, float lookX, float lookY, float blink) {
   Scene s{};
@@ -119,6 +133,9 @@ Scene makeScene(Mood m, float lookX, float lookY, float blink) {
                        frontHoles[i][2] * w * frontHoles[i][3]};
   }
 
+  s.joy = m == Mood::Happy || m == Mood::Purr;
+  s.squeeze = m == Mood::Laugh;
+  s.blush = m == Mood::Happy || m == Mood::Shy || m == Mood::Laugh || m == Mood::Purr;
   const bool alarmed = m == Mood::Alarmed;
   float baseLid = m == Mood::Shy ? 1.0f : m == Mood::Sleepy ? 0.55f : m == Mood::Thinking ? 0.12f : 0.0f;
   float lid = blink > baseLid ? blink : baseLid;
@@ -134,23 +151,63 @@ Scene makeScene(Mood m, float lookX, float lookY, float blink) {
     eye.pr = eye.rx * (alarmed ? 0.3f : 0.5f);
     eye.px = eye.cx + lookX * (eye.rx - eye.pr - s.line * 0.6f);
     eye.py = eye.cy + lookY * (eye.ry - eye.pr - s.line * 0.6f);
-    eye.lid = m == Mood::Happy ? 0 : lid;
+    eye.lid = s.joy || s.squeeze ? 0 : lid;
     const float cx = eye.cx, cy = eye.cy, rx = eye.rx, ry = eye.ry;
-    if (m == Mood::Happy) {
+    if (s.joy) {
       bezier({cx - rx * 0.85f, cy + ry * 0.25f}, {cx, cy - ry * 0.85f}, {cx + rx * 0.85f, cy + ry * 0.25f}, eye.curve);
+    } else if (s.squeeze) {
+      // > on the left eye, < on the right.
+      const float dir = i == 0 ? 1.0f : -1.0f;
+      const P k0{cx - rx * 0.6f * dir, cy - ry * 0.45f}, k1{cx + rx * 0.6f * dir, cy}, k2{cx - rx * 0.6f * dir, cy + ry * 0.45f};
+      for (int k = 0; k <= N; k++) {
+        const float t = static_cast<float>(k) / N;
+        eye.curve[k] = t <= 0.5f ? lerpP(k0, k1, t * 2) : lerpP(k1, k2, t * 2 - 1);
+      }
     } else if (lid > 0.97f) {
       bezier({cx - rx * 0.85f, cy}, {cx, cy + ry * 0.6f}, {cx + rx * 0.85f, cy}, eye.curve);
     } else {
       eye.lidY = cy - ry + lid * 2 * ry;
       bezier({cx - rx, eye.lidY}, {cx, eye.lidY + ry * 0.12f}, {cx + rx, eye.lidY}, eye.curve);
     }
+
+    // Brows: how far the inner end (towards the nose), the outer end and
+    // the whole brow are raised, as fractions of the eye's height.
+    float inner = 0, outer = 0, lift = 0;
+    if (alarmed || m == Mood::Shy) {
+      inner = 0.24f, outer = -0.08f, lift = 0.08f;  // worried
+    } else if (s.joy || s.squeeze) {
+      inner = 0.04f, outer = 0.04f, lift = 0.14f;
+    } else if (m == Mood::Sleepy) {
+      inner = -0.05f, outer = -0.22f, lift = -0.08f;
+    } else if (m == Mood::Thinking) {
+      if (i == 0) {
+        inner = 0.08f, outer = 0.2f, lift = 0.16f;
+      } else {
+        inner = outer = -0.08f, lift = -0.04f;
+      }
+    }
+    const float by = cy - ry * (1.10f + lift);
+    const float side = i == 0 ? -1.0f : 1.0f;  // where the outer end is
+    const P o{cx + side * rx * 0.75f, by - ry * outer};
+    const P n{cx - side * rx * 0.55f, by - ry * inner};
+    const P mid{(o.x + n.x) / 2, (o.y < n.y ? o.y : n.y) - ry * (s.joy || s.squeeze ? 0.16f : 0.07f)};
+    bezier(o, mid, n, eye.brow);
   }
 
   P mo = p(0.345f, 0.80f);
   switch (m) {
     case Mood::Happy:
-      bezier({mo.x - w * 0.06f, mo.y - h * 0.012f}, {mo.x, mo.y + h * 0.1f}, {mo.x + w * 0.06f, mo.y - h * 0.012f},
-             s.mouth);
+    case Mood::Laugh: {
+      const float mw = w * (m == Mood::Laugh ? 0.075f : 0.06f), md = h * (m == Mood::Laugh ? 0.12f : 0.1f);
+      bezier({mo.x - mw, mo.y - h * 0.012f}, {mo.x, mo.y + md}, {mo.x + mw, mo.y - h * 0.012f}, s.mouth);
+      break;
+    }
+    case Mood::Purr:
+      // :3
+      for (int i = 0; i <= N; i++) {
+        float t = static_cast<float>(i) / N;
+        s.mouth[i] = {mo.x - w * 0.042f + t * w * 0.084f, mo.y + fabsf(sinf(t * 6.2831853f)) * h * 0.028f};
+      }
       break;
     case Mood::Thinking:
       for (int i = 0; i <= N; i++) {
@@ -162,6 +219,40 @@ Scene makeScene(Mood m, float lookX, float lookY, float blink) {
       bezier({mo.x - w * 0.04f, mo.y}, {mo.x, mo.y + h * 0.045f}, {mo.x + w * 0.04f, mo.y}, s.mouth);
       break;
   }
+
+  // Arms, posed like the app's Keeper. At rest the hands are behind the
+  // panel; they show when raised, over the eyes or on the cheeks.
+  P hl = p(0.0f, 0.86f), hr = p(1.0f, 0.89f);
+  switch (m) {
+    case Mood::Happy: hl = p(0.05f, 0.42f), hr = p(0.95f, 0.46f); break;
+    case Mood::Shy: hl = centers[0], hr = centers[1]; break;
+    case Mood::Alarmed: hl = p(0.12f, 0.74f), hr = p(0.56f, 0.78f); break;
+    case Mood::Laugh: hl = p(0.22f, 0.86f), hr = p(0.50f, 0.87f); break;
+    case Mood::Thinking: hr = p(0.40f, 0.87f); break;
+    default: break;
+  }
+  const P shoulders[2] = {p(0.075f, 0.70f), p(0.93f, 0.78f)};
+  s.armR = w * 0.033f;
+  s.armInnerR = w * 0.0195f;
+  s.handR = w * 0.047f;
+  for (int i = 0; i < 2; i++) {
+    Scene::Arm& arm = s.arm[i];
+    const P sh = shoulders[i];
+    arm.hand = i == 0 ? hl : hr;
+    const float vx = arm.hand.x - sh.x, vy = arm.hand.y - sh.y, l = sqrtf(vx * vx + vy * vy) + 1e-6f;
+    float nx = -vy / l, ny = vx / l;  // bow outwards and down
+    const float outward = i == 0 ? -1.0f : 1.0f;
+    if (ny < 0 || (ny == 0 && nx * outward < 0)) nx = -nx, ny = -ny;
+    bezier(sh, {sh.x + vx / 2 + nx * l * 0.22f, sh.y + vy / 2 + ny * l * 0.22f}, arm.hand, arm.curve);
+    arm.x0 = arm.y0 = 1e9f;
+    arm.x1 = arm.y1 = -1e9f;
+    for (const P& q : arm.curve) {
+      arm.x0 = fminf(arm.x0, q.x), arm.y0 = fminf(arm.y0, q.y);
+      arm.x1 = fmaxf(arm.x1, q.x), arm.y1 = fmaxf(arm.y1, q.y);
+    }
+    const float pad = s.handR + 1;
+    arm.x0 -= pad, arm.y0 -= pad, arm.x1 += pad, arm.y1 += pad;
+  }
   return s;
 }
 
@@ -172,7 +263,10 @@ Rgb holeColor(const Scene::Hole& o, float x, float y, bool* in) {
   return inEllipse(o.cx + o.rx * 0.32f, o.cy + o.ry * 0.4f, o.rx, o.ry, x, y) ? kCheddarDeep : kHoleShadow;
 }
 
-Rgb sample(const Scene& s, float x, float y) {
+const Rgb kTear = rgb(0x8FD3FF);
+
+// The wedge and the face.
+Rgb body(const Scene& s, float x, float y) {
   const float w = s.w, h = s.h, line = s.line;
   Rgb col = kCellar;
   // Shadow on the board.
@@ -206,7 +300,7 @@ Rgb sample(const Scene& s, float x, float y) {
   const float eyeLine = line * 0.95f;
   for (const auto& e : s.eye) {
     if (fabsf(x - e.cx) > e.rx + line || fabsf(y - e.cy) > e.ry + line) continue;
-    if (s.mood == Mood::Happy || e.lid > 0.97f) {
+    if (s.joy || s.squeeze || e.lid > 0.97f) {
       if (dist2Polyline(e.curve, N + 1, x, y) < sq(eyeLine / 2)) col = kInk;
       continue;
     }
@@ -226,12 +320,21 @@ Rgb sample(const Scene& s, float x, float y) {
     float mr = e.rx < e.ry ? e.rx : e.ry;
     if (fabsf(r - 1) * mr < eyeLine / 2) col = kInk;
   }
+  // Brows, and tears of laughter.
+  for (const auto& e : s.eye) {
+    if (fabsf(x - e.cx) > e.rx * 1.45f || y < e.cy - e.ry * 1.8f || y > e.cy + e.ry * 0.5f) continue;
+    if (y < e.cy - e.ry * 0.75f && dist2Polyline(e.brow, N + 1, x, y) < sq(line * 0.4f)) col = kInk;
+    if (s.squeeze) {
+      const float tx = e.cx + (e.cx < 0.34f * w ? -1.25f : 1.25f) * e.rx;
+      if (inEllipse(tx, e.cy + e.ry * 0.2f, w * 0.02f, w * 0.026f, x, y)) col = kTear;
+    }
+  }
 
   // Mouth and blush live in the lower middle of the face.
   if (y < 0.74f * h || x < 0.10f * w || x > 0.60f * w) return col;
 
   // Blush when pleased or bashful.
-  if (s.mood == Mood::Happy || s.mood == Mood::Shy) {
+  if (s.blush) {
     if (inEllipse(0.17f * w, 0.79f * h, 0.04f * w, 0.0225f * h, x, y) ||
         inEllipse(0.52f * w, 0.81f * h, 0.04f * w, 0.0225f * h, x, y))
       col = mix(col, kWax, 0.35f);
@@ -241,6 +344,7 @@ Rgb sample(const Scene& s, float x, float y) {
   const float mx = 0.345f * w, my = 0.80f * h;
   switch (s.mood) {
     case Mood::Happy:
+    case Mood::Laugh:
       if (inPolygon(s.mouth, N + 1, x, y)) col = kInk;
       break;
     case Mood::Alarmed:
@@ -252,6 +356,19 @@ Rgb sample(const Scene& s, float x, float y) {
     default:
       if (dist2Polyline(s.mouth, N + 1, x, y) < sq(line * 0.85f / 2)) col = kInk;
       break;
+  }
+  return col;
+}
+
+Rgb sample(const Scene& s, float x, float y) {
+  Rgb col = body(s, x, y);
+  // Arms in front (hands over the eyes, on the cheeks, in the air).
+  for (const auto& a : s.arm) {
+    if (x < a.x0 || x > a.x1 || y < a.y0 || y > a.y1) continue;
+    const float d2 = dist2Polyline(a.curve, N + 1, x, y);
+    if (d2 < sq(s.armR)) col = d2 < sq(s.armInnerR) ? kCheddar : kInk;
+    const float h2 = sq(x - a.hand.x) + sq(y - a.hand.y);
+    if (h2 <= sq(s.handR)) col = h2 <= sq(s.handR - s.line * 0.4f) ? kCurd : kInk;
   }
   return col;
 }
@@ -320,6 +437,8 @@ struct SideScene {
   float hold = 0;    // 0..1
   float pulse = 0;   // 0..1, BOOT hint
   float zzz = 0;     // 0..1, the dozing animation's phase
+  float hearts = 0;  // 0..1, the purring animation's phase
+  float bob = 0;     // 0..1, the snack's bobbing phase
   const char* line1 = nullptr;
   const char* line2 = nullptr;
 };
@@ -330,6 +449,8 @@ constexpr float ICON_CX = 47;
 const char* const BUBBLES[BUBBLE_PHRASES][2] = {
     {"Hi!", "Cheese"}, {"Gouda", "day!"}, {"Brie", "safe!"}, {"Feta-", "stic!"},
     {"Hehe!", "Tickly"}, {"Say", "cheese"}, {"All", "safe!"}, {"Grate", "to see"},
+    {"Aww,", "hug!"},    {"Nom", "nom!"},   {"Yum!", "Gouda"}, {"More", "cheese?"},
+    {"Tap", "a word"},
 };
 
 SideScene makeSide(const Chrome& ch, bool right) {
@@ -358,6 +479,12 @@ SideScene makeSide(const Chrome& ch, bool right) {
       break;
     case Side::Zzz:
       s.zzz = (ch.frame % 75) / 75.0f;
+      break;
+    case Side::Hearts:
+      s.hearts = (ch.frame % 50) / 50.0f;
+      break;
+    case Side::Snack:
+      s.bob = (ch.frame % 40) / 40.0f;
       break;
     case Side::Bubble:
       s.line1 = BUBBLES[ch.bubble % BUBBLE_PHRASES][0];
@@ -488,6 +615,44 @@ Rgb bubbleSample(const SideScene& s, float x, float y) {
   return kWhite;
 }
 
+Rgb heartsSample(const SideScene& s, float x, float y) {
+  // Hearts rising beside the Keeper: it is being stroked.
+  static const Rgb kHeart = rgb(0xFF6B8B);
+  for (int i = 0; i < 3; i++) {
+    float p = s.hearts + i / 3.0f;
+    if (p >= 1) p -= 1;
+    const float size = i == 1 ? 10.0f : 7.5f;
+    const float drift = p * 30 + 5 * sinf(p * 9 + i);
+    const float hx = s.right ? 18 + drift : SIDE_W - 18 - drift, hy = 80 - p * 66;
+    // A heart: (u^2 + v^2 - 1)^3 <= u^2 v^3, with v pointing up.
+    const float u = (x - hx) / size, v = (hy - y) / size;
+    const float a = u * u + v * v - 1;
+    if (a * a * a <= u * u * v * v * v) return mix(kCellar, kHeart, 0.15f + 0.85f * sinf(p * 3.14159265f));
+  }
+  return kCellar;
+}
+
+Rgb snackSample(const SideScene& s, float x, float y) {
+  // A cheese wedge bobbing beside the Keeper, with "TAP!" under it.
+  const float dy = 4 * sinf(s.bob * 2 * 3.14159265f);
+  const float yy = y - dy;
+  const P top[3] = {{22, 50}, {72, 50}, {62, 33}};
+  const P front[4] = {{22, 50}, {72, 50}, {72, 69}, {22, 69}};
+  struct Hole {
+    float x, y, r;
+  };
+  static const Hole holes[] = {{34, 60, 4.5f}, {52, 57, 3.2f}, {63, 64, 2.6f}, {55, 43, 2.6f}};
+  const bool onTop = inPolygon(top, 3, x, yy), onFront = inPolygon(front, 4, x, yy);
+  if (onTop || onFront) {
+    for (const Hole& h : holes) {
+      if (sq(x - h.x) + sq(yy - h.y) <= sq(h.r)) return kHoleShadow;
+    }
+    return onTop ? kCurd : (yy > 66 ? kCheddarDeep : kCheddar);
+  }
+  if (centredText("TAP!", ICON_CX, 76, 2, x, y)) return mix(kCellar, kCurd, 0.55f + 0.45f * sinf(s.bob * 6.2831853f));
+  return kCellar;
+}
+
 Rgb warnSample(const Chrome& ch, float x, float y) {
   const P t[3] = {{ICON_CX, 8}, {84, 70}, {10, 70}};
   Rgb col = kCellar;
@@ -509,6 +674,8 @@ Rgb sideSample(const SideScene& s, const Chrome& ch, float x, float y) {
     case Side::WaitNo: return waitSample(x, y);
     case Side::Zzz: return zzzSample(s, x, y);
     case Side::Bubble: return bubbleSample(s, x, y);
+    case Side::Hearts: return heartsSample(s, x, y);
+    case Side::Snack: return snackSample(s, x, y);
     case Side::Warn: return warnSample(ch, x, y);
     default: return kCellar;
   }
@@ -629,6 +796,47 @@ void keeperEyeBox(int& x0, int& y0, int& x1, int& y1) {
   y1 = static_cast<int>(KEEPER_H * (0.625f + 0.14f + 0.04f)) + 1;
 }
 
+void keeperLookAt(int x, int y, int lift, float& lookX, float& lookY) {
+  // From between the eyes, on the screen; full sideways glance from 110
+  // pixels away.
+  const float ex = KEEPER_X + KEEPER_W * 0.34f, ey = KEEPER_Y - lift + KEEPER_H * 0.61f;
+  const float dx = x - ex, dy = y - ey, d = sqrtf(dx * dx + dy * dy);
+  if (d < 1) {
+    lookX = lookY = 0;
+    return;
+  }
+  const float k = (d < 110 ? d / 110 : 1) / d;
+  lookX = dx * k, lookY = dy * k;
+}
+
+void StrokeDetector::start(int x) {
+  lastX_ = x;
+  dir_ = flips_ = since_ = 0;
+}
+
+bool StrokeDetector::move(int x) {
+  const int dx = x - lastX_;
+  if (dx > 1 || dx < -1) {
+    const int dir = dx > 0 ? 1 : -1;
+    if (dir_ != 0 && dir != dir_) {
+      if (since_ >= STROKE_MIN_PX) flips_++;
+      since_ = 0;
+    }
+    dir_ = dir;
+    since_ += dx > 0 ? dx : -dx;
+    lastX_ = x;
+  }
+  return flips_ >= 2;
+}
+
+bool PokeCounter::poke(uint32_t now) {
+  if (count_ > 0 && now - last_ > TICKLE_MS) count_ = 0;
+  last_ = now;
+  if (++count_ < 3) return false;
+  count_ = 0;
+  return true;
+}
+
 void renderKeeper(uint16_t* buf, int rows, Mood m, float lookX, float lookY, float blink, int x0, int y0, int x1,
                   int y1) {
   if (rows > KEEPER_H) rows = KEEPER_H;
@@ -743,7 +951,13 @@ Chrome chromeFor(const Status& st, const UiExtras& ex, bool touch) {
       ch.right = touch ? Side::Next : Side::BootPress;
       break;
     case Prompt::Check:
-      if (touch) ch.left = Side::Words;
+      if (touch) {
+        ch.left = Side::Words;
+        if (st.choices != nullptr) {  // the answer is tapped on the panel
+          ch.right = Side::Bubble;
+          ch.bubble = BUBBLE_TAP;
+        }
+      }
       break;
     case Prompt::None: {
       const bool notice = st.notice != nullptr && st.noticeAgeMs < NOTICE_MS;
@@ -756,7 +970,7 @@ Chrome chromeFor(const Status& st, const UiExtras& ex, bool touch) {
 
 bool sideAnimates(const Chrome& ch, bool right) {
   const Side s = right ? ch.right : ch.left;
-  return ch.fx > 0 || s == Side::BootPress || s == Side::Zzz;
+  return ch.fx > 0 || s == Side::BootPress || s == Side::Zzz || s == Side::Hearts || s == Side::Snack;
 }
 
 void renderSide(const Chrome& ch, bool right, uint16_t* buf) {
@@ -801,6 +1015,22 @@ Zone zoneAt(int x, int y) {
     return Zone::Keeper;
   }
   return panelPixel(x, y, nullptr) ? Zone::Panel : Zone::None;
+}
+
+int checkChoiceAt(int x, int y) {
+  if (zoneAt(x, y) != Zone::Panel) return -1;
+  const int row = (y - FRAME_Y) / FRAME_SCALE;  // row of the 128x64 screen
+  if (row < 12) return -1;
+  // A line is 14 rows tall; the row between two lines is not part of either.
+  const int i = (row - 12) / 15, inLine = (row - 12) % 15;
+  if (i >= static_cast<int>(CHECK_CHOICES) || inLine > 13) return -1;
+  return i;
+}
+
+int swipeOf(int x0, int y0, int x1, int y1) {
+  const int dx = x1 - x0, dy = y1 - y0;
+  if (abs(dx) < SWIPE_MIN_PX || abs(dy) * 2 > abs(dx)) return 0;
+  return dx < 0 ? -1 : 1;
 }
 
 void composeTft(const Canvas& c, const Chrome& ch, float lookX, float lookY, float blink, int lift, uint16_t* out) {

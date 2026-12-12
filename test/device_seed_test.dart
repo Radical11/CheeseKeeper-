@@ -139,6 +139,8 @@ Future<int> rightPick(DeviceHarness h, List<String> phrase) async {
   return pick;
 }
 
+final _radioKey = randomBytes(32);
+
 void main() {
   derivationSuite();
   final suites = <(String, Future<DeviceHarness> Function(DeviceOptions), String?)>[
@@ -210,7 +212,7 @@ void seedSuite(String name, Future<DeviceHarness> Function(DeviceOptions) create
       expect(h.client.helloInfo!.seedGen, isTrue);
       final s = Setup();
       final g = await s.generate(h);
-      expect((g.words, g.pages, g.checks, g.choices), (12, 4, 2, 3));
+      expect((g.words, g.pages, g.checks, g.choices), (12, 4, 3, 3));
       expect((await h.client.info()).setupStage, 'words');
 
       final phrase = await readPhrase(h);
@@ -218,11 +220,12 @@ void seedSuite(String name, Future<DeviceHarness> Function(DeviceOptions) create
       expect((await h.client.info()).setupStage, 'check');
 
       expect(await h.client.confirmWord(1, await rightPick(h, phrase)), isFalse);
-      expect(await h.client.confirmWord(2, await rightPick(h, phrase)), isTrue);
+      expect(await h.client.confirmWord(2, await rightPick(h, phrase)), isFalse);
+      expect(await h.client.confirmWord(3, await rightPick(h, phrase)), isTrue);
       expect((await h.client.info()).setupStage, 'checked');
       expect((await screenOf(h)).text, contains('BACKUP CHECKED'));
       // Asking again changes nothing.
-      expect(await h.client.confirmWord(2, 0), isTrue);
+      expect(await h.client.confirmWord(3, 0), isTrue);
 
       final wallet = await h.client.finishGenerate(onButton: (_) => h.pressButton());
       h.pairing = s.pairing;
@@ -281,12 +284,48 @@ void seedSuite(String name, Future<DeviceHarness> Function(DeviceOptions) create
       for (var i = 0; i < 4; i++) {
         await h.pressButton();
       }
-      // Same word asked again (new candidates), and the right one passes.
-      expect((await screenOf(h)).question!.$1, asked);
+      // The quiz starts over: question 1 again, and the right one passes.
+      expect((await screenOf(h)).question, isNotNull);
+      expect(asked, inInclusiveRange(1, 12));
       expect(await h.client.confirmWord(1, await rightPick(h, phrase)), isFalse);
+      // A wrong answer later in the quiz also starts it over from question 1.
+      await expectLater(h.client.confirmWord(2, (await rightPick(h, phrase) + 1) % 3), _deviceError('wrong_word'));
+      await expectLater(h.client.confirmWord(2, 0), _deviceError('stale'));
       // From the quiz BOOT goes back to the words.
+      for (var i = 0; i < 5; i++) {
+        await h.pressButton();
+      }
+      expect((await screenOf(h)).question, isNotNull);
       await h.pressButton();
       expect((await screenOf(h)).words.keys, [1, 2, 3]);
+    }, skip: skip);
+
+    test('guessing does not pass the quiz: three wrong answers throw the words away', () async {
+      final h = await start();
+      final s = Setup();
+      await s.generate(h);
+      final phrase = await readPhrase(h);
+      for (var strike = 1; strike <= 3; strike++) {
+        final wrong = (await rightPick(h, phrase) + 1) % 3;
+        if (strike < 3) {
+          await expectLater(h.client.confirmWord(1, wrong), _deviceError('wrong_word'));
+          await h.pressButton(); // clears WRONG
+          for (var i = 0; i < 4; i++) {
+            await h.pressButton();
+          }
+        } else {
+          await expectLater(h.client.confirmWord(1, wrong), _deviceError('backup_failed'));
+        }
+      }
+      expect((await screenOf(h)).text, contains('WORDS GONE'));
+      expect((await screenOf(h)).words, isEmpty);
+      expect((await h.client.info()).setupStage, isNull);
+      await expectLater(h.client.confirmWord(1, 0), _deviceError('no_setup'));
+      await expectLater(h.client.finishGenerate(onButton: (_) => h.pressButton()), _deviceError('no_setup'));
+      expect((await h.client.info()).provisioned, isFalse);
+      // A new attempt gets new words.
+      await s.generate(h);
+      expect(await readPhrase(h), isNot(phrase));
     }, skip: skip);
 
     test('order of steps is enforced', () async {
@@ -331,6 +370,69 @@ void seedSuite(String name, Future<DeviceHarness> Function(DeviceOptions) create
       expect((await screenOf(h)).text, contains('TIMED OUT'));
     }, skip: skip);
 
+    test('the touch screen: the quiz is answered on the device, swipes turn pages', () async {
+      final h = await start();
+      final s = Setup();
+      await s.generate(h);
+      // Swipe back from words 4-6 to 1-3.
+      await h.pressButton();
+      expect((await screenOf(h)).words.keys, [4, 5, 6]);
+      await h.swipeBack();
+      expect((await screenOf(h)).words.keys, [1, 2, 3]);
+      await h.swipeBack(); // nothing before the first page
+      expect((await screenOf(h)).words.keys, [1, 2, 3]);
+      final phrase = await readPhrase(h);
+      // A wrong tap: back to the words, the quiz starts over.
+      await h.tapChoice((await rightPick(h, phrase) + 1) % 3);
+      expect((await screenOf(h)).text, contains('WRONG'));
+      expect((await h.client.info()).setupStage, 'words');
+      await h.pressButton();
+      for (var i = 0; i < 4; i++) {
+        await h.pressButton();
+      }
+      for (var q = 0; q < 3; q++) {
+        await h.tapChoice(await rightPick(h, phrase));
+      }
+      expect((await h.client.info()).setupStage, 'checked');
+      expect((await screenOf(h)).text, contains('BACKUP CHECKED'));
+      // Taps are ignored once it is checked; the phone stores the wallet.
+      await h.tapChoice(0);
+      final wallet = await h.client.finishGenerate(onButton: (_) => h.pressButton());
+      expect(wallet.publicKey, ethPublicKey(HdWallet.privateKeyFromMnemonic(phrase.join(' '))));
+    }, skip: skip);
+
+    test('pairing works over the USB cable only, never over the radio', () async {
+      final h = await start();
+      await h.setWired(false);
+      await h.hello();
+      final s = Setup();
+      await expectLater(s.generate(h), _deviceError('cable_only'));
+      expect((await screenOf(h)).words, isEmpty);
+      await expectLater(
+          h.client.provision(
+            authKey: s.keys.authKey,
+            unwrapKey: s.keys.unwrapKey,
+            privateKey: _radioKey,
+            publicKey: ethPublicKey(_radioKey),
+            phonePairingKey: s.pairing.publicKey,
+            onButton: (_) => h.pressButton(),
+          ),
+          _deviceError('cable_only'));
+      expect((await h.client.info()).provisioned, isFalse);
+
+      // A setup started on the cable ends when the phone moves to the radio.
+      await h.setWired(true);
+      await h.hello();
+      await s.generate(h);
+      final phrase = await readPhrase(h);
+      await h.setWired(false);
+      await h.hello();
+      expect(phrase, hasLength(12));
+      await expectLater(h.client.confirmWord(1, 0), _deviceError('no_setup'));
+      await expectLater(h.client.finishGenerate(onButton: (_) => h.pressButton()), _deviceError('no_setup'));
+      expect((await h.client.info()).provisioned, isFalse);
+    }, skip: skip);
+
     test('a device without a screen cannot create the wallet', () async {
       final h = await start(display: false);
       expect(h.client.helloInfo!.seedGen, isFalse);
@@ -359,6 +461,16 @@ void seedSuite(String name, Future<DeviceHarness> Function(DeviceOptions) create
       final phrase = await readPhrase(h);
       expect(await setup.answer(await rightPick(h, phrase)), isFalse);
       expect(setup.question, 2);
+      // A wrong answer starts the questions over, on the phone too.
+      await expectLater(setup.answer((await rightPick(h, phrase) + 1) % 3), _deviceError('wrong_word'));
+      expect(setup.question, 1);
+      await h.pressButton();
+      for (var i = 0; i < 4; i++) {
+        await h.pressButton();
+      }
+      expect(await setup.answer(await rightPick(h, phrase)), isFalse);
+      expect(await setup.answer(await rightPick(h, phrase)), isFalse);
+      expect(setup.question, 3);
       expect(await setup.answer(await rightPick(h, phrase)), isTrue);
       expect(setup.checked, isTrue);
       final record = await setup.finish(deviceId: 'test', onButton: (_) => h.pressButton());
@@ -390,8 +502,9 @@ void seedSuite(String name, Future<DeviceHarness> Function(DeviceOptions) create
       final setup = await WalletService.startDeviceWallet(
           client: client, password: _password, iterations: 1000);
       final phrase = await readPhrase(h);
-      await setup.answer(await rightPick(h, phrase));
-      await setup.answer(await rightPick(h, phrase));
+      for (var i = 0; i < 3; i++) {
+        await setup.answer(await rightPick(h, phrase));
+      }
       // The device has stored the wallet and answered; the link goes before
       // the phone's own check.
       final record = await setup.finish(

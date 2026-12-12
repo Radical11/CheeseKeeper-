@@ -225,9 +225,17 @@ What a touch can and cannot do:
   CheeseKeeper"); waiting still says no too.
 - A lookalike payee or a high fee shows **HOLD**: keep a finger on it for
   5 s, as with BOOT. Lifting it or sliding off stops.
-- Tapping the payment's text turns to its next page. On the home screen,
-  poke the Keeper; tap anywhere else to make the device visible to the phone
-  (like a short BOOT press).
+- Tapping the payment's text turns to its next page.
+- Creating a wallet: swipe left or right through the 12 words (or tap
+  NEXT), and answer the backup quiz by tapping the right word on the
+  screen: the phone learns nothing about the answers.
+- On the home screen the Keeper plays: its eyes follow your finger, a poke
+  makes it hop and giggle, three quick pokes tickle it, stroking it back and
+  forth makes it purr, and a finger held still on it is a hug (hearts and a
+  blush). After some play it asks for cheese: a crumb pops up beside it now
+  and then; tap it before it goes to feed it. Tap anywhere else to make the
+  device visible to the phone (like a short BOOT press). Play never answers
+  a request: during one the Keeper only watches.
 - The factory reset stays on the BOOT button only.
 
 `CK_TOUCH 0` in `ck_config.h` switches touch off; the pins are
@@ -307,18 +315,24 @@ pins, bit-banged, so it never shares the display's SPI bus.
 - Hardening for real funds (flash encryption, secure boot):
   see [../docs/SECURITY.md](../docs/SECURITY.md).
 
-## USB cable link
+## Pairing over the USB cable, Bluetooth after
 
-The app can talk to the device over its USB cable instead of Bluetooth
-(firmware 4.3+; the web app in Chrome or Edge, through Web Serial). Pick
-*USB cable* when setting up, or *Use a USB cable* on the login screen;
-after that the app tries the cable first whenever it is plugged in. The
-protocol is the same sealed, paired one as over Bluetooth (see
+The device is paired over its USB cable only (firmware 4.3.1): until it is
+set up its radio stays off, it refuses Bluetooth connections, and the core
+answers `provision`, `generate` and `finish` with `cable_only` on any other
+link. Nobody in radio range can watch or meddle with the first key
+exchange. The Android app has its own USB driver for the boards' chips
+(CP210x, CH340, CDC-ACM: `android/.../UsbSerial.kt`, through an OTG
+adapter); the web app uses Web Serial (Chrome or Edge on a computer).
+
+Once paired, the app talks to it over Bluetooth only. The protocol on the
+cable is the same sealed, paired one as over the radio (see
 [PROTOCOL.md](../docs/PROTOCOL.md#usb-cable-firmware-43)); the serial
 console keeps printing its `[ck]` lines, which the app skips. While the
 cable link is up the device does not advertise, and a phone connected over
 Bluetooth gets priority (the cable gets `busy`). Close the Arduino serial
-monitor first: only one program can open the port.
+monitor first: only one program can open the port. A wipe or a factory
+reset turns the radio off again until the device is paired anew.
 
 ## Troubleshooting
 
